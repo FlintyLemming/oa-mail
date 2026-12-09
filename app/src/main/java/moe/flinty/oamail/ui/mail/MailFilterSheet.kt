@@ -29,7 +29,6 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.SegmentedListItem
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
@@ -40,9 +39,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.role
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
@@ -58,7 +54,7 @@ internal const val SUGGESTION_DEBOUNCE_MILLIS = 300L
 
 private val FilterItemPressedShape = RoundedCornerShape(12.dp)
 
-/** Source / mailbox / cached-only filters for the browse list. Mailbox suggestions are hints only. */
+/** Source and mailbox filters for the browse list. Mailbox suggestions are hints only. */
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun MailFilterSheet(
@@ -74,7 +70,6 @@ fun MailFilterSheet(
     var selected by remember { mutableStateOf(current.sourceIds) }
     var mailbox by remember { mutableStateOf(current.mailbox.orEmpty()) }
     var mailboxError by remember { mutableStateOf(false) }
-    var cachedOnly by remember { mutableStateOf(current.cachedOnly) }
     var suggestions by remember { mutableStateOf<List<String>>(emptyList()) }
 
     LaunchedEffect(Unit) {
@@ -181,23 +176,6 @@ fun MailFilterSheet(
                     }
                 }
             }
-            SegmentedListItem(
-                checked = cachedOnly,
-                onCheckedChange = { cachedOnly = it },
-                shapes = ListItemDefaults.segmentedShapes(
-                    index = 0,
-                    count = 1,
-                    defaultShapes = segmentedDefaultShapes,
-                ),
-                colors = segmentedItemColors,
-                supportingContent = { Text(stringResource(R.string.filter_cached_hint)) },
-                trailingContent = { Switch(checked = cachedOnly, onCheckedChange = null) },
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .semantics { role = Role.Switch },
-            ) {
-                Text(stringResource(R.string.mail_filter_cached_only), style = MaterialTheme.typography.bodyLarge)
-            }
             Row(
                 Modifier
                     .fillMaxWidth()
@@ -222,7 +200,7 @@ fun MailFilterSheet(
                         if (trimmed.isNotEmpty() && normalized == null) {
                             mailboxError = true
                         } else {
-                            onApply(ListQuery(sourceIds = selected, mailbox = normalized, cachedOnly = cachedOnly))
+                            onApply(ListQuery(sourceIds = selected, mailbox = normalized))
                         }
                     },
                     shapes = ButtonDefaults.shapes(),

@@ -4,6 +4,17 @@ import android.os.Build
 import androidx.activity.BackEventCompat
 import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.size
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.toPixelMap
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
@@ -11,17 +22,26 @@ import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.SemanticsNodeInteraction
 import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertIsSelected
+import androidx.compose.ui.test.captureToImage
+import androidx.compose.ui.test.getBoundsInRoot
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performImeAction
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.height
+import androidx.compose.ui.unit.width
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import kotlin.math.roundToInt
+import moe.flinty.oamail.ui.theme.OAMailTheme
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -164,7 +184,7 @@ class PredictiveBackTest {
         dependencies.searchRepository.onlineItems = listOf(testMail("s1", subject = "Preserved Search Result"))
         rule.setContent { OAMailApp(dependencies = dependencies) }
 
-        rule.onNodeWithText("搜索邮件").performClick()
+        rule.onNodeWithTag("mail-advanced-search-button").performClick()
         rule.onNodeWithTag("google-bottom-nav-bar").assertDoesNotExist()
         rule.onNodeWithTag("search-keywords").performTextInput("preserved")
         rule.onNodeWithText("搜索").tap()
@@ -189,7 +209,7 @@ class PredictiveBackTest {
         val dependencies = connectedFakeDependencies()
         rule.setContent { OAMailApp(dependencies = dependencies) }
 
-        rule.onNodeWithText("搜索邮件").performClick()
+        rule.onNodeWithTag("mail-advanced-search-button").performClick()
         rule.onNodeWithTag("search-keywords").performTextInput("budget")
         rule.onNodeWithTag("google-bottom-nav-bar").assertDoesNotExist()
 
@@ -203,7 +223,7 @@ class PredictiveBackTest {
         rule.onNodeWithTag("google-bottom-nav-tab-0").assertIsSelected()
 
         // Re-opening search after commit gets a fresh entry (prior ViewModel/state was cleared).
-        rule.onNodeWithText("搜索邮件").performClick()
+        rule.onNodeWithTag("mail-advanced-search-button").performClick()
         rule.onNodeWithTag("search-keywords").assert(hasEditableText(""))
     }
 
@@ -257,7 +277,7 @@ class PredictiveBackTest {
         rule.setContent { OAMailApp(dependencies = dependencies) }
 
         // Depth 0 (MailList) -> Depth 1 (MailSearch) -> Depth 2 (MailDetail)
-        rule.onNodeWithText("搜索邮件").performClick()
+        rule.onNodeWithTag("mail-advanced-search-button").performClick()
         rule.onNodeWithTag("search-keywords").performTextInput("nested")
         rule.onNodeWithText("搜索").tap()
         rule.onNodeWithText("Nested Search Item").tap()
@@ -358,7 +378,7 @@ class PredictiveBackTest {
         assertFalse("Back handler must be disabled after returning to Mail root", hasEnabledBackCallbacks())
 
         // Pushing a child destination enables back handling; popping disables it again.
-        rule.onNodeWithText("搜索邮件").performClick()
+        rule.onNodeWithTag("mail-advanced-search-button").performClick()
         rule.onNodeWithTag("search-keywords").assertExists()
         assertTrue("Back handler must be enabled on pushed screen", hasEnabledBackCallbacks())
 
@@ -388,7 +408,7 @@ class PredictiveBackTest {
         assertEquals(1, fallbackCount)
 
         // On a pushed screen, OAMailApp handles back and fallback is NOT called.
-        rule.onNodeWithText("搜索邮件").performClick()
+        rule.onNodeWithTag("mail-advanced-search-button").performClick()
         rule.onNodeWithTag("search-keywords").assertExists()
         dispatchBackCommit()
         rule.onNodeWithTag("mail-list").assertExists()
@@ -397,6 +417,28 @@ class PredictiveBackTest {
         // Back at Mail root, back falls through again.
         dispatchBackCommit()
         assertEquals(2, fallbackCount)
+    }
+
+    @Test
+    fun inlineQuickSearchBackExitsSearchAndRestoresIdleRootBackPassthrough() {
+        val dependencies = connectedFakeDependencies()
+        dependencies.searchRepository.onlineItems = listOf(testMail("qs-back", subject = "Quick Search Back Hit"))
+        rule.setContent { OAMailApp(dependencies = dependencies) }
+        rule.onNodeWithTag("mail-list").assertExists()
+        assertFalse("Idle Mail root must keep back callback disabled", hasEnabledBackCallbacks())
+
+        rule.onNodeWithTag("mail-search-bar").performTextInput("back")
+        rule.onNodeWithTag("mail-search-bar").performImeAction()
+        rule.waitUntil(5_000) { dependencies.searchRepository.searchCalls == 1 }
+        rule.onNodeWithTag("mail-search-scope-bar").assertExists()
+        rule.onNodeWithText("Quick Search Back Hit", useUnmergedTree = true).assertExists()
+        assertTrue("Active quick search should enable back callback", hasEnabledBackCallbacks())
+
+        dispatchBackCommit()
+        rule.onNodeWithTag("mail-search-scope-bar").assertDoesNotExist()
+        rule.onNodeWithTag("mail-list").assertExists()
+        rule.onNodeWithTag("mail-search-bar").assert(hasNoTypedText)
+        assertFalse("Exiting quick search must disable back callback on Mail root", hasEnabledBackCallbacks())
     }
 
     @Test
@@ -486,6 +528,170 @@ class PredictiveBackTest {
         rule.onNodeWithText("导入客户端证书").assertDoesNotExist()
         rule.onNodeWithTag("connection-address").assertDoesNotExist()
         rule.onNodeWithText("导入或更换证书").assertExists()
+    }
+
+    @Test
+    fun predictiveBackDragShowsInsetFloatingCardScrimAndEdgeAwareShiftInApp() {
+        val dependencies = connectedFakeDependencies()
+        rule.setContent { OAMailApp(dependencies = dependencies) }
+
+        rule.onNodeWithTag("mail-advanced-search-button").performClick()
+        rule.onNodeWithTag("search-keywords").assertExists()
+        rule.onNodeWithTag("google-bottom-nav-bar").assertDoesNotExist()
+        rule.onNodeWithTag("predictive-back-outgoing").assertDoesNotExist()
+        rule.onNodeWithTag("predictive-back-incoming").assertDoesNotExist()
+        rule.onNodeWithTag("predictive-back-scrim").assertDoesNotExist()
+
+        // Left-edge drag scales outgoing screen into a centered-ish floating card shifted subtly right.
+        dispatchPredictiveBackProgress(edge = BackEventCompat.EDGE_LEFT, progresses = listOf(0.35f, 1.0f))
+        rule.onNodeWithTag("predictive-back-outgoing").assertExists()
+        rule.onNodeWithTag("predictive-back-incoming").assertExists()
+        rule.onNodeWithTag("predictive-back-scrim").assertExists()
+        rule.onNodeWithTag("google-bottom-nav-bar").assertExists()
+
+        val scrimBounds = rule.onNodeWithTag("predictive-back-scrim").getBoundsInRoot()
+        val leftOutgoing = rule.onNodeWithTag("predictive-back-outgoing").getBoundsInRoot()
+        val leftWidthRatio = leftOutgoing.width.value / scrimBounds.width.value
+        val leftHeightRatio = leftOutgoing.height.value / scrimBounds.height.value
+        assertTrue("Floating card width should scale near 0.90, was $leftWidthRatio", leftWidthRatio in 0.86f..0.94f)
+        assertTrue("Floating card height should scale near 0.90, was $leftHeightRatio", leftHeightRatio in 0.86f..0.94f)
+        assertTrue("Floating card should be inset from left", leftOutgoing.left > scrimBounds.left + 8.dp)
+        assertTrue("Floating card should be inset from right", leftOutgoing.right < scrimBounds.right - 8.dp)
+        assertTrue("Floating card should be inset from top", leftOutgoing.top > scrimBounds.top + 8.dp)
+        assertTrue("Floating card should be inset from bottom", leftOutgoing.bottom < scrimBounds.bottom - 8.dp)
+
+        val scrimCenterX = (scrimBounds.left + scrimBounds.right) / 2
+        val leftOutgoingCenterX = (leftOutgoing.left + leftOutgoing.right) / 2
+        assertTrue(
+            "Left-edge swipe should shift floating card subtly right of center: delta=${leftOutgoingCenterX - scrimCenterX}",
+            leftOutgoingCenterX > scrimCenterX && leftOutgoingCenterX - scrimCenterX <= 16.dp,
+        )
+
+        // Cancel cleanly removes all predictive back layers and hides the peeked bottom bar again.
+        dispatchPredictiveBackCancel()
+        rule.onNodeWithTag("predictive-back-outgoing").assertDoesNotExist()
+        rule.onNodeWithTag("predictive-back-incoming").assertDoesNotExist()
+        rule.onNodeWithTag("predictive-back-scrim").assertDoesNotExist()
+        rule.onNodeWithTag("google-bottom-nav-bar").assertDoesNotExist()
+        rule.onNodeWithTag("search-keywords").assertExists()
+
+        // Right-edge drag shifts floating card subtly left of center, then commit settles cleanly.
+        dispatchPredictiveBackProgress(edge = BackEventCompat.EDGE_RIGHT, progresses = listOf(0.35f, 1.0f))
+        val rightOutgoing = rule.onNodeWithTag("predictive-back-outgoing").getBoundsInRoot()
+        val rightOutgoingCenterX = (rightOutgoing.left + rightOutgoing.right) / 2
+        assertTrue(
+            "Right-edge swipe should shift floating card subtly left of center: delta=${scrimCenterX - rightOutgoingCenterX}",
+            rightOutgoingCenterX < scrimCenterX && scrimCenterX - rightOutgoingCenterX <= 16.dp,
+        )
+
+        dispatchBackCommit()
+        rule.onNodeWithTag("predictive-back-outgoing").assertDoesNotExist()
+        rule.onNodeWithTag("predictive-back-incoming").assertDoesNotExist()
+        rule.onNodeWithTag("predictive-back-scrim").assertDoesNotExist()
+        rule.onNodeWithTag("mail-list").assertExists()
+        rule.onNodeWithTag("google-bottom-nav-bar").assertExists()
+    }
+
+    @Test
+    fun predictiveBackFloatingCardIsOpaqueRoundedClippedAboveScrimAndBottomOverlay() {
+        var onChild by mutableStateOf(true)
+        val outgoingRed = Color(0xFFFF0000)
+        val incomingGreen = Color(0xFF00CC00)
+        val overlayBlue = Color(0xFF0000FF)
+
+        rule.setContent {
+            OAMailTheme(darkTheme = false, dynamicColor = false) {
+                PredictiveBackHost(
+                    targetState = onChild,
+                    contentKey = { if (it) "child" else "root" },
+                    enabled = onChild,
+                    peekTarget = { if (onChild) false else null },
+                    onCommitBack = {
+                        onChild = false
+                        false
+                    },
+                    standardDirection = { _, to ->
+                        if (to) StandardTransitionDirection.PUSH else StandardTransitionDirection.POP
+                    },
+                    modifier = Modifier.fillMaxSize(),
+                    incomingBackdropColor = incomingGreen,
+                    cardBackgroundColor = outgoingRed,
+                    betweenLayersOverlay = { hostState ->
+                        val overlayTarget = if (hostState.isPredictiveBack && hostState.incomingState != null) {
+                            hostState.incomingState
+                        } else {
+                            hostState.currentState
+                        }
+                        if (!overlayTarget) {
+                            Box(
+                                Modifier
+                                    .align(Alignment.BottomCenter)
+                                    .size(width = 220.dp, height = 140.dp)
+                                    .background(overlayBlue),
+                            )
+                        }
+                    },
+                ) { child ->
+                    Box(Modifier.fillMaxSize().background(if (child) outgoingRed else incomingGreen))
+                }
+            }
+        }
+        rule.waitForIdle()
+
+        dispatchPredictiveBackProgress(edge = BackEventCompat.EDGE_LEFT, progresses = listOf(0.5f, 1.0f))
+        val outgoingRect = rule.onNodeWithTag("predictive-back-outgoing").fetchSemanticsNode().boundsInRoot
+        val dragPixels = rule.onRoot().captureToImage().toPixelMap()
+        val density = rule.density.density
+
+        // 1. Center of floating card stays 100% opaque outgoing red (never faded during drag).
+        val centerPixel = dragPixels[outgoingRect.center.x.roundToInt(), outgoingRect.center.y.roundToInt()]
+        assertTrue(
+            "Floating card center must stay opaque red during drag, was $centerPixel",
+            centerPixel.red > 0.95f && centerPixel.green < 0.05f && centerPixel.blue < 0.05f,
+        )
+
+        // 2. Bottom-center inside outgoing card overlaps the blue root overlay: outgoing card must sit ON TOP.
+        val overlapX = outgoingRect.center.x.roundToInt()
+        val overlapY = (outgoingRect.bottom - 20f * density).roundToInt()
+        val overlapPixel = dragPixels[overlapX, overlapY]
+        assertTrue(
+            "Bottom nav overlay must stay underneath floating outgoing card during drag, was $overlapPixel",
+            overlapPixel.red > 0.95f && overlapPixel.blue < 0.05f,
+        )
+
+        // 3. Extreme top-left corner of outgoing bounding rect must be clipped away by rounded corners.
+        val cornerX = (outgoingRect.left + 2f).roundToInt().coerceIn(0, dragPixels.width - 1)
+        val cornerY = (outgoingRect.top + 2f).roundToInt().coerceIn(0, dragPixels.height - 1)
+        val cornerPixel = dragPixels[cornerX, cornerY]
+        assertTrue(
+            "Floating card top-left corner must be rounded-clipped (not solid red), was $cornerPixel",
+            cornerPixel.red < 0.5f,
+        )
+
+        // 4. Left margin over incoming screen is dimmed by the dark scrim during drag.
+        val marginX = 4.coerceIn(0, (outgoingRect.left.roundToInt() - 4).coerceAtLeast(0))
+        val marginY = outgoingRect.center.y.roundToInt()
+        val dimmedIncomingPixel = dragPixels[marginX, marginY]
+        assertTrue(
+            "Incoming margin should show green screen behind dark scrim, was $dimmedIncomingPixel",
+            dimmedIncomingPixel.green > 0.35f && dimmedIncomingPixel.red < 0.1f,
+        )
+
+        // 5. Commit settles to un-dimmed green incoming screen with blue bottom overlay visible on top.
+        dispatchBackCommit()
+        rule.onNodeWithTag("predictive-back-outgoing").assertDoesNotExist()
+        rule.onNodeWithTag("predictive-back-scrim").assertDoesNotExist()
+        val settledPixels = rule.onRoot().captureToImage().toPixelMap()
+        val settledMarginPixel = settledPixels[marginX, marginY]
+        assertTrue(
+            "Scrim should dim incoming during drag (${dimmedIncomingPixel.green}) and lift after commit (${settledMarginPixel.green})",
+            dimmedIncomingPixel.green < settledMarginPixel.green - 0.05f && settledMarginPixel.green > 0.75f,
+        )
+        val settledOverlayPixel = settledPixels[overlapX, overlapY]
+        assertTrue(
+            "Bottom overlay should be visible on top of settled root screen after commit, was $settledOverlayPixel",
+            settledOverlayPixel.blue > 0.95f && settledOverlayPixel.red < 0.05f,
+        )
     }
 
     private companion object {

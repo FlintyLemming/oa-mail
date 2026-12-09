@@ -1,17 +1,25 @@
 package moe.flinty.oamail.ui.mail
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.gestures.Orientation
+import androidx.compose.foundation.gestures.draggable
+import androidx.compose.foundation.gestures.rememberDraggableState
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -20,19 +28,24 @@ import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.systemBars
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material3.AssistChip
+import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -40,7 +53,11 @@ import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
@@ -57,20 +74,35 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.layout.layout
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalResources
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -83,12 +115,17 @@ import moe.flinty.oamail.R
 import moe.flinty.oamail.core.ReadStatus
 import moe.flinty.oamail.mail.ListQuery
 import moe.flinty.oamail.mail.MailSummary
+import moe.flinty.oamail.mail.SearchScope
 import moe.flinty.oamail.state.ReadingDensity
 import moe.flinty.oamail.ui.AppDependencies
 import moe.flinty.oamail.ui.AppNavigationState
 import moe.flinty.oamail.ui.AppRoute
 import moe.flinty.oamail.ui.SessionScope
+import moe.flinty.oamail.ui.UiError
 import moe.flinty.oamail.ui.scopedViewModel
+import moe.flinty.oamail.ui.settings.SettingCategory
+import moe.flinty.oamail.ui.settings.iconColors
+import moe.flinty.oamail.ui.settings.isDarkSettingsScheme
 
 @Composable
 fun MailListRoute(
@@ -103,6 +140,10 @@ fun MailListRoute(
             prefetchScheduler = dependencies.prefetchScheduler,
             currentStamp = { dependencies.currentSession.value },
             loadPreviews = scope.services::previews,
+            searchRepository = dependencies.searchRepository,
+            networkEligibilityProvider = dependencies.networkEligibilityProvider,
+            sessionFlow = dependencies.currentSession,
+            sharedOnlineDenied = scope.onlineSearchDenied,
         )
     }
     val state by viewModel.state.collectAsStateWithLifecycle()
@@ -111,6 +152,7 @@ fun MailListRoute(
     val density = settings?.appearance?.density ?: ReadingDensity.COMPACT
     LaunchedEffect(density) { viewModel.setPreviewsWanted(density == ReadingDensity.COMFORTABLE) }
     var showFilters by rememberSaveable { mutableStateOf(false) }
+    var showSyncStatus by rememberSaveable { mutableStateOf(false) }
 
     MailListScreen(
         state = state,
@@ -125,11 +167,34 @@ fun MailListRoute(
         onMarkRead = viewModel::markRead,
         onRefresh = viewModel::refresh,
         onLoadNext = viewModel::loadNext,
-        onRetrySources = viewModel::retryFailedSources,
-        onOpenSearch = { navigation.push(AppRoute.MailSearch) },
+        onDismissLoadMoreError = viewModel::dismissLoadMoreError,
+        onOpenAdvancedSearch = {
+            val trimmed = state.quickSearch.inputText.trim()
+            if (trimmed.isNotEmpty() || state.query.hasActiveFilters()) {
+                scope.stageSearchPrefill(
+                    SearchForm(
+                        keywords = trimmed,
+                        sources = state.query.sourceIds,
+                        mailbox = state.query.mailbox.orEmpty(),
+                    ),
+                )
+            } else {
+                scope.consumeSearchPrefill()
+            }
+            navigation.push(AppRoute.MailSearch)
+        },
         onOpenFilters = { showFilters = true },
-        onToggleCachedOnly = { viewModel.setQuery(state.query.copy(cachedOnly = !state.query.cachedOnly)) },
-        onDismissError = viewModel::dismissError,
+        onClearFilters = { viewModel.setQuery(ListQuery()) },
+        onOpenSyncStatus = { showSyncStatus = true },
+        onOpenConnectionSettings = { navigation.push(AppRoute.ConnectionEditor) },
+        onQuickSearchInputChange = viewModel::updateQuickSearchInput,
+        onQuickSearchSubmit = viewModel::submitQuickSearch,
+        onQuickSearchClear = viewModel::exitQuickSearch,
+        onQuickSearchSwitchScope = viewModel::switchQuickSearchScope,
+        onQuickSearchRetry = viewModel::retryQuickSearch,
+        onQuickSearchRefresh = viewModel::refreshQuickSearch,
+        onQuickSearchLoadMore = viewModel::loadMoreQuickSearch,
+        isTopRoute = !navigation.canGoBack,
     )
     if (showFilters) {
         MailFilterSheet(
@@ -141,6 +206,15 @@ fun MailListRoute(
                 viewModel.setQuery(query)
             },
             onDismiss = { showFilters = false },
+        )
+    }
+    if (showSyncStatus) {
+        MailSyncStatusSheet(
+            status = state.syncStatus,
+            onSyncNow = viewModel::refresh,
+            onRetryFailedSources = viewModel::retryFailedSources,
+            onOpenConnectionSettings = { navigation.push(AppRoute.ConnectionEditor) },
+            onDismiss = { showSyncStatus = false },
         )
     }
 }
@@ -162,16 +236,42 @@ fun MailListScreen(
     onMarkRead: (MailSummary) -> Unit,
     onRefresh: () -> Unit,
     onLoadNext: () -> Unit,
-    onRetrySources: () -> Unit,
-    onOpenSearch: () -> Unit,
+    onOpenAdvancedSearch: () -> Unit,
     onOpenFilters: () -> Unit,
-    onToggleCachedOnly: () -> Unit,
-    onDismissError: () -> Unit,
+    onClearFilters: () -> Unit = {},
+    onDismissLoadMoreError: () -> Unit = {},
+    onOpenSyncStatus: () -> Unit = {},
+    onOpenConnectionSettings: () -> Unit = {},
+    onQuickSearchInputChange: (String) -> Unit = {},
+    onQuickSearchSubmit: () -> Unit = {},
+    onQuickSearchClear: () -> Unit = {},
+    onQuickSearchSwitchScope: (SearchScope) -> Unit = {},
+    onQuickSearchRetry: () -> Unit = {},
+    onQuickSearchRefresh: () -> Unit = {},
+    onQuickSearchLoadMore: () -> Unit = {},
+    isTopRoute: Boolean = true,
     listState: LazyListState = rememberLazyListState(),
+    quickSearchListState: LazyListState = rememberLazyListState(),
+    headerScrollState: MailListHeaderScrollState = rememberMailListHeaderScrollState(),
 ) {
     val resources = LocalResources.current
     val motionScheme = MaterialTheme.motionScheme
+    val focusManager = LocalFocusManager.current
+    val keyboardController = LocalSoftwareKeyboardController.current
     val snackbar = remember { SnackbarHostState() }
+    var searchFocused by remember { mutableStateOf(false) }
+    val quickSearch = state.quickSearch
+    val quickSearchActive = quickSearch.active
+
+    BackHandler(enabled = isTopRoute && (searchFocused || quickSearchActive)) {
+        focusManager.clearFocus(force = true)
+        keyboardController?.hide()
+        searchFocused = false
+        if (quickSearchActive) {
+            onQuickSearchClear()
+        }
+    }
+
     LaunchedEffect(events) {
         var snackbarJob: Job? = null
         events.collect { event ->
@@ -199,12 +299,21 @@ fun MailListScreen(
             }
         }
     }
-    LaunchedEffect(listState, state.items.size) {
+    LaunchedEffect(listState, state.items.size, quickSearchActive) {
+        if (quickSearchActive) return@LaunchedEffect
         snapshotFlow {
             val info = listState.layoutInfo
             val last = info.visibleItemsInfo.lastOrNull()?.index ?: -1
             info.totalItemsCount > 0 && last >= info.totalItemsCount - 5
         }.distinctUntilChanged().filter { it }.collect { onLoadNext() }
+    }
+    LaunchedEffect(quickSearchListState, quickSearch.results.size, quickSearchActive) {
+        if (!quickSearchActive) return@LaunchedEffect
+        snapshotFlow {
+            val info = quickSearchListState.layoutInfo
+            val last = info.visibleItemsInfo.lastOrNull()?.index ?: -1
+            info.totalItemsCount > 0 && last >= info.totalItemsCount - 5
+        }.distinctUntilChanged().filter { it }.collect { onQuickSearchLoadMore() }
     }
 
     val navBarBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
@@ -212,9 +321,58 @@ fun MailListScreen(
     val snackbarBottomOffset = FloatingNavBarHeight + floatingBarBottomLift
     val listBottomPadding = FloatingNavBarHeight + MailListBottomBreathingRoom + floatingBarBottomLift
     val pullToRefreshState = rememberPullToRefreshState()
-    val refreshing = state.loading && state.initialized
-    val bannerEnter = fadeIn(motionScheme.fastEffectsSpec()) + expandVertically(motionScheme.defaultSpatialSpec())
-    val bannerExit = fadeOut(motionScheme.fastEffectsSpec()) + shrinkVertically(motionScheme.defaultSpatialSpec())
+    val refreshing = if (quickSearchActive) {
+        quickSearch.loading && quickSearch.results.isNotEmpty()
+    } else {
+        state.loading && state.initialized
+    }
+    val headerSnapSpec = motionScheme.fastSpatialSpec<Float>()
+    val canCollapseHeader by rememberUpdatedState {
+        !searchFocused &&
+            !quickSearchActive &&
+            state.items.isNotEmpty() &&
+            pullToRefreshState.distanceFraction <= 0f &&
+            (listState.canScrollForward || listState.canScrollBackward || headerScrollState.heightOffsetPx < 0f)
+    }
+    val headerNestedScrollConnection = remember(headerScrollState, headerSnapSpec) {
+        MailListHeaderNestedScrollConnection(
+            state = headerScrollState,
+            canCollapse = { canCollapseHeader() },
+            snapSpec = headerSnapSpec,
+        )
+    }
+    val headerDragState = rememberDraggableState { delta ->
+        headerScrollState.consumeScrollDelta(
+            deltaY = delta,
+            canCollapse = canCollapseHeader(),
+        )
+    }
+    LaunchedEffect(searchFocused, quickSearchActive, state.items.isEmpty()) {
+        if (searchFocused || quickSearchActive || state.items.isEmpty()) {
+            headerScrollState.resetExpanded()
+        }
+    }
+    var lastQuery by remember { mutableStateOf(state.query) }
+    LaunchedEffect(state.query) {
+        if (state.query != lastQuery) {
+            lastQuery = state.query
+            headerScrollState.resetExpanded()
+            if (quickSearchActive) {
+                quickSearchListState.scrollToItem(0)
+            } else {
+                listState.scrollToItem(0)
+            }
+        }
+    }
+    var lastSubmittedKeywords by remember { mutableStateOf(quickSearch.submittedKeywords) }
+    LaunchedEffect(quickSearch.submittedKeywords, quickSearchActive) {
+        if (quickSearchActive && quickSearch.submittedKeywords != lastSubmittedKeywords) {
+            lastSubmittedKeywords = quickSearch.submittedKeywords
+            quickSearchListState.scrollToItem(0)
+        } else if (!quickSearchActive) {
+            lastSubmittedKeywords = ""
+        }
+    }
 
     Scaffold(
         containerColor = mailListCanvasColor(),
@@ -229,48 +387,68 @@ fun MailListScreen(
         Column(
             Modifier
                 .fillMaxSize()
-                .padding(padding),
+                .padding(padding)
+                .nestedScroll(headerNestedScrollConnection),
         ) {
-            MailListHeader(
-                query = state.query,
-                onOpenSearch = onOpenSearch,
-                onOpenFilters = onOpenFilters,
-                onToggleCachedOnly = onToggleCachedOnly,
-            )
-            AnimatedVisibility(visible = state.offline, enter = bannerEnter, exit = bannerExit) {
-                Text(
-                    stringResource(R.string.mail_offline_hint),
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp),
-                )
-            }
-            AnimatedVisibility(
-                visible = state.partialSources.isNotEmpty() || !state.orderingComplete,
-                enter = bannerEnter,
-                exit = bannerExit,
-            ) {
-                InlineNotice(
-                    text = stringResource(R.string.mail_partial_sources, state.partialSources.size),
-                    action = stringResource(R.string.action_retry),
-                    onAction = onRetrySources,
-                )
-            }
-            AnimatedVisibility(visible = state.error != null, enter = bannerEnter, exit = bannerExit) {
-                state.error?.let { error ->
-                    InlineNotice(
-                        text = stringResource(error.messageRes),
-                        action = stringResource(R.string.action_retry),
-                        onAction = {
-                            onDismissError()
-                            onRefresh()
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clipToBounds()
+                    .testTag("mail-list-header")
+                    .draggable(
+                        orientation = Orientation.Vertical,
+                        state = headerDragState,
+                        onDragStopped = { velocity ->
+                            headerScrollState.settle(
+                                velocityYPxPerSec = velocity,
+                                canCollapse = canCollapseHeader(),
+                                snapSpec = headerSnapSpec,
+                            )
                         },
                     )
-                }
+                    .layout { measurable, constraints ->
+                        val placeable = measurable.measure(constraints.copy(minHeight = 0))
+                        headerScrollState.updateHeightLimit(placeable.height.toFloat())
+                        val visibleHeight = headerScrollState.visibleHeightPx(placeable.height)
+                        layout(placeable.width, visibleHeight) {
+                            if (visibleHeight > 0) {
+                                placeable.placeRelative(0, visibleHeight - placeable.height)
+                            }
+                        }
+                    },
+            ) {
+                MailListHeader(
+                    query = state.query,
+                    syncStatus = state.syncStatus,
+                    quickSearch = quickSearch,
+                    onSearchFocusChanged = { searchFocused = it },
+                    onQuickSearchInputChange = onQuickSearchInputChange,
+                    onQuickSearchSubmit = {
+                        keyboardController?.hide()
+                        focusManager.clearFocus(force = true)
+                        searchFocused = false
+                        onQuickSearchSubmit()
+                    },
+                    onQuickSearchClear = {
+                        keyboardController?.hide()
+                        focusManager.clearFocus(force = true)
+                        searchFocused = false
+                        onQuickSearchClear()
+                    },
+                    onOpenAdvancedSearch = {
+                        keyboardController?.hide()
+                        focusManager.clearFocus(force = true)
+                        searchFocused = false
+                        onOpenAdvancedSearch()
+                    },
+                    onOpenFilters = onOpenFilters,
+                    onClearFilters = onClearFilters,
+                    onOpenSyncStatus = onOpenSyncStatus,
+                )
             }
             PullToRefreshBox(
                 isRefreshing = refreshing,
-                onRefresh = onRefresh,
+                onRefresh = if (quickSearchActive) onQuickSearchRefresh else onRefresh,
                 state = pullToRefreshState,
                 indicator = {
                     PullToRefreshDefaults.LoadingIndicator(
@@ -279,51 +457,97 @@ fun MailListScreen(
                         modifier = Modifier.align(Alignment.TopCenter),
                     )
                 },
-                modifier = Modifier.fillMaxSize(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f),
             ) {
-                when {
-                    !state.initialized && state.items.isEmpty() -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                        CircularProgressIndicator()
-                    }
-                    state.items.isEmpty() -> EmptyList(
-                        text = stringResource(
-                            when {
-                                state.query.cachedOnly || state.offline -> R.string.mail_empty_cached
-                                state.error != null -> R.string.mail_empty_error
-                                else -> R.string.mail_empty
-                            },
-                        ),
+                if (quickSearchActive) {
+                    QuickSearchContent(
+                        quickSearch = quickSearch,
+                        hasActiveFilters = state.query.hasActiveFilters(),
+                        isOffline = state.syncStatus is MailSyncStatus.Offline,
+                        previews = state.previews,
+                        density = density,
+                        readStatus = readStatus,
+                        listState = quickSearchListState,
                         bottomPadding = listBottomPadding,
+                        onOpen = onOpen,
+                        onSwitchScope = onQuickSearchSwitchScope,
+                        onRetry = onQuickSearchRetry,
                     )
-                    else -> LazyColumn(
-                        state = listState,
-                        contentPadding = PaddingValues(top = 4.dp, bottom = listBottomPadding),
-                        verticalArrangement = Arrangement.spacedBy(MailListItemGap),
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .testTag("mail-list"),
-                    ) {
-                        itemsIndexed(state.items, key = { _, mail -> mail.key.id }) { index, mail ->
-                            val flow = remember(mail.key, mail.sentAt, mail.archivedAt) { readStatus(mail.key, mail) }
-                            val read by flow.collectAsStateWithLifecycle(initialValue = ReadStatus.UNKNOWN)
-                            MailRow(
-                                item = MailRowUi(mail, read, state.previews[mail.key.id]),
-                                density = density,
-                                onOpen = { onOpen(mail) },
-                                onMarkRead = { onMarkRead(mail) },
-                                position = mailCardPosition(index, state.items.size),
-                                horizontalInset = MailListHorizontalInset,
-                                modifier = Modifier.animateItem(
-                                    fadeInSpec = motionScheme.defaultEffectsSpec(),
-                                    placementSpec = motionScheme.defaultSpatialSpec(),
-                                    fadeOutSpec = motionScheme.fastEffectsSpec(),
-                                ),
-                            )
+                } else {
+                    when {
+                        !state.initialized && state.items.isEmpty() -> Box(
+                            Modifier.fillMaxSize(),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            CircularProgressIndicator()
                         }
-                        if (state.loadingMore) {
-                            item(key = "loading-more") {
-                                Box(Modifier.fillMaxWidth().padding(16.dp), contentAlignment = Alignment.Center) {
-                                    CircularProgressIndicator(Modifier.size(24.dp), strokeWidth = 2.dp)
+                        state.items.isEmpty() -> EmptyList(
+                            text = emptyListMessage(state),
+                            bottomPadding = listBottomPadding,
+                            primaryActionLabel = when {
+                                state.syncStatus is MailSyncStatus.AuthRequired ->
+                                    stringResource(R.string.sync_action_open_connection_settings)
+                                state.syncStatus is MailSyncStatus.Offline ||
+                                    state.syncStatus is MailSyncStatus.Error ||
+                                    state.error != null -> stringResource(R.string.action_retry)
+                                else -> null
+                            },
+                            onPrimaryAction = when {
+                                state.syncStatus is MailSyncStatus.AuthRequired -> onOpenConnectionSettings
+                                else -> onRefresh
+                            },
+                            secondaryActionLabel = if (state.syncStatus is MailSyncStatus.AuthRequired) {
+                                stringResource(R.string.action_retry)
+                            } else {
+                                null
+                            },
+                            onSecondaryAction = onRefresh,
+                        )
+                        else -> LazyColumn(
+                            state = listState,
+                            contentPadding = PaddingValues(top = 4.dp, bottom = listBottomPadding),
+                            verticalArrangement = Arrangement.spacedBy(MailListItemGap),
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .testTag("mail-list"),
+                        ) {
+                            itemsIndexed(state.items, key = { _, mail -> mail.key.id }) { index, mail ->
+                                val flow = remember(mail.key, mail.sentAt, mail.archivedAt) { readStatus(mail.key, mail) }
+                                val read by flow.collectAsStateWithLifecycle(initialValue = ReadStatus.UNKNOWN)
+                                MailRow(
+                                    item = MailRowUi(mail, read, state.previews[mail.key.id]),
+                                    density = density,
+                                    onOpen = { onOpen(mail) },
+                                    onMarkRead = { onMarkRead(mail) },
+                                    position = mailCardPosition(index, state.items.size),
+                                    horizontalInset = MailListHorizontalInset,
+                                    modifier = Modifier.animateItem(
+                                        fadeInSpec = motionScheme.defaultEffectsSpec(),
+                                        placementSpec = motionScheme.defaultSpatialSpec(),
+                                        fadeOutSpec = motionScheme.fastEffectsSpec(),
+                                    ),
+                                )
+                            }
+                            if (state.loadingMore) {
+                                item(key = "loading-more") {
+                                    Box(Modifier.fillMaxWidth().padding(16.dp), contentAlignment = Alignment.Center) {
+                                        CircularProgressIndicator(Modifier.size(24.dp), strokeWidth = 2.dp)
+                                    }
+                                }
+                            }
+                            state.loadMoreError?.let { error ->
+                                item(key = "load-more-error") {
+                                    InlineNotice(
+                                        text = stringResource(error.messageRes),
+                                        action = stringResource(R.string.action_retry),
+                                        onAction = {
+                                            onDismissLoadMoreError()
+                                            onLoadNext()
+                                        },
+                                        modifier = Modifier.testTag("mail-load-more-error"),
+                                    )
                                 }
                             }
                         }
@@ -335,101 +559,609 @@ fun MailListScreen(
 }
 
 @Composable
+private fun emptyListMessage(state: MailListUiState): String = when (val status = state.syncStatus) {
+    is MailSyncStatus.AuthRequired -> stringResource(R.string.error_authentication)
+    is MailSyncStatus.Offline -> stringResource(R.string.sync_detail_offline)
+    is MailSyncStatus.Error -> stringResource(status.error.messageRes)
+    else -> stringResource(
+        when {
+            state.query.cachedOnly || state.offline -> R.string.mail_empty_cached
+            state.error != null -> R.string.mail_empty_error
+            else -> R.string.mail_empty
+        },
+    )
+}
+
+internal fun ListQuery.hasActiveFilters(): Boolean = sourceIds.isNotEmpty() || mailbox != null
+
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
+@Composable
 private fun MailListHeader(
     query: ListQuery,
-    onOpenSearch: () -> Unit,
+    syncStatus: MailSyncStatus,
+    quickSearch: QuickSearchState,
+    onSearchFocusChanged: (Boolean) -> Unit,
+    onQuickSearchInputChange: (String) -> Unit,
+    onQuickSearchSubmit: () -> Unit,
+    onQuickSearchClear: () -> Unit,
+    onOpenAdvancedSearch: () -> Unit,
     onOpenFilters: () -> Unit,
-    onToggleCachedOnly: () -> Unit,
+    onClearFilters: () -> Unit,
+    onOpenSyncStatus: () -> Unit,
 ) {
     val motionScheme = MaterialTheme.motionScheme
+    val hasActiveFilters = query.hasActiveFilters()
+    val searchBarContainer = mailSearchBarContainerColor()
+    val showClear = quickSearch.inputText.isNotEmpty() || quickSearch.active
+    val titleText = stringResource(
+        when {
+            query.mailbox != null -> R.string.mail_title_mailbox
+            query.sourceIds.isNotEmpty() -> R.string.mail_title_sources
+            else -> R.string.mail_title_all
+        },
+    )
+    val filterSummary = activeFilterSummary(query)
+    val filterStateDescription = if (filterSummary != null) {
+        stringResource(R.string.mail_filter_state_active, filterSummary)
+    } else {
+        stringResource(R.string.mail_filter_state_inactive)
+    }
     val searchInteractionSource = remember { MutableInteractionSource() }
-    val searchPressed by searchInteractionSource.collectIsPressedAsState()
-    val searchCorner by animateDpAsState(
-        targetValue = if (searchPressed) 16.dp else 28.dp,
-        animationSpec = motionScheme.fastSpatialSpec(),
-        label = "mail-search-bar-corner",
+    val searchColors = OutlinedTextFieldDefaults.colors(
+        focusedContainerColor = searchBarContainer,
+        unfocusedContainerColor = searchBarContainer,
+        disabledContainerColor = searchBarContainer,
+        focusedBorderColor = MaterialTheme.colorScheme.primary,
+        unfocusedBorderColor = Color.Transparent,
+        disabledBorderColor = Color.Transparent,
+        focusedLeadingIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
+        unfocusedLeadingIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
+        focusedTrailingIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
+        unfocusedTrailingIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
+        focusedPlaceholderColor = MaterialTheme.colorScheme.onSurfaceVariant,
+        unfocusedPlaceholderColor = MaterialTheme.colorScheme.onSurfaceVariant,
     )
 
-    Column(Modifier.padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 4.dp)) {
-        Text(
-            stringResource(R.string.app_name),
-            style = MaterialTheme.typography.labelLarge,
-            color = MaterialTheme.colorScheme.primary,
-        )
-        Text(
-            stringResource(
-                when {
-                    query.mailbox != null -> R.string.mail_title_mailbox
-                    query.sourceIds.isNotEmpty() -> R.string.mail_title_sources
-                    else -> R.string.mail_title_all
-                },
-            ),
-            style = MaterialTheme.typography.headlineSmall,
-            modifier = Modifier
-                .padding(vertical = 4.dp)
-                .semantics { heading() },
-        )
-        Surface(
-            onClick = onOpenSearch,
-            shape = RoundedCornerShape(searchCorner),
-            color = mailSearchBarContainerColor(),
-            interactionSource = searchInteractionSource,
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 8.dp),
+    ) {
+        Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .heightIn(min = 52.dp)
-                .semantics { role = Role.Button },
+                .padding(bottom = 8.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
-            Row(Modifier.padding(horizontal = 16.dp, vertical = 14.dp), verticalAlignment = Alignment.CenterVertically) {
-                Icon(painterResource(R.drawable.ic_search), contentDescription = null)
-                Spacer(Modifier.width(12.dp))
+            Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    stringResource(R.string.mail_search_entry),
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    style = MaterialTheme.typography.bodyLarge,
+                    stringResource(R.string.app_name),
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.primary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = titleText,
+                    style = MaterialTheme.typography.headlineSmall,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier
+                        .padding(vertical = 4.dp)
+                        .testTag("mail-list-title")
+                        .semantics { heading() },
                 )
             }
+            MailSyncStatusButton(
+                status = syncStatus,
+                onClick = onOpenSyncStatus,
+            )
         }
         Row(
-            Modifier
-                .padding(top = 8.dp)
-                .horizontalScroll(rememberScrollState()),
+            modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
-            FilterChip(
-                selected = query.sourceIds.isNotEmpty() || query.mailbox != null,
-                onClick = onOpenFilters,
-                label = {
-                    Text(
-                        when {
-                            query.mailbox != null -> query.mailbox
-                            query.sourceIds.isNotEmpty() -> stringResource(R.string.mail_filter_sources_count, query.sourceIds.size)
-                            else -> stringResource(R.string.mail_filter_all_sources)
+            BasicTextField(
+                value = quickSearch.inputText,
+                onValueChange = onQuickSearchInputChange,
+                singleLine = true,
+                textStyle = MaterialTheme.typography.bodyLarge.copy(
+                    color = MaterialTheme.colorScheme.onSurface,
+                ),
+                cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                keyboardActions = KeyboardActions(onSearch = { onQuickSearchSubmit() }),
+                interactionSource = searchInteractionSource,
+                modifier = Modifier
+                    .weight(1f)
+                    .heightIn(min = 56.dp)
+                    .onFocusChanged { onSearchFocusChanged(it.isFocused) }
+                    .testTag("mail-search-bar"),
+                decorationBox = { innerTextField ->
+                    OutlinedTextFieldDefaults.DecorationBox(
+                        value = quickSearch.inputText,
+                        innerTextField = innerTextField,
+                        enabled = true,
+                        singleLine = true,
+                        visualTransformation = VisualTransformation.None,
+                        interactionSource = searchInteractionSource,
+                        placeholder = {
+                            Text(
+                                text = stringResource(R.string.mail_search_entry),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        },
+                        leadingIcon = {
+                            Icon(
+                                painter = painterResource(R.drawable.ic_search),
+                                contentDescription = null,
+                            )
+                        },
+                        trailingIcon = if (showClear) {
+                            {
+                                IconButton(
+                                    onClick = onQuickSearchClear,
+                                    shapes = IconButtonDefaults.shapes(),
+                                    modifier = Modifier
+                                        .size(48.dp)
+                                        .testTag("mail-search-clear"),
+                                ) {
+                                    Icon(
+                                        painter = painterResource(R.drawable.ic_close),
+                                        contentDescription = stringResource(R.string.mail_search_clear),
+                                    )
+                                }
+                            }
+                        } else {
+                            null
+                        },
+                        colors = searchColors,
+                        contentPadding = OutlinedTextFieldDefaults.contentPadding(
+                            top = 10.dp,
+                            bottom = 10.dp,
+                        ),
+                        container = {
+                            OutlinedTextFieldDefaults.Container(
+                                enabled = true,
+                                isError = false,
+                                interactionSource = searchInteractionSource,
+                                colors = searchColors,
+                                shape = RoundedCornerShape(50),
+                            )
                         },
                     )
                 },
-                shapes = FilterChipDefaults.shapes(),
-                leadingIcon = { Icon(painterResource(R.drawable.ic_filter), contentDescription = null, Modifier.size(18.dp)) },
             )
-            FilterChip(
-                selected = query.cachedOnly,
-                onClick = onToggleCachedOnly,
-                label = { Text(stringResource(R.string.mail_filter_cached_only)) },
-                shapes = FilterChipDefaults.shapes(),
+            MailFilterIconButton(
+                hasActiveFilters = hasActiveFilters,
+                stateDescriptionText = filterStateDescription,
+                onClick = onOpenFilters,
+            )
+            MailAdvancedSearchButton(onClick = onOpenAdvancedSearch)
+        }
+        AnimatedVisibility(
+            visible = hasActiveFilters,
+            enter = fadeIn(motionScheme.fastEffectsSpec()) + expandVertically(motionScheme.defaultSpatialSpec()),
+            exit = fadeOut(motionScheme.fastEffectsSpec()) + shrinkVertically(motionScheme.defaultSpatialSpec()),
+        ) {
+            Row(
+                modifier = Modifier
+                    .padding(top = 8.dp)
+                    .horizontalScroll(rememberScrollState())
+                    .testTag("mail-active-filters"),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                if (query.sourceIds.isNotEmpty()) {
+                    FilterChip(
+                        selected = true,
+                        onClick = onOpenFilters,
+                        label = { Text(stringResource(R.string.mail_filter_sources_count, query.sourceIds.size)) },
+                        shapes = FilterChipDefaults.shapes(),
+                    )
+                }
+                query.mailbox?.let { mailbox ->
+                    FilterChip(
+                        selected = true,
+                        onClick = onOpenFilters,
+                        label = { Text(mailbox) },
+                        shapes = FilterChipDefaults.shapes(),
+                    )
+                }
+                AssistChip(
+                    onClick = onClearFilters,
+                    label = { Text(stringResource(R.string.filter_clear)) },
+                    modifier = Modifier.testTag("mail-filter-clear"),
+                )
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
+@Composable
+private fun MailFilterIconButton(
+    hasActiveFilters: Boolean,
+    stateDescriptionText: String,
+    onClick: () -> Unit,
+) {
+    val motionScheme = MaterialTheme.motionScheme
+    val interactionSource = remember { MutableInteractionSource() }
+    val pressed by interactionSource.collectIsPressedAsState()
+    val corner by animateDpAsState(
+        targetValue = if (pressed) 16.dp else 28.dp,
+        animationSpec = motionScheme.fastSpatialSpec(),
+        label = "mail-filter-button-corner",
+    )
+    val containerColor by animateColorAsState(
+        targetValue = if (hasActiveFilters) {
+            MaterialTheme.colorScheme.primaryContainer
+        } else {
+            mailSearchBarContainerColor()
+        },
+        animationSpec = motionScheme.fastEffectsSpec(),
+        label = "mail-filter-button-container",
+    )
+    val contentColor by animateColorAsState(
+        targetValue = if (hasActiveFilters) {
+            MaterialTheme.colorScheme.onPrimaryContainer
+        } else {
+            MaterialTheme.colorScheme.onSurface
+        },
+        animationSpec = motionScheme.fastEffectsSpec(),
+        label = "mail-filter-button-content",
+    )
+    val label = stringResource(R.string.filter_title)
+
+    Surface(
+        onClick = onClick,
+        shape = RoundedCornerShape(corner),
+        color = containerColor,
+        contentColor = contentColor,
+        interactionSource = interactionSource,
+        modifier = Modifier
+            .size(56.dp)
+            .testTag("mail-filter-button")
+            .semantics {
+                role = Role.Button
+                contentDescription = label
+                stateDescription = stateDescriptionText
+            },
+    ) {
+        Box(contentAlignment = Alignment.Center) {
+            Icon(
+                painter = painterResource(R.drawable.ic_filter),
+                contentDescription = null,
+                tint = contentColor,
             )
         }
     }
 }
 
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
-internal fun InlineNotice(text: String, action: String?, onAction: () -> Unit) {
+private fun MailAdvancedSearchButton(
+    onClick: () -> Unit,
+) {
+    val motionScheme = MaterialTheme.motionScheme
+    val interactionSource = remember { MutableInteractionSource() }
+    val pressed by interactionSource.collectIsPressedAsState()
+    val corner by animateDpAsState(
+        targetValue = if (pressed) 16.dp else 28.dp,
+        animationSpec = motionScheme.fastSpatialSpec(),
+        label = "mail-advanced-search-button-corner",
+    )
+    val label = stringResource(R.string.mail_advanced_search)
+
+    Surface(
+        onClick = onClick,
+        shape = RoundedCornerShape(corner),
+        color = mailSearchBarContainerColor(),
+        contentColor = MaterialTheme.colorScheme.onSurface,
+        interactionSource = interactionSource,
+        modifier = Modifier
+            .size(56.dp)
+            .testTag("mail-advanced-search-button")
+            .semantics {
+                role = Role.Button
+                contentDescription = label
+            },
+    ) {
+        Box(contentAlignment = Alignment.Center) {
+            Icon(
+                painter = painterResource(R.drawable.ic_tune),
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onSurface,
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class, ExperimentalMaterial3ExpressiveApi::class)
+@Composable
+private fun QuickSearchContent(
+    quickSearch: QuickSearchState,
+    hasActiveFilters: Boolean,
+    isOffline: Boolean,
+    previews: Map<String, String>,
+    density: ReadingDensity,
+    readStatus: (moe.flinty.oamail.core.MailKey, MailSummary) -> Flow<ReadStatus>,
+    listState: LazyListState,
+    bottomPadding: Dp,
+    onOpen: (MailSummary) -> Unit,
+    onSwitchScope: (SearchScope) -> Unit,
+    onRetry: () -> Unit,
+) {
+    val motionScheme = MaterialTheme.motionScheme
+    if (quickSearch.loading && quickSearch.results.isEmpty()) {
+        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            CircularProgressIndicator()
+        }
+        return
+    }
+    LazyColumn(
+        state = listState,
+        contentPadding = PaddingValues(top = 4.dp, bottom = bottomPadding),
+        verticalArrangement = Arrangement.spacedBy(MailListItemGap),
+        modifier = Modifier
+            .fillMaxSize()
+            .testTag("mail-quick-search-list"),
+    ) {
+        if (quickSearch.error == null || quickSearch.results.isNotEmpty() || quickSearch.scope == SearchScope.LOCAL_CACHE) {
+            item(key = "quick-search-scope") {
+                QuickSearchScopeBar(
+                    quickSearch = quickSearch,
+                    hasActiveFilters = hasActiveFilters,
+                    isOffline = isOffline,
+                    onSwitchScope = onSwitchScope,
+                )
+            }
+        }
+        quickSearch.error?.let { error ->
+            item(key = "quick-search-error") {
+                QuickSearchErrorCard(
+                    error = error,
+                    canSwitchToLocal = quickSearch.scope == SearchScope.ONLINE,
+                    onRetry = onRetry,
+                    onSearchLocal = { onSwitchScope(SearchScope.LOCAL_CACHE) },
+                )
+            }
+        }
+        if (quickSearch.results.isEmpty() && quickSearch.error == null) {
+            item(key = "quick-search-empty") {
+                Text(
+                    text = stringResource(
+                        if (quickSearch.scope == SearchScope.LOCAL_CACHE) {
+                            R.string.search_empty_local
+                        } else {
+                            R.string.search_empty_online
+                        },
+                    ),
+                    textAlign = TextAlign.Center,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 24.dp, vertical = 48.dp),
+                )
+            }
+        }
+        itemsIndexed(quickSearch.results, key = { _, mail -> "qs-${mail.key.id}" }) { index, mail ->
+            val flow = remember(mail.key, mail.sentAt, mail.archivedAt) { readStatus(mail.key, mail) }
+            val read by flow.collectAsStateWithLifecycle(initialValue = ReadStatus.UNKNOWN)
+            MailRow(
+                item = MailRowUi(mail, read, previews[mail.key.id]),
+                density = density,
+                onOpen = { onOpen(mail) },
+                onMarkRead = {},
+                markReadEnabled = false,
+                position = mailCardPosition(index, quickSearch.results.size),
+                horizontalInset = MailListHorizontalInset,
+                modifier = Modifier.animateItem(
+                    fadeInSpec = motionScheme.defaultEffectsSpec(),
+                    placementSpec = motionScheme.defaultSpatialSpec(),
+                    fadeOutSpec = motionScheme.fastEffectsSpec(),
+                ),
+            )
+        }
+        if (quickSearch.loadingMore) {
+            item(key = "quick-search-loading-more") {
+                Box(Modifier.fillMaxWidth().padding(16.dp), contentAlignment = Alignment.Center) {
+                    CircularProgressIndicator(Modifier.size(24.dp), strokeWidth = 2.dp)
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class, ExperimentalMaterial3ExpressiveApi::class)
+@Composable
+private fun QuickSearchScopeBar(
+    quickSearch: QuickSearchState,
+    hasActiveFilters: Boolean,
+    isOffline: Boolean,
+    onSwitchScope: (SearchScope) -> Unit,
+) {
+    val isLocal = quickSearch.scope == SearchScope.LOCAL_CACHE
+    val dark = isDarkSettingsScheme(MaterialTheme.colorScheme)
+    val containerColor: Color
+    val primaryContentColor: Color
+    val secondaryContentColor: Color
+    if (isLocal) {
+        val amber = SettingCategory.STORAGE.iconColors(darkTheme = dark)
+        containerColor = amber.container
+        primaryContentColor = amber.content
+        secondaryContentColor = amber.content
+    } else {
+        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh
+        primaryContentColor = MaterialTheme.colorScheme.onSurface
+        secondaryContentColor = MaterialTheme.colorScheme.onSurfaceVariant
+    }
+    val scopeLabel = if (isLocal) {
+        stringResource(R.string.quick_search_scope_local, quickSearch.estimatedTotal)
+    } else {
+        stringResource(R.string.quick_search_scope_online, quickSearch.estimatedTotal)
+    }
+    val subtitle = when {
+        isLocal && quickSearch.fallbackReason != null -> stringResource(
+            when (quickSearch.fallbackReason) {
+                QuickSearchFallbackReason.OFFLINE -> R.string.quick_search_reason_offline
+                QuickSearchFallbackReason.ONLINE_DENIED -> R.string.quick_search_reason_online_denied
+                QuickSearchFallbackReason.USER_SELECTED -> R.string.quick_search_reason_user_selected
+            },
+        )
+        hasActiveFilters -> stringResource(R.string.quick_search_filter_hint)
+        else -> null
+    }
+
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = containerColor,
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = MailListHorizontalInset, vertical = 4.dp)
+            .testTag("mail-search-scope-bar"),
+    ) {
+        FlowRow(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 8.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+            itemVerticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(
+                modifier = Modifier.padding(vertical = 4.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                Text(
+                    text = scopeLabel,
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.SemiBold,
+                    color = primaryContentColor,
+                )
+                if (subtitle != null) {
+                    Text(
+                        text = subtitle,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = secondaryContentColor,
+                    )
+                }
+            }
+            if (isLocal) {
+                if (!quickSearch.onlineDenied && !isOffline) {
+                    TextButton(
+                        onClick = { onSwitchScope(SearchScope.ONLINE) },
+                        shapes = ButtonDefaults.shapes(),
+                        colors = ButtonDefaults.textButtonColors(contentColor = primaryContentColor),
+                        modifier = Modifier.heightIn(min = 48.dp),
+                    ) {
+                        Text(stringResource(R.string.quick_search_switch_to_online))
+                    }
+                }
+            } else {
+                TextButton(
+                    onClick = { onSwitchScope(SearchScope.LOCAL_CACHE) },
+                    shapes = ButtonDefaults.shapes(),
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) {
+                    Text(stringResource(R.string.quick_search_switch_to_local))
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class, ExperimentalMaterial3ExpressiveApi::class)
+@Composable
+private fun QuickSearchErrorCard(
+    error: UiError,
+    canSwitchToLocal: Boolean,
+    onRetry: () -> Unit,
+    onSearchLocal: () -> Unit,
+) {
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = MaterialTheme.colorScheme.errorContainer,
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = MailListHorizontalInset, vertical = 4.dp)
+            .testTag("mail-search-error"),
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(
+                text = stringResource(error.messageRes),
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onErrorContainer,
+            )
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Button(
+                    onClick = onRetry,
+                    shapes = ButtonDefaults.shapes(),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.error,
+                        contentColor = MaterialTheme.colorScheme.onError,
+                    ),
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) {
+                    Text(stringResource(R.string.action_retry))
+                }
+                if (canSwitchToLocal) {
+                    OutlinedButton(
+                        onClick = onSearchLocal,
+                        shapes = ButtonDefaults.shapes(),
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            contentColor = MaterialTheme.colorScheme.onErrorContainer,
+                        ),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.onErrorContainer.copy(alpha = 0.5f)),
+                        modifier = Modifier.heightIn(min = 48.dp),
+                    ) {
+                        Text(stringResource(R.string.quick_search_error_local_action))
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun activeFilterSummary(query: ListQuery): String? {
+    val parts = buildList {
+        if (query.sourceIds.isNotEmpty()) {
+            add(stringResource(R.string.mail_filter_sources_count, query.sourceIds.size))
+        }
+        query.mailbox?.let(::add)
+    }
+    return parts.takeIf { it.isNotEmpty() }?.joinToString("，")
+}
+
+@Composable
+internal fun InlineNotice(
+    text: String,
+    action: String?,
+    onAction: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
     Surface(
         color = MaterialTheme.colorScheme.secondaryContainer,
         shape = RoundedCornerShape(16.dp),
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
             .padding(horizontal = MailListHorizontalInset, vertical = 4.dp),
     ) {
-        Row(Modifier.padding(start = 16.dp, end = 4.dp, top = 4.dp, bottom = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+        Row(
+            Modifier.padding(start = 16.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
             Text(
                 text,
                 modifier = Modifier
@@ -446,22 +1178,53 @@ internal fun InlineNotice(text: String, action: String?, onAction: () -> Unit) {
 }
 
 @Composable
-internal fun EmptyList(text: String, bottomPadding: Dp = 0.dp) {
+internal fun EmptyList(
+    text: String,
+    bottomPadding: Dp = 0.dp,
+    primaryActionLabel: String? = null,
+    onPrimaryAction: () -> Unit = {},
+    secondaryActionLabel: String? = null,
+    onSecondaryAction: () -> Unit = {},
+) {
     // Scrollable so pull-to-refresh still works on an empty result.
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(bottom = bottomPadding),
     ) {
         item {
-            Text(
-                text,
-                textAlign = TextAlign.Center,
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 24.dp, vertical = 48.dp),
-            )
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Text(
+                    text,
+                    textAlign = TextAlign.Center,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                if (primaryActionLabel != null) {
+                    Spacer(Modifier.height(4.dp))
+                    Button(
+                        onClick = onPrimaryAction,
+                        shapes = ButtonDefaults.shapes(),
+                        modifier = Modifier.heightIn(min = 48.dp),
+                    ) {
+                        Text(primaryActionLabel)
+                    }
+                }
+                if (secondaryActionLabel != null) {
+                    OutlinedButton(
+                        onClick = onSecondaryAction,
+                        shapes = ButtonDefaults.shapes(),
+                        modifier = Modifier.heightIn(min = 48.dp),
+                    ) {
+                        Text(secondaryActionLabel)
+                    }
+                }
+            }
         }
     }
 }

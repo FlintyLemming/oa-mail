@@ -1,16 +1,35 @@
 package moe.flinty.oamail.ui
 
+import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
+import androidx.compose.material3.darkColorScheme
+import androidx.compose.material3.expressiveLightColorScheme
+import androidx.compose.material3.lightColorScheme
+import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.SaverScope
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 import java.time.Instant
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.pow
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.emptyFlow
 import moe.flinty.oamail.R
+import moe.flinty.oamail.cache.CacheMaintenance
+import moe.flinty.oamail.cache.CacheUsage
 import moe.flinty.oamail.connection.Capability
 import moe.flinty.oamail.connection.ConnectionCapabilities
 import moe.flinty.oamail.connection.VerifiedConnection
 import moe.flinty.oamail.core.AppFailure
 import moe.flinty.oamail.core.IdentityKey
 import moe.flinty.oamail.core.MailKey
+import moe.flinty.oamail.mail.ListQuery
+import moe.flinty.oamail.mail.SourceSummary
 import moe.flinty.oamail.mail.cachedBodyPreview
+import moe.flinty.oamail.prefetch.PrefetchStatusSnapshot
+import moe.flinty.oamail.state.ImagePermissionStore
+import moe.flinty.oamail.state.ReadStateStore
+import moe.flinty.oamail.state.SettingsRepository
 import moe.flinty.oamail.ui.connection.StageStatus
 import moe.flinty.oamail.ui.connection.TestStage
 import moe.flinty.oamail.ui.connection.stagesFor
@@ -21,15 +40,25 @@ import moe.flinty.oamail.ui.mail.MailCardInnerCorner
 import moe.flinty.oamail.ui.mail.MailCardOuterCorner
 import moe.flinty.oamail.ui.mail.MailCardPosition
 import moe.flinty.oamail.ui.mail.MailCardSwipeCorner
+import moe.flinty.oamail.ui.mail.MailListHeaderScrollState
+import moe.flinty.oamail.ui.mail.MailSyncStatus
+import moe.flinty.oamail.ui.mail.SearchForm
+import moe.flinty.oamail.ui.mail.SyncTriggerSource
 import moe.flinty.oamail.ui.mail.computeSwipePillMetrics
+import moe.flinty.oamail.ui.mail.hasActiveFilters
 import moe.flinty.oamail.ui.mail.mailCardCornerRadii
 import moe.flinty.oamail.ui.mail.mailCardPosition
+import moe.flinty.oamail.ui.mail.resolveHeaderSnapTarget
 import moe.flinty.oamail.ui.mail.resolveSwipeDragAxis
 import moe.flinty.oamail.ui.mail.shouldCommitSwipe
+import moe.flinty.oamail.ui.mail.syncStatusBadgeColors
 import moe.flinty.oamail.ui.settings.SettingCategory
 import moe.flinty.oamail.ui.settings.SettingsCatalog
+import moe.flinty.oamail.ui.settings.iconColors
+import moe.flinty.oamail.ui.settings.isDarkSettingsScheme
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -252,5 +281,196 @@ class UiLogicTest {
         assertTrue(shouldCommitSwipe(offsetPx = 250f, rowWidthPx = 1000f, velocityXPxPerSec = 2500f, flingCommitVelocityPxPerSec = 2000f))
         // Reversed leftward flick below distance threshold does not commit.
         assertFalse(shouldCommitSwipe(offsetPx = 250f, rowWidthPx = 1000f, velocityXPxPerSec = -2500f, flingCommitVelocityPxPerSec = 2000f))
+    }
+
+    @Test
+    fun hasActiveFiltersReflectsSourceAndMailboxOnly() {
+        assertFalse(ListQuery().hasActiveFilters())
+        // Internal offline cache fallback is not a user-facing active filter.
+        assertFalse(ListQuery(cachedOnly = true).hasActiveFilters())
+        assertTrue(ListQuery(sourceIds = setOf("src-1")).hasActiveFilters())
+        assertTrue(ListQuery(mailbox = "alice@mail.example").hasActiveFilters())
+        assertTrue(ListQuery(sourceIds = setOf("src-1"), mailbox = "alice@mail.example").hasActiveFilters())
+    }
+
+    @Test
+    fun mailListHeaderScrollStateCollapsesExpandsPreservesCollapseAndSaves() {
+        val state = MailListHeaderScrollState()
+        assertEquals(0f, state.collapsedFraction, 0.001f)
+        assertFalse(state.isCollapsed)
+        assertEquals(0f, state.consumeScrollDelta(-40f, canCollapse = true), 0.001f)
+
+        state.updateHeightLimit(200f)
+        assertEquals(200, state.visibleHeightPx(200))
+
+        // When collapsing is disallowed (e.g., short list or pull-to-refresh), upward scroll is ignored.
+        assertEquals(0f, state.consumeScrollDelta(-50f, canCollapse = false), 0.001f)
+        assertEquals(0f, state.heightOffsetPx, 0.001f)
+
+        // Upward scroll collapses partially and clamps at -heightLimitPx.
+        assertEquals(-80f, state.consumeScrollDelta(-80f, canCollapse = true), 0.001f)
+        assertEquals(0.4f, state.collapsedFraction, 0.001f)
+        assertEquals(120, state.visibleHeightPx(200))
+        assertFalse(state.isCollapsed)
+
+        assertEquals(-120f, state.consumeScrollDelta(-300f, canCollapse = true), 0.001f)
+        assertEquals(-200f, state.heightOffsetPx, 0.001f)
+        assertEquals(1f, state.collapsedFraction, 0.001f)
+        assertEquals(0, state.visibleHeightPx(200))
+        assertTrue(state.isCollapsed)
+
+        // Height limit changes while fully collapsed stay fully collapsed.
+        state.updateHeightLimit(260f)
+        assertEquals(-260f, state.heightOffsetPx, 0.001f)
+        assertEquals(0, state.visibleHeightPx(260))
+        assertTrue(state.isCollapsed)
+
+        // Saver preserves both height limit and offset across recreation.
+        val restored = MailListHeaderScrollState.Saver.roundTrip(state)!!
+        assertEquals(260f, restored.heightLimitPx, 0.001f)
+        assertEquals(-260f, restored.heightOffsetPx, 0.001f)
+        assertTrue(restored.isCollapsed)
+
+        // Downward scroll reveals the header even when canCollapse is false.
+        assertEquals(100f, state.consumeScrollDelta(100f, canCollapse = false), 0.001f)
+        assertEquals(-160f, state.heightOffsetPx, 0.001f)
+        assertEquals(100, state.visibleHeightPx(260))
+        assertFalse(state.isCollapsed)
+
+        assertEquals(160f, state.consumeScrollDelta(500f, canCollapse = false), 0.001f)
+        assertEquals(0f, state.heightOffsetPx, 0.001f)
+        assertEquals(260, state.visibleHeightPx(260))
+
+        // Reset always returns immediately to expanded.
+        state.consumeScrollDelta(-260f, canCollapse = true)
+        assertTrue(state.isCollapsed)
+        state.resetExpanded()
+        assertEquals(0f, state.heightOffsetPx, 0.001f)
+        assertFalse(state.isCollapsed)
+    }
+
+    @Test
+    fun resolveHeaderSnapTargetSnapsToFullEndpointsWithoutHalfClip() {
+        assertEquals(0f, resolveHeaderSnapTarget(heightOffsetPx = -50f, heightLimitPx = 0f, velocityYPxPerSec = -900f), 0.001f)
+        assertEquals(0f, resolveHeaderSnapTarget(heightOffsetPx = -120f, heightLimitPx = 200f, velocityYPxPerSec = -900f, canCollapse = false), 0.001f)
+        assertEquals(0f, resolveHeaderSnapTarget(heightOffsetPx = 0f, heightLimitPx = 200f, velocityYPxPerSec = -900f), 0.001f)
+        assertEquals(-200f, resolveHeaderSnapTarget(heightOffsetPx = -200f, heightLimitPx = 200f, velocityYPxPerSec = 900f), 0.001f)
+
+        // Fling velocity overrides midpoint threshold.
+        assertEquals(-200f, resolveHeaderSnapTarget(heightOffsetPx = -40f, heightLimitPx = 200f, velocityYPxPerSec = -500f), 0.001f)
+        assertEquals(0f, resolveHeaderSnapTarget(heightOffsetPx = -160f, heightLimitPx = 200f, velocityYPxPerSec = 500f), 0.001f)
+
+        // Low-velocity release snaps by 50% threshold.
+        assertEquals(-200f, resolveHeaderSnapTarget(heightOffsetPx = -100f, heightLimitPx = 200f, velocityYPxPerSec = 0f), 0.001f)
+        assertEquals(0f, resolveHeaderSnapTarget(heightOffsetPx = -99f, heightLimitPx = 200f, velocityYPxPerSec = 0f), 0.001f)
+    }
+
+    @OptIn(ExperimentalMaterial3ExpressiveApi::class)
+    @Test
+    fun syncStatusBadgeColorsHaveAccessibleContrastInLightAndDark() {
+        val schemes = listOf(lightColorScheme(), expressiveLightColorScheme(), darkColorScheme())
+        val serverError = UiError(R.string.error_server, AppFailure.Server)
+        for (scheme in schemes) {
+            val dark = isDarkSettingsScheme(scheme)
+            val syncing = syncStatusBadgeColors(MailSyncStatus.Syncing(SyncTriggerSource.AUTO, null), scheme)
+            val syncedRecent = syncStatusBadgeColors(MailSyncStatus.Synced(1_700_000_000_000L, recent = true), scheme)
+            val syncedIdle = syncStatusBadgeColors(MailSyncStatus.Synced(1_700_000_000_000L, recent = false), scheme)
+            val partial = syncStatusBadgeColors(MailSyncStatus.PartialFailure(2, null), scheme)
+            val offline = syncStatusBadgeColors(MailSyncStatus.Offline(null), scheme)
+            val auth = syncStatusBadgeColors(MailSyncStatus.AuthRequired(null), scheme)
+            val error = syncStatusBadgeColors(MailSyncStatus.Error(serverError, null), scheme)
+
+            val green = SettingCategory.PREFETCH.iconColors(darkTheme = dark)
+            val amber = SettingCategory.STORAGE.iconColors(darkTheme = dark)
+            assertEquals(green.container, syncedRecent.container)
+            assertEquals(green.content, syncedRecent.content)
+            assertEquals(amber.container, partial.container)
+            assertEquals(amber.content, partial.content)
+            assertEquals(amber.container, offline.container)
+            assertEquals(amber.content, offline.content)
+            assertEquals(scheme.errorContainer, auth.container)
+            assertEquals(scheme.onErrorContainer, auth.content)
+            assertEquals(scheme.errorContainer, error.container)
+            assertEquals(scheme.onErrorContainer, error.content)
+            assertEquals(scheme.primaryContainer, syncing.container)
+            assertEquals(scheme.onPrimaryContainer, syncing.content)
+            assertNotEquals(syncedRecent.container, syncedIdle.container)
+            assertNotEquals(syncedRecent.container, partial.container)
+            assertNotEquals(partial.container, error.container)
+
+            val highEmphasis = listOf(
+                "syncing" to syncing,
+                "syncedRecent" to syncedRecent,
+                "syncedIdle" to syncedIdle,
+                "partial" to partial,
+                "offline" to offline,
+                "auth" to auth,
+                "error" to error,
+            )
+            highEmphasis.forEach { (label, pair) ->
+                val ratio = wcagContrastRatio(pair.container, pair.content)
+                assertTrue("Contrast for $label (dark=$dark) was $ratio, expected >= 4.5", ratio >= 4.5)
+            }
+        }
+    }
+
+    @Test
+    fun sessionScopeSearchPrefillIsOneShotAndNeverSavedInNavigationSaver() {
+        val scope = SessionScope(identity, stubIdentityServices(identity))
+        val staged = SearchForm(
+            keywords = "confidential-quarterly-audit",
+            sources = setOf("src-1"),
+            mailbox = "alice@mail.example",
+        )
+        scope.stageSearchPrefill(staged)
+        assertEquals(staged, scope.consumeSearchPrefill())
+        assertNull(scope.consumeSearchPrefill())
+
+        scope.stageSearchPrefill(staged)
+        scope.onlineSearchDenied.value = true
+        scope.clear()
+        assertNull(scope.consumeSearchPrefill())
+        assertFalse(scope.onlineSearchDenied.value)
+
+        scope.stageSearchPrefill(staged)
+        val navigation = AppNavigationState()
+        navigation.push(AppRoute.MailSearch)
+        val saver = AppNavigationState.saver(identity)
+        val saved = with(saver) { SaverScope { true }.save(navigation) }!!
+        assertFalse(saved.any { it.contains("confidential-quarterly-audit") || it.contains("alice@mail.example") })
+        scope.clear()
+    }
+
+    private fun stubIdentityServices(id: IdentityKey): IdentityServices = object : IdentityServices {
+        override val identity: IdentityKey = id
+        override val settingsRepository: SettingsRepository get() = throw UnsupportedOperationException()
+        override val readStateStore: ReadStateStore get() = throw UnsupportedOperationException()
+        override val imagePermissionStore: ImagePermissionStore get() = throw UnsupportedOperationException()
+        override val cacheMaintenance: CacheMaintenance get() = throw UnsupportedOperationException()
+        override val prefetchStatus: Flow<PrefetchStatusSnapshot> = emptyFlow()
+        override suspend fun cacheUsage(): CacheUsage = throw UnsupportedOperationException()
+        override suspend fun sources(): List<SourceSummary> = emptyList()
+        override suspend fun previews(ids: List<String>): Map<String, String> = emptyMap()
+    }
+
+    private fun wcagContrastRatio(a: Color, b: Color): Double {
+        val la = relativeLuminance(a)
+        val lb = relativeLuminance(b)
+        val lighter = max(la, lb)
+        val darker = min(la, lb)
+        return (lighter + 0.05) / (darker + 0.05)
+    }
+
+    private fun relativeLuminance(color: Color): Double {
+        fun linear(channel: Float): Double {
+            val c = channel.toDouble()
+            return if (c <= 0.03928) c / 12.92 else ((c + 0.055) / 1.055).pow(2.4)
+        }
+        return 0.2126 * linear(color.red) + 0.7152 * linear(color.green) + 0.0722 * linear(color.blue)
+    }
+
+    private fun <Original, Saveable : Any> Saver<Original, Saveable>.roundTrip(value: Original): Original? {
+        val saved = with(this) { SaverScope { true }.save(value) } ?: return null
+        return restore(saved)
     }
 }

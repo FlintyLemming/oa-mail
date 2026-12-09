@@ -1,13 +1,20 @@
 package moe.flinty.oamail.ui
 
 import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.semantics.getOrNull
+import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.SemanticsNodeInteraction
+import androidx.compose.ui.test.assert
+import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performImeAction
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToIndex
 import androidx.compose.ui.test.performSemanticsAction
@@ -162,7 +169,7 @@ class MailSearchTest {
         val dependencies = connectedFakeDependencies()
         dependencies.searchRepository.onlineItems = listOf(testMail("s9", subject = "Kept result"))
         rule.setContent { OAMailApp(dependencies = dependencies) }
-        rule.onNodeWithText("搜索邮件").performClick()
+        rule.onNodeWithTag("mail-advanced-search-button").performClick()
         rule.onNodeWithTag("search-keywords").performTextInput("kept")
         rule.onNodeWithText("搜索").tap()
         rule.onNodeWithText("Kept result").tap()
@@ -171,5 +178,65 @@ class MailSearchTest {
         rule.onNodeWithContentDescription("返回").performClick()
         rule.onNodeWithText("Kept result", useUnmergedTree = true).assertExists()
         assertEquals(1, dependencies.searchRepository.searchCalls)
+    }
+
+    @Test
+    fun homeKeywordAndFiltersPrefillAdvancedSearchWithoutAutoSubmitting() {
+        val dependencies = connectedFakeDependencies()
+        rule.setContent { OAMailApp(dependencies = dependencies) }
+        rule.onNodeWithText("Subject m1", useUnmergedTree = true).assertExists()
+
+        // Apply source filter on MailList and type a keyword without submitting.
+        rule.onNodeWithTag("mail-filter-button").performClick()
+        rule.waitUntil(5_000) {
+            rule.onAllNodes(androidx.compose.ui.test.hasText("Primary archive"), useUnmergedTree = true)
+                .fetchSemanticsNodes().size == 1
+        }
+        rule.onNodeWithText("Primary archive").performClick()
+        rule.onNodeWithText("应用").performScrollTo().performClick()
+        rule.waitUntil(5_000) { dependencies.mailRepository.queries.lastOrNull()?.sourceIds == setOf(TEST_SOURCE_ID) }
+
+        rule.onNodeWithTag("mail-search-bar").performTextInput("invoice")
+        rule.onNodeWithTag("mail-advanced-search-button").performClick()
+
+        rule.onNodeWithTag("search-keywords").assert(hasEditableText("invoice"))
+        rule.waitUntil(5_000) {
+            rule.onAllNodes(androidx.compose.ui.test.hasText("Primary archive"), useUnmergedTree = true)
+                .fetchSemanticsNodes().size == 1
+        }
+        rule.onNodeWithText("Primary archive").assertIsSelected()
+        assertEquals(0, dependencies.searchRepository.searchCalls)
+
+        rule.onNodeWithTag("search-keywords-clear").performClick()
+        rule.onNodeWithTag("search-keywords").assert(hasEditableText(""))
+    }
+
+    @Test
+    fun onlineDeniedKeepsMailboxEditableAndRoutesImeSearchToLocal() {
+        val recorder = SearchRecorder().apply {
+            onlineFailure = AppFailure.CapabilityDenied
+            localItems = listOf(testMail("loc-1", subject = "Local Denied Result"))
+        }
+        rule.setContent { MailSearchScreen(viewModel = testSearchViewModel(recorder)) }
+        rule.onNodeWithTag("search-keywords").performTextInput("report")
+        rule.onNodeWithText("搜索").tap()
+        rule.onNodeWithText("没有在线搜索权限", substring = true).assertExists()
+
+        scrollToForm()
+        rule.onNodeWithText("搜索").assertIsNotEnabled()
+        rule.onNodeWithTag("search-mailbox").assertIsEnabled()
+        rule.onNodeWithTag("search-mailbox").performTextInput("alice@mail.example")
+
+        rule.onNodeWithTag("search-keywords").performImeAction()
+        rule.waitUntil(5_000) { recorder.queries.any { it.second == SearchScope.LOCAL_CACHE } }
+        val localQuery = recorder.queries.last { it.second == SearchScope.LOCAL_CACHE }.first
+        assertEquals("report", localQuery.keywords)
+        assertEquals(setOf("alice@mail.example"), localQuery.mailboxes)
+        rule.onNodeWithText("仅搜索本机缓存", substring = true).assertExists()
+        rule.onNodeWithText("Local Denied Result", useUnmergedTree = true).assertExists()
+    }
+
+    private fun hasEditableText(expected: String) = SemanticsMatcher("has editable text '$expected'") { node ->
+        node.config.getOrNull(SemanticsProperties.EditableText)?.text == expected
     }
 }

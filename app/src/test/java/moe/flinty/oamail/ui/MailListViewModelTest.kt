@@ -10,7 +10,10 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.test.StandardTestDispatcher
@@ -20,6 +23,13 @@ import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
 import kotlinx.coroutines.withContext
+import moe.flinty.oamail.attachment.AttachmentExporter
+import moe.flinty.oamail.attachment.AttachmentRepository
+import moe.flinty.oamail.attachment.ShareLeaseStore
+import moe.flinty.oamail.cache.CacheMaintenance
+import moe.flinty.oamail.cache.CacheUsage
+import moe.flinty.oamail.cache.MIB
+import moe.flinty.oamail.connection.ConnectionRepository
 import moe.flinty.oamail.core.AppFailure
 import moe.flinty.oamail.core.AppFailureException
 import moe.flinty.oamail.core.AttachmentPresence
@@ -28,12 +38,16 @@ import moe.flinty.oamail.core.IdentityKey
 import moe.flinty.oamail.core.MailKey
 import moe.flinty.oamail.core.ReadStatus
 import moe.flinty.oamail.core.SessionStamp
+import moe.flinty.oamail.mail.ArchivePage
+import moe.flinty.oamail.mail.DefaultMailRepository
 import moe.flinty.oamail.mail.FetchedMime
 import moe.flinty.oamail.mail.ListQuery
 import moe.flinty.oamail.mail.MailRepository
 import moe.flinty.oamail.mail.MailSummary
 import moe.flinty.oamail.mail.MailWindow
 import moe.flinty.oamail.mail.MetadataCompleteness
+import moe.flinty.oamail.mail.OpenArchiverApi
+import moe.flinty.oamail.mail.PreloadedCachedPage
 import moe.flinty.oamail.mail.SearchPage
 import moe.flinty.oamail.mail.SearchQuery
 import moe.flinty.oamail.mail.SearchRepository
@@ -43,10 +57,20 @@ import moe.flinty.oamail.mail.SourceSummary
 import moe.flinty.oamail.prefetch.NetworkEligibilityProvider
 import moe.flinty.oamail.prefetch.NetworkSnapshot
 import moe.flinty.oamail.prefetch.PrefetchScheduler
+import moe.flinty.oamail.prefetch.PrefetchStatusSnapshot
 import moe.flinty.oamail.prefetch.TriggerReason
+import moe.flinty.oamail.reader.BodyRepository
+import moe.flinty.oamail.reader.ExternalImagePolicy
+import moe.flinty.oamail.reader.ReadingSession
+import moe.flinty.oamail.state.Appearance
+import moe.flinty.oamail.state.ImagePermissionStore
+import moe.flinty.oamail.state.PrefetchPolicy
 import moe.flinty.oamail.state.ReadFacts
 import moe.flinty.oamail.state.ReadStateStore
+import moe.flinty.oamail.state.ReadingDensity
+import moe.flinty.oamail.state.SettingsRepository
 import moe.flinty.oamail.state.SettingsSnapshot
+import moe.flinty.oamail.state.ThemeMode
 import moe.flinty.oamail.state.UndoReadToken
 import moe.flinty.oamail.ui.mail.MailListViewModel
 import moe.flinty.oamail.ui.mail.MailSearchViewModel
@@ -60,6 +84,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -838,6 +863,246 @@ class MailListViewModelTest {
         assertEquals(listOf(1, 2), searchRepo.calls.map { it.first.page })
     }
 
+    @Test
+    fun coldStartPreloadHydratesMailListSynchronouslyOnFrameOneWithoutSpinner() = runTest(testDispatcher) {
+        val gate = CompletableDeferred<Unit>()
+        val cached = listOf(mail("preloaded-1", sentSeconds = 200), mail("preloaded-2", sentSeconds = 100))
+        val remote = listOf(mail("remote-fresh", sentSeconds = 300), mail("preloaded-1", sentSeconds = 200))
+        val persistedSyncAt = 1_700_000_005_000L
+        val nowMillis = 1_700_000_100_000L
+
+        val repo = FakeUnitMailRepository(
+            cachedItems = cached,
+            onlineItems = remote,
+            persistedLastSyncedAtMillis = persistedSyncAt,
+            refreshGate = gate,
+            preloadedInitialPage = PreloadedCachedPage(
+                query = ListQuery(),
+                window = MailWindow(
+                    items = cached,
+                    failedSources = emptySet(),
+                    endReached = false,
+                    orderingComplete = true,
+                ),
+                lastSyncedAtMillis = persistedSyncAt,
+            ),
+        )
+
+        val vm = createMailListVm(mailRepository = repo, clockMillis = { nowMillis })
+
+        // Verify synchronous Frame-1 state BEFORE any coroutine runs (zero loading-spinner frame!).
+        val frameOne = vm.state.value
+        assertTrue("Preloaded cache must mark list initialized synchronously on Frame 1", frameOne.initialized)
+        assertFalse("Preloaded cache must never show loading spinner on Frame 1", frameOne.loading)
+        assertEquals(listOf("preloaded-1", "preloaded-2"), frameOne.items.map { it.key.id })
+        assertFalse(frameOne.endReached)
+        assertEquals(
+            MailSyncStatus.Syncing(SyncTriggerSource.AUTO, lastSyncedAtMillis = persistedSyncAt),
+            frameOne.syncStatus,
+        )
+        assertTrue("Preload must skip redundant initial readAllCachedPage", repo.readAllCachedCalls.isEmpty())
+        assertEquals("Preload must skip redundant initial lastSyncedAtMillis", 0, repo.lastSyncedAtCalls.get())
+
+        // Start background online sync without completing remote gate.
+        runCurrent()
+        assertTrue(vm.state.value.initialized)
+        assertFalse(vm.state.value.loading)
+        assertEquals(listOf("preloaded-1", "preloaded-2"), vm.state.value.items.map { it.key.id })
+        assertTrue(repo.readAllCachedCalls.isEmpty())
+        assertEquals(0, repo.lastSyncedAtCalls.get())
+        assertEquals(1, repo.refreshCalls.get())
+
+        // Complete remote sync and verify smooth transition to online window.
+        gate.complete(Unit)
+        runCurrent()
+        assertEquals(listOf("remote-fresh", "preloaded-1"), vm.state.value.items.map { it.key.id })
+        assertEquals(MailSyncStatus.Synced(nowMillis, recent = true), vm.state.value.syncStatus)
+    }
+
+    @Test
+    fun coldStartPreloadSupportsOfflinePaginationFromPreloadedOffset() = runTest(testDispatcher) {
+        val page1 = listOf(mail("c-1", sentSeconds = 300), mail("c-2", sentSeconds = 200))
+        val page2 = listOf(mail("c-3", sentSeconds = 100))
+        val lastSync = 1_700_000_005_000L
+        val repo = FakeUnitMailRepository(
+            cachedItems = page1 + page2,
+            persistedLastSyncedAtMillis = lastSync,
+            refreshFailure = AppFailure.Network,
+            preloadedInitialPage = PreloadedCachedPage(
+                query = ListQuery(),
+                window = MailWindow(
+                    items = page1,
+                    failedSources = emptySet(),
+                    endReached = false,
+                    orderingComplete = true,
+                ),
+                lastSyncedAtMillis = lastSync,
+            ),
+        )
+
+        val vm = createMailListVm(mailRepository = repo)
+
+        // Frame 1 immediately displays preloaded page 1.
+        assertTrue(vm.state.value.initialized)
+        assertFalse(vm.state.value.loading)
+        assertEquals(listOf("c-1", "c-2"), vm.state.value.items.map { it.key.id })
+
+        runCurrent()
+        assertTrue(vm.state.value.offline)
+        assertEquals(MailSyncStatus.Offline(lastSyncedAtMillis = lastSync), vm.state.value.syncStatus)
+        assertTrue(repo.readAllCachedCalls.isEmpty())
+
+        // Scrolling offline must fetch page 2 starting from preloaded offset = 2.
+        vm.loadNext()
+        runCurrent()
+        assertEquals(listOf("c-1", "c-2", "c-3"), vm.state.value.items.map { it.key.id })
+        assertTrue(vm.state.value.endReached)
+        assertEquals(listOf(2 to 50), repo.readAllCachedCalls)
+        assertEquals(0, repo.loadNextCalls.get())
+    }
+
+    @Test
+    fun defaultMailRepositoryColdStartPreloadIsOneShotAndRejectsStaleStamps() {
+        val stamp1 = SessionStamp(identity, epoch = 1L)
+        val stamp2 = SessionStamp(identity, epoch = 2L)
+        val noopApi = object : OpenArchiverApi {
+            override suspend fun sources(stamp: SessionStamp): List<SourceSummary> = emptyList()
+            override suspend fun page(stamp: SessionStamp, sourceId: String, page: Int, limit: Int): ArchivePage =
+                ArchivePage(emptyList(), 0L, page, limit)
+            override suspend fun search(stamp: SessionStamp, query: SearchQuery): SearchPage =
+                SearchPage(emptyList(), 0L, query.page, query.limit)
+            override suspend fun facets(stamp: SessionStamp, field: String, query: String): List<String> = emptyList()
+        }
+        val repo = DefaultMailRepository(
+            api = noopApi,
+            currentStamp = { stamp1 },
+            persistSources = { _, _ -> },
+            persistMetadata = { _, _, _ -> },
+            readCachedWindow = { _, _, _, _ -> emptyList() },
+        )
+        val window = MailWindow(
+            items = listOf(mail("m-1")),
+            failedSources = emptySet(),
+            endReached = true,
+            orderingComplete = true,
+        )
+
+        // Query mismatch does not consume staged preload; matching stamp & query consumes once.
+        repo.stageColdStartPreload(stamp1, ListQuery(), window, lastSyncedAtMillis = 42L)
+        assertNull(repo.consumePreloadedCachedPage(stamp1, ListQuery(mailbox = "alice@mail.example")))
+        val consumed = repo.consumePreloadedCachedPage(stamp1, ListQuery())
+        assertNotNull(consumed)
+        assertEquals(window, consumed!!.window)
+        assertEquals(42L, consumed.lastSyncedAtMillis)
+        assertNull("Preload consumption must be strictly one-shot", repo.consumePreloadedCachedPage(stamp1, ListQuery()))
+
+        // Stale stamp rejects and clears staged preload so a previous session can never leak.
+        repo.stageColdStartPreload(stamp1, ListQuery(), window, lastSyncedAtMillis = 99L)
+        assertNull(repo.consumePreloadedCachedPage(stamp2, ListQuery()))
+        assertNull(repo.consumePreloadedCachedPage(stamp1, ListQuery()))
+    }
+
+    @Test
+    fun appViewModelHydratesConnectedAppearanceAndFailuresSynchronouslyFromColdStartPreload() = runTest(testDispatcher) {
+        val stamp = SessionStamp(identity, epoch = 1L)
+        val preloadedAppearance = Appearance(
+            theme = ThemeMode.DARK,
+            dynamicColor = false,
+            density = ReadingDensity.COMFORTABLE,
+        )
+        val settingsUpdates = MutableSharedFlow<SettingsSnapshot>(replay = 0)
+        val services = FakeUnitIdentityServices(identity, settingsUpdates)
+        val preload = ColdStartPreload(
+            stamp = stamp,
+            appearance = preloadedAppearance,
+            initialCachedPage = MailWindow(listOf(mail("m-1")), emptySet(), endReached = true, orderingComplete = true),
+            lastSyncedAtMillis = 1_700_000_000_000L,
+            failure = null,
+            identityServices = services,
+        )
+        val deps = FakeUnitAppDependencies(
+            initialSession = stamp,
+            preload = preload,
+            services = services,
+        )
+
+        val appVm = createAppVm(deps)
+
+        // Frame-1 check BEFORE runCurrent(): directly in Connected with preloaded Appearance!
+        val initialConnected = appVm.state.value as? AppState.Connected
+        assertNotNull("Expected synchronous Connected state from ColdStartPreload", initialConnected)
+        assertEquals(stamp, initialConnected!!.stamp)
+        assertEquals(preloadedAppearance, appVm.appearance.value)
+
+        // Running startup joins startSession(triggerAppStart = true) and keeps the exact same SessionScope.
+        runCurrent()
+        assertEquals(1, deps.startSessionCalls.get())
+        assertEquals(true, deps.lastTriggerAppStart)
+        val resolvedConnected = appVm.state.value as AppState.Connected
+        assertSame("SessionScope must be preserved across resolve() so MailListViewModel is not recreated", initialConnected.scope, resolvedConnected.scope)
+        assertEquals(preloadedAppearance, appVm.appearance.value)
+
+        // Subsequent live settings emission updates appearance cleanly.
+        val updatedAppearance = Appearance(theme = ThemeMode.LIGHT, dynamicColor = true, density = ReadingDensity.COMPACT)
+        settingsUpdates.emit(SettingsSnapshot(PrefetchPolicy(), updatedAppearance, 512L * MIB, revision = 2L))
+        runCurrent()
+        assertEquals(updatedAppearance, appVm.appearance.value)
+
+        // Preloaded null stamp starts synchronously in NeedsConnection (never Restoring).
+        val disconnectedDeps = FakeUnitAppDependencies(
+            initialSession = null,
+            preload = ColdStartPreload(stamp = null),
+            services = services,
+        )
+        val disconnectedVm = createAppVm(disconnectedDeps)
+        assertEquals(AppState.NeedsConnection, disconnectedVm.state.value)
+
+        // Preloaded KeyUnavailable starts synchronously in KeyUnavailable (never Restoring).
+        val keyLostDeps = FakeUnitAppDependencies(
+            initialSession = null,
+            preload = ColdStartPreload(stamp = null, failure = AppFailure.KeyUnavailable),
+            services = services,
+            startFailure = AppFailure.KeyUnavailable,
+        )
+        val keyLostVm = createAppVm(keyLostDeps)
+        assertEquals(AppState.KeyUnavailable, keyLostVm.state.value)
+
+        // Late preload arrival (still running at VM creation) transitions cleanly and seeds appearance immediately.
+        val lateSettingsFlow = MutableSharedFlow<SettingsSnapshot>(replay = 0)
+        val lateServices = FakeUnitIdentityServices(identity, lateSettingsFlow)
+        val lateGate = CompletableDeferred<Unit>()
+        val lateDeps = FakeUnitAppDependencies(
+            initialSession = null,
+            preload = null,
+            services = lateServices,
+            startGate = lateGate,
+            onStartComplete = {
+                it.preload = ColdStartPreload(
+                    stamp = stamp,
+                    appearance = preloadedAppearance,
+                    identityServices = lateServices,
+                )
+                stamp
+            },
+        )
+        val lateVm = createAppVm(lateDeps)
+        runCurrent()
+        assertEquals(AppState.Restoring, lateVm.state.value)
+        assertEquals(Appearance(), lateVm.appearance.value)
+        lateGate.complete(Unit)
+        runCurrent()
+        assertTrue(lateVm.state.value is AppState.Connected)
+        assertEquals(preloadedAppearance, lateVm.appearance.value)
+    }
+
+    private fun createAppVm(dependencies: AppDependencies): AppViewModel {
+        val factory = object : ViewModelProvider.Factory {
+            @Suppress("UNCHECKED_CAST")
+            override fun <T : ViewModel> create(modelClass: Class<T>): T = AppViewModel(dependencies) as T
+        }
+        return ViewModelProvider.create(viewModelStore, factory)["app-${++vmCounter}", AppViewModel::class.java]
+    }
+
     private class FakeUnitMailRepository(
         var onlineItems: List<MailSummary> = emptyList(),
         var cachedItems: List<MailSummary> = emptyList(),
@@ -847,10 +1112,12 @@ class MailListViewModelTest {
         var loadNextFailure: AppFailure? = null,
         var endReached: Boolean = true,
         var refreshGate: CompletableDeferred<Unit>? = null,
+        var preloadedInitialPage: PreloadedCachedPage? = null,
     ) : MailRepository {
         val refreshCalls = AtomicInteger()
         val retryFailedCalls = AtomicInteger()
         val loadNextCalls = AtomicInteger()
+        val lastSyncedAtCalls = AtomicInteger()
         val readAllCachedCalls = mutableListOf<Pair<Int, Int>>()
         var lastListedQuery: ListQuery? = null
         private val flows = mutableMapOf<ListQuery, MutableStateFlow<MailWindow>>()
@@ -912,10 +1179,84 @@ class MailListViewModelTest {
             )
         }
 
-        override suspend fun lastSyncedAtMillis(): Long? = persistedLastSyncedAtMillis
+        override suspend fun lastSyncedAtMillis(): Long? {
+            lastSyncedAtCalls.incrementAndGet()
+            return persistedLastSyncedAtMillis
+        }
+
+        override fun consumePreloadedCachedPage(
+            stamp: SessionStamp?,
+            query: ListQuery,
+        ): PreloadedCachedPage? {
+            if (stamp == null) return null
+            val staged = preloadedInitialPage ?: return null
+            if (staged.query != query) return null
+            preloadedInitialPage = null
+            return staged
+        }
 
         override suspend fun fetchMime(key: MailKey, priority: FetchPriority): FetchedMime =
             throw AppFailureException(AppFailure.Network)
+    }
+
+    private class FakeUnitIdentityServices(
+        override val identity: IdentityKey,
+        settingsFlow: Flow<SettingsSnapshot>,
+    ) : IdentityServices {
+        override val settingsRepository: SettingsRepository = object : SettingsRepository {
+            override fun observe(): Flow<SettingsSnapshot> = settingsFlow
+            override suspend fun updatePrefetch(policy: PrefetchPolicy) = Unit
+            override suspend fun updateAppearance(appearance: Appearance) = Unit
+        }
+        override val readStateStore: ReadStateStore = NoOpReadStateStore()
+        override val imagePermissionStore: ImagePermissionStore get() = throw UnsupportedOperationException()
+        override val cacheMaintenance: CacheMaintenance get() = throw UnsupportedOperationException()
+        override val prefetchStatus: Flow<PrefetchStatusSnapshot> = emptyFlow()
+        override suspend fun cacheUsage(): CacheUsage = throw UnsupportedOperationException()
+        override suspend fun sources(): List<SourceSummary> = emptyList()
+        override suspend fun previews(ids: List<String>): Map<String, String> = emptyMap()
+    }
+
+    private class FakeUnitAppDependencies(
+        initialSession: SessionStamp?,
+        var preload: ColdStartPreload?,
+        private val services: IdentityServices,
+        private val startFailure: AppFailure? = null,
+        private val startGate: CompletableDeferred<Unit>? = null,
+        private val onStartComplete: ((FakeUnitAppDependencies) -> SessionStamp?)? = null,
+    ) : AppDependencies {
+        private val sessionFlow = MutableStateFlow(initialSession)
+        val startSessionCalls = AtomicInteger()
+        var lastTriggerAppStart: Boolean? = null
+
+        override val connectionRepository: ConnectionRepository get() = throw UnsupportedOperationException()
+        override val currentSession: StateFlow<SessionStamp?> = sessionFlow
+        override val mailRepository: MailRepository get() = throw UnsupportedOperationException()
+        override val searchRepository: SearchRepository get() = throw UnsupportedOperationException()
+        override val bodyRepository: BodyRepository get() = throw UnsupportedOperationException()
+        override val attachmentRepository: AttachmentRepository get() = throw UnsupportedOperationException()
+        override val attachmentExporter: AttachmentExporter get() = throw UnsupportedOperationException()
+        override val shareLeaseStore: ShareLeaseStore get() = throw UnsupportedOperationException()
+        override val prefetchScheduler: PrefetchScheduler get() = throw UnsupportedOperationException()
+        override val networkEligibilityProvider: NetworkEligibilityProvider get() = throw UnsupportedOperationException()
+        override val externalImagePolicy: ExternalImagePolicy get() = throw UnsupportedOperationException()
+
+        override fun peekColdStartPreload(): ColdStartPreload? = preload
+
+        override suspend fun startSession(triggerAppStart: Boolean): SessionStamp? {
+            startSessionCalls.incrementAndGet()
+            lastTriggerAppStart = triggerAppStart
+            startGate?.await()
+            startFailure?.let { throw AppFailureException(it) }
+            val resolved = if (onStartComplete != null) onStartComplete.invoke(this) else sessionFlow.value
+            sessionFlow.value = resolved
+            return resolved
+        }
+
+        override suspend fun identityServices(identity: IdentityKey): IdentityServices = services
+
+        override suspend fun openReadingSession(key: MailKey): ReadingSession =
+            throw UnsupportedOperationException()
     }
 
     private class FakeUnitSearchRepository(

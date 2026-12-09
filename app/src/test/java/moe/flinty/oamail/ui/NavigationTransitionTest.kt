@@ -1,7 +1,6 @@
 package moe.flinty.oamail.ui
 
 import androidx.activity.BackEventCompat
-import androidx.compose.ui.graphics.TransformOrigin
 import moe.flinty.oamail.core.IdentityKey
 import moe.flinty.oamail.core.MailKey
 import moe.flinty.oamail.ui.settings.SettingCategory
@@ -253,18 +252,24 @@ class NavigationTransitionTest {
     }
 
     @Test
-    fun predictiveBackEdgeDirectionAndTransformOriginRespectSwipeEdge() {
+    fun predictiveBackEdgeDirectionAndCornerRadiusResolution() {
         assertEquals(1, predictiveBackExitDirection(BackEventCompat.EDGE_LEFT))
         assertEquals(-1, predictiveBackExitDirection(BackEventCompat.EDGE_RIGHT))
         assertEquals(1, predictiveBackExitDirection(BackEventCompat.EDGE_NONE))
 
-        assertEquals(TransformOrigin(0.75f, 0.5f), predictiveBackTransformOrigin(BackEventCompat.EDGE_LEFT))
-        assertEquals(TransformOrigin(0.25f, 0.5f), predictiveBackTransformOrigin(BackEventCompat.EDGE_RIGHT))
-        assertEquals(TransformOrigin(0.75f, 0.5f), predictiveBackTransformOrigin(BackEventCompat.EDGE_NONE))
+        // Display corner radius resolves system px / density clamped to [28, 40]dp with 32dp fallback.
+        assertEquals(PREDICTIVE_BACK_FALLBACK_CORNER_DP, resolvePredictiveBackCornerRadiusDp(null, 3f), 0.001f)
+        assertEquals(PREDICTIVE_BACK_FALLBACK_CORNER_DP, resolvePredictiveBackCornerRadiusDp(0, 3f), 0.001f)
+        assertEquals(PREDICTIVE_BACK_FALLBACK_CORNER_DP, resolvePredictiveBackCornerRadiusDp(-12, 3f), 0.001f)
+        assertEquals(PREDICTIVE_BACK_FALLBACK_CORNER_DP, resolvePredictiveBackCornerRadiusDp(96, 0f), 0.001f)
+        assertEquals(PREDICTIVE_BACK_FALLBACK_CORNER_DP, resolvePredictiveBackCornerRadiusDp(96, Float.NaN), 0.001f)
+        assertEquals(PREDICTIVE_BACK_MIN_CORNER_DP, resolvePredictiveBackCornerRadiusDp(60, 3f), 0.001f)
+        assertEquals(34f, resolvePredictiveBackCornerRadiusDp(102, 3f), 0.001f)
+        assertEquals(PREDICTIVE_BACK_MAX_CORNER_DP, resolvePredictiveBackCornerRadiusDp(180, 3f), 0.001f)
     }
 
     @Test
-    fun predictiveBackProgressSanitizationDurationsAndExitFadeCurve() {
+    fun predictiveBackProgressSanitizationDurationsAndCurves() {
         assertEquals(0f, sanitizeBackProgress(-0.5f), 0f)
         assertEquals(0f, sanitizeBackProgress(0f), 0f)
         assertEquals(0.42f, sanitizeBackProgress(0.42f), 0f)
@@ -273,10 +278,10 @@ class NavigationTransitionTest {
         assertEquals(0f, sanitizeBackProgress(Float.POSITIVE_INFINITY), 0f)
         assertEquals(0f, sanitizeBackProgress(Float.NEGATIVE_INFINITY), 0f)
 
-        // Commit duration scales down smoothly as more of the gesture was already dragged.
+        // Phase 2 post-commit duration stays crisp in [220, 260]ms.
         assertEquals(260, predictiveBackCommitDurationMillis(0f))
-        assertEquals(130, predictiveBackCommitDurationMillis(0.5f))
-        assertEquals(100, predictiveBackCommitDurationMillis(1f))
+        assertEquals(240, predictiveBackCommitDurationMillis(0.5f))
+        assertEquals(220, predictiveBackCommitDurationMillis(1f))
         assertEquals(260, predictiveBackCommitDurationMillis(Float.NaN))
 
         // Cancel duration scales up smoothly with how far the gesture was dragged.
@@ -285,10 +290,139 @@ class NavigationTransitionTest {
         assertEquals(220, predictiveBackCancelDurationMillis(1f))
         assertEquals(80, predictiveBackCancelDurationMillis(Float.NaN))
 
-        // Exit fade stays subtle during typical dragging (0..0.5) and finishes cleanly at 1.0.
-        assertEquals(0f, PredictiveBackExitFadeEasing.transform(0f), 0.001f)
-        assertTrue(PredictiveBackExitFadeEasing.transform(0.5f) < 0.25f)
-        assertEquals(1f, PredictiveBackExitFadeEasing.transform(1f), 0.001f)
+        // Standard Android decelerate drag curve responds briskly on initial pull and settles at 1.0.
+        assertEquals(0f, PredictiveBackProgressEasing.transform(0f), 0.001f)
+        assertTrue(PredictiveBackProgressEasing.transform(0.25f) > 0.5f)
+        assertEquals(1f, PredictiveBackProgressEasing.transform(1f), 0.001f)
+
+        // Commit motion & fade curves map [0, 1] -> [0, 1] cleanly.
+        assertEquals(0f, PredictiveBackCommitEasing.transform(0f), 0.001f)
+        assertEquals(1f, PredictiveBackCommitEasing.transform(1f), 0.001f)
+        assertEquals(0f, PredictiveBackCommitFadeEasing.transform(0f), 0.001f)
+        assertEquals(1f, PredictiveBackCommitFadeEasing.transform(1f), 0.001f)
+    }
+
+    @Test
+    fun computePredictiveBackDragFrameKeepsOpaqueRoundedFloatingCardAndDimmedIncoming() {
+        val widthPx = 1080f
+        val heightPx = 2400f
+        val density = 3f
+
+        val start = computePredictiveBackDragFrame(
+            rawProgress = 0f,
+            swipeEdge = BackEventCompat.EDGE_LEFT,
+            widthPx = widthPx,
+            heightPx = heightPx,
+            density = density,
+        )
+        assertEquals(1f, start.outgoing.scale, 0.001f)
+        assertEquals(0f, start.outgoing.translationX, 0.001f)
+        assertEquals(0f, start.outgoing.translationY, 0.001f)
+        assertEquals(0f, start.outgoing.cornerRadiusPx, 0.001f)
+        assertEquals(0f, start.outgoing.shadowElevationPx, 0.001f)
+        assertEquals(1f, start.outgoing.alpha, 0.001f)
+        assertEquals(1f, start.incoming.scale, 0.001f)
+        assertEquals(-widthPx * PREDICTIVE_BACK_INCOMING_PARALLAX_FRACTION, start.incoming.translationX, 0.01f)
+        assertEquals(0f, start.scrimAlpha, 0.001f)
+
+        // Mid-drag stays 100% opaque while scaling, rounding, casting shadow, and dimming incoming.
+        val mid = computePredictiveBackDragFrame(
+            rawProgress = 0.5f,
+            swipeEdge = BackEventCompat.EDGE_LEFT,
+            widthPx = widthPx,
+            heightPx = heightPx,
+            density = density,
+        )
+        assertEquals(1f, mid.outgoing.alpha, 0f)
+        assertTrue(mid.outgoing.scale in PREDICTIVE_BACK_DRAG_TARGET_SCALE..0.98f)
+        assertTrue(mid.outgoing.cornerRadiusPx > 0f)
+        assertTrue(mid.outgoing.shadowElevationPx > 0f)
+        assertTrue(mid.outgoing.translationX > 0f)
+        assertEquals(1f, mid.incoming.scale, 0f)
+        assertTrue(mid.incoming.translationX > start.incoming.translationX && mid.incoming.translationX < 0f)
+        assertTrue(mid.scrimAlpha > 0f && mid.scrimAlpha <= PREDICTIVE_BACK_MAX_SCRIM_ALPHA)
+
+        // Full drag reaches 0.90 scale, 100% alpha, full rounded corners & shadow, subtle shift away from edge.
+        val fullLeft = computePredictiveBackDragFrame(
+            rawProgress = 1f,
+            swipeEdge = BackEventCompat.EDGE_LEFT,
+            widthPx = widthPx,
+            heightPx = heightPx,
+            density = density,
+            touchYDeltaPx = 600f,
+        )
+        val fullRight = computePredictiveBackDragFrame(
+            rawProgress = 1f,
+            swipeEdge = BackEventCompat.EDGE_RIGHT,
+            widthPx = widthPx,
+            heightPx = heightPx,
+            density = density,
+            touchYDeltaPx = -600f,
+        )
+        assertEquals(PREDICTIVE_BACK_DRAG_TARGET_SCALE, fullLeft.outgoing.scale, 0.001f)
+        assertEquals(1f, fullLeft.outgoing.alpha, 0f)
+        assertEquals(PREDICTIVE_BACK_FALLBACK_CORNER_DP * density, fullLeft.outgoing.cornerRadiusPx, 0.01f)
+        assertEquals(PREDICTIVE_BACK_MAX_SHADOW_ELEVATION_DP * density, fullLeft.outgoing.shadowElevationPx, 0.01f)
+        assertEquals(PREDICTIVE_BACK_MAX_HORIZONTAL_SHIFT_DP * density, fullLeft.outgoing.translationX, 0.01f)
+        assertEquals(-fullLeft.outgoing.translationX, fullRight.outgoing.translationX, 0.01f)
+        assertTrue(fullLeft.outgoing.translationY in 0.1f..(PREDICTIVE_BACK_MAX_VERTICAL_SHIFT_DP * density + 0.01f))
+        assertEquals(-fullLeft.outgoing.translationY, fullRight.outgoing.translationY, 0.01f)
+        assertEquals(PREDICTIVE_BACK_MAX_SCRIM_ALPHA, fullLeft.scrimAlpha, 0.001f)
+        assertEquals(1f, fullLeft.incoming.scale, 0f)
+    }
+
+    @Test
+    fun computePredictiveBackCommitFrameIsContinuousFromDragAndSettlesCleanly() {
+        val widthPx = 1080f
+        val heightPx = 2400f
+        val density = 3f
+        val dragStart = computePredictiveBackDragFrame(
+            rawProgress = 0.6f,
+            swipeEdge = BackEventCompat.EDGE_RIGHT,
+            widthPx = widthPx,
+            heightPx = heightPx,
+            density = density,
+            touchYDeltaPx = 120f,
+        )
+
+        // At commitFraction = 0f, every transform matches the dragged frame with zero jump.
+        val commitStart = computePredictiveBackCommitFrame(
+            startFrame = dragStart,
+            commitFraction = 0f,
+            swipeEdge = BackEventCompat.EDGE_RIGHT,
+            widthPx = widthPx,
+            density = density,
+        )
+        assertEquals(dragStart.outgoing.scale, commitStart.outgoing.scale, 0.001f)
+        assertEquals(dragStart.outgoing.translationX, commitStart.outgoing.translationX, 0.001f)
+        assertEquals(dragStart.outgoing.translationY, commitStart.outgoing.translationY, 0.001f)
+        assertEquals(dragStart.outgoing.cornerRadiusPx, commitStart.outgoing.cornerRadiusPx, 0.001f)
+        assertEquals(dragStart.outgoing.shadowElevationPx, commitStart.outgoing.shadowElevationPx, 0.001f)
+        assertEquals(dragStart.outgoing.alpha, commitStart.outgoing.alpha, 0.001f)
+        assertEquals(dragStart.incoming.translationX, commitStart.incoming.translationX, 0.001f)
+        assertEquals(dragStart.scrimAlpha, commitStart.scrimAlpha, 0.001f)
+
+        // At commitFraction = 1f, outgoing exits further left with rounded corners and alpha 0; incoming & scrim settle cleanly.
+        val commitEnd = computePredictiveBackCommitFrame(
+            startFrame = dragStart,
+            commitFraction = 1f,
+            swipeEdge = BackEventCompat.EDGE_RIGHT,
+            widthPx = widthPx,
+            density = density,
+        )
+        assertEquals(PREDICTIVE_BACK_COMMIT_TARGET_SCALE, commitEnd.outgoing.scale, 0.001f)
+        assertEquals(
+            dragStart.outgoing.translationX - widthPx * PREDICTIVE_BACK_COMMIT_EXIT_SHIFT_FRACTION,
+            commitEnd.outgoing.translationX,
+            0.01f,
+        )
+        assertEquals(PREDICTIVE_BACK_FALLBACK_CORNER_DP * density, commitEnd.outgoing.cornerRadiusPx, 0.01f)
+        assertEquals(0f, commitEnd.outgoing.shadowElevationPx, 0.001f)
+        assertEquals(0f, commitEnd.outgoing.alpha, 0.001f)
+        assertEquals(1f, commitEnd.incoming.scale, 0.001f)
+        assertEquals(0f, commitEnd.incoming.translationX, 0.001f)
+        assertEquals(1f, commitEnd.incoming.alpha, 0.001f)
+        assertEquals(0f, commitEnd.scrimAlpha, 0.001f)
     }
 
     @Test

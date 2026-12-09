@@ -118,14 +118,52 @@
     <string name="mail_title_sources">所选来源</string>
     <string name="mail_title_mailbox">按邮箱筛选</string>
     <string name="mail_search_entry">搜索邮件</string>
-    <string name="mail_filter_all_sources">全部来源</string>
+    <string name="mail_advanced_search">高级搜索</string>
+    <string name="mail_search_clear">清空搜索</string>
     <string name="mail_filter_sources_count">%1$d 个来源</string>
-    <string name="mail_filter_cached_only">仅看已缓存</string>
+    <string name="mail_filter_state_inactive">未筛选</string>
+    <string name="mail_filter_state_active">已筛选：%1$s</string>
     <string name="mail_offline_hint">网络不可用，正在显示本机缓存</string>
     <string name="mail_partial_sources">部分来源（%1$d 个）未能加载，列表可能不完整</string>
+    <string name="mail_load_more_error">加载更多邮件失败</string>
     <string name="mail_empty">此范围内没有邮件</string>
     <string name="mail_empty_cached">本机没有已缓存正文的邮件（不代表服务器归档为空）</string>
     <string name="mail_empty_error">暂时无法加载邮件列表</string>
+
+    <!-- Sync status -->
+    <string name="sync_status_button_desc">同步状态</string>
+    <string name="sync_status_syncing">正在同步最新邮件…</string>
+    <string name="sync_status_synced">已同步</string>
+    <string name="sync_status_partial_failure">部分来源同步失败</string>
+    <string name="sync_status_offline">无法连接服务器</string>
+    <string name="sync_status_auth_required">连接认证已失效</string>
+    <string name="sync_status_error">同步遇到问题</string>
+    <string name="sync_last_time_label">上次同步：%1$s</string>
+    <string name="sync_time_never">尚未完成同步</string>
+    <string name="sync_time_just_now">刚刚</string>
+    <string name="sync_time_minutes_ago">%1$d 分钟前</string>
+    <string name="sync_time_hours_ago">%1$d 小时前</string>
+    <string name="sync_detail_syncing">正在向服务器获取最新邮件，已缓存的邮件可继续阅读。</string>
+    <string name="sync_detail_synced">所有可见来源均已完成同步。</string>
+    <string name="sync_detail_partial_failure">部分来源（%1$d 个）未能加载，当前继续显示本机缓存。</string>
+    <string name="sync_detail_offline">当前未能连接到服务器，正在显示本机缓存。已缓存正文的邮件可直接离线阅读，联网后会自动重试。</string>
+    <string name="sync_detail_auth_required">API Token 无效或已过期，请在“服务器连接”中更新。已缓存的邮件仍可离线阅读。</string>
+    <string name="sync_action_sync_now">立即同步</string>
+    <string name="sync_action_syncing">同步中…</string>
+    <string name="sync_action_retry_failed_sources">重试失败来源</string>
+    <string name="sync_action_resync_all">全部重新同步</string>
+    <string name="sync_action_open_connection_settings">前往连接设置</string>
+
+    <!-- Inline quick search -->
+    <string name="quick_search_scope_online">服务器搜索 · 约 %1$d 封</string>
+    <string name="quick_search_scope_local">仅搜索本机缓存 · %1$d 封</string>
+    <string name="quick_search_reason_offline">当前离线，已自动切换为本机结果</string>
+    <string name="quick_search_reason_online_denied">当前 Token 无在线搜索权限</string>
+    <string name="quick_search_reason_user_selected">已手动切换为本机结果</string>
+    <string name="quick_search_switch_to_local">改搜本机缓存</string>
+    <string name="quick_search_switch_to_online">搜服务器</string>
+    <string name="quick_search_filter_hint">已应用当前筛选</string>
+    <string name="quick_search_error_local_action">仅搜索本机缓存</string>
     <string name="mail_unknown_sender">（未知发件人）</string>
     <string name="mail_no_subject">（无主题）</string>
     <string name="mail_has_attachment">有附件</string>
@@ -154,7 +192,6 @@
     <string name="filter_mailbox_hint">可直接输入完整邮箱地址；下方仅为建议，不是完整目录</string>
     <string name="filter_mailbox_invalid">邮箱地址格式无效</string>
     <string name="filter_suggestions">建议</string>
-    <string name="filter_cached_hint">只显示正文已保存在本机、可离线阅读的邮件</string>
     <string name="filter_apply">应用</string>
     <string name="filter_clear">清除筛选</string>
 

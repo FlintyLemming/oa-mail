@@ -1,17 +1,10 @@
 package moe.flinty.oamail.ui.connection
 
-import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.SizeTransform
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.animation.scaleIn
-import androidx.compose.animation.scaleOut
 import androidx.compose.animation.shrinkVertically
-import androidx.compose.animation.slideInHorizontally
-import androidx.compose.animation.slideOutHorizontally
-import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -73,9 +66,7 @@ import androidx.compose.ui.state.ToggleableState
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
-import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
-import kotlin.math.roundToInt
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.ViewModelStoreOwner
 import androidx.lifecycle.compose.LifecycleEventEffect
@@ -84,12 +75,10 @@ import kotlinx.coroutines.delay
 import moe.flinty.oamail.R
 import moe.flinty.oamail.core.IdentityKey
 import moe.flinty.oamail.ui.AppDependencies
-import moe.flinty.oamail.ui.NavTransition
-import moe.flinty.oamail.ui.NavigationZIndexTracker
+import moe.flinty.oamail.ui.PredictiveBackHost
 import moe.flinty.oamail.ui.SessionController
+import moe.flinty.oamail.ui.StandardTransitionDirection
 import moe.flinty.oamail.ui.formatFullTime
-import moe.flinty.oamail.ui.predictiveBackContentTransform
-import moe.flinty.oamail.ui.rememberPredictiveBackTransition
 import moe.flinty.oamail.ui.scopedViewModel
 
 private const val TOKEN_REVEAL_MILLIS = 30_000L
@@ -142,11 +131,11 @@ fun ConnectionEditorRoute(
         }
     }
 
-    val motionScheme = MaterialTheme.motionScheme
     val canPredictiveBackToEditor =
         state.showCertificateImport && (!startWithCertificate || state.certificateSummary != null)
-    val certTransition = rememberPredictiveBackTransition(
+    PredictiveBackHost(
         targetState = state.showCertificateImport,
+        contentKey = { if (it) "cert" else "editor" },
         enabled = canPredictiveBackToEditor,
         peekTarget = {
             val current = viewModel.state.value
@@ -161,62 +150,11 @@ fun ConnectionEditorRoute(
             viewModel.closeCertificateImport()
             false
         },
-        label = "connection-cert-import-transition",
-        key = viewModel,
-    )
-    val zIndexTracker = remember(viewModel) { NavigationZIndexTracker() }
-    LaunchedEffect(
-        certTransition.transition.currentState,
-        certTransition.transition.targetState,
-        certTransition.isPredictiveBack,
-    ) {
-        if (!certTransition.isPredictiveBack &&
-            certTransition.transition.currentState == certTransition.transition.targetState
-        ) {
-            zIndexTracker.pruneExcept(if (certTransition.transition.currentState) "cert" else "editor")
-        }
-    }
-    certTransition.transition.AnimatedContent(
-        transitionSpec = {
-            val navDirection = if (targetState) NavTransition.PUSH else NavTransition.POP
-            val targetZIndex = zIndexTracker.resolve(
-                initialKey = if (initialState) "cert" else "editor",
-                targetKey = if (targetState) "cert" else "editor",
-                transition = navDirection,
-                isPredictiveBack = certTransition.isPredictiveBack,
-            )
-            val transform = if (certTransition.isPredictiveBack) {
-                predictiveBackContentTransform(
-                    swipeEdge = certTransition.swipeEdge,
-                    targetContentZIndex = targetZIndex,
-                )
-            } else {
-                val spatial = motionScheme.defaultSpatialSpec<IntOffset>()
-                val scaleSpec = motionScheme.defaultSpatialSpec<Float>()
-                val enterFade = motionScheme.defaultEffectsSpec<Float>()
-                val exitFade = motionScheme.fastEffectsSpec<Float>()
-                if (targetState) {
-                    (slideInHorizontally(animationSpec = spatial) { width -> (width * 0.22f).roundToInt() } +
-                        fadeIn(animationSpec = enterFade))
-                        .togetherWith(
-                            slideOutHorizontally(animationSpec = spatial) { width -> -(width * 0.08f).roundToInt() } +
-                                fadeOut(animationSpec = exitFade) +
-                                scaleOut(animationSpec = scaleSpec, targetScale = 0.96f),
-                        )
-                        .apply { targetContentZIndex = targetZIndex }
-                } else {
-                    (slideInHorizontally(animationSpec = spatial) { width -> -(width * 0.08f).roundToInt() } +
-                        fadeIn(animationSpec = enterFade) +
-                        scaleIn(animationSpec = scaleSpec, initialScale = 0.96f))
-                        .togetherWith(
-                            slideOutHorizontally(animationSpec = spatial) { width -> (width * 0.25f).roundToInt() } +
-                                fadeOut(animationSpec = exitFade),
-                        )
-                        .apply { targetContentZIndex = targetZIndex }
-                }
-            }
-            transform.using(SizeTransform(clip = false))
+        standardDirection = { _, to ->
+            if (to) StandardTransitionDirection.PUSH else StandardTransitionDirection.POP
         },
+        key = viewModel,
+        modifier = Modifier.fillMaxSize(),
     ) { showCert ->
         if (showCert) {
             CertificateImportScreen(

@@ -5,12 +5,15 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.test.assertHeightIsAtLeast
+import androidx.compose.ui.test.assertWidthIsAtLeast
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -89,5 +92,80 @@ class AccessibilityTest {
         }
         rule.onNodeWithText("设置").performClick()
         rule.onAllNodesWithTag("settings-row")[0].assertHeightIsAtLeast(72.dp)
+    }
+
+    @Test
+    fun mailHeaderControlsMeetTouchTargets() {
+        rule.setContent { OAMailApp(dependencies = connectedFakeDependencies()) }
+        rule.onNodeWithTag("mail-list-title").assertExists()
+        rule.onNodeWithTag("mail-sync-status-button")
+            .assertWidthIsAtLeast(48.dp)
+            .assertHeightIsAtLeast(48.dp)
+        rule.onNodeWithTag("mail-search-bar").assertHeightIsAtLeast(48.dp)
+        rule.onNodeWithTag("mail-filter-button")
+            .assertWidthIsAtLeast(48.dp)
+            .assertHeightIsAtLeast(48.dp)
+        rule.onNodeWithTag("mail-advanced-search-button")
+            .assertWidthIsAtLeast(48.dp)
+            .assertHeightIsAtLeast(48.dp)
+        rule.onNodeWithContentDescription("同步状态").assertExists()
+        rule.onNodeWithContentDescription("筛选").assertExists()
+        rule.onNodeWithContentDescription("高级搜索").assertExists()
+    }
+
+    @Test
+    fun mailHeaderSearchAndSyncControlsStayNonOverlappingAtDoubleFontScale() {
+        rule.setContent {
+            val base = LocalDensity.current
+            CompositionLocalProvider(LocalDensity provides Density(base.density, 2.0f)) {
+                OAMailApp(dependencies = connectedFakeDependencies())
+            }
+        }
+        rule.onNodeWithTag("mail-search-bar").performTextInput("audit")
+        rule.waitForIdle()
+
+        val titleNode = rule.onNodeWithTag("mail-list-title")
+        val syncNode = rule.onNodeWithTag("mail-sync-status-button")
+            .assertWidthIsAtLeast(48.dp)
+            .assertHeightIsAtLeast(48.dp)
+        val searchNode = rule.onNodeWithTag("mail-search-bar")
+            .assertHeightIsAtLeast(48.dp)
+        val clearNode = rule.onNodeWithTag("mail-search-clear")
+            .assertWidthIsAtLeast(48.dp)
+            .assertHeightIsAtLeast(48.dp)
+        val filterNode = rule.onNodeWithTag("mail-filter-button")
+            .assertWidthIsAtLeast(48.dp)
+            .assertHeightIsAtLeast(48.dp)
+        val advancedNode = rule.onNodeWithTag("mail-advanced-search-button")
+            .assertWidthIsAtLeast(48.dp)
+            .assertHeightIsAtLeast(48.dp)
+
+        val titleBounds = titleNode.getUnclippedBoundsInRoot()
+        val syncBounds = syncNode.getUnclippedBoundsInRoot()
+        val searchBounds = searchNode.getUnclippedBoundsInRoot()
+        val clearBounds = clearNode.getUnclippedBoundsInRoot()
+        val filterBounds = filterNode.getUnclippedBoundsInRoot()
+        val advancedBounds = advancedNode.getUnclippedBoundsInRoot()
+
+        assertTrue(
+            "sync button (${syncBounds.left}) must not overlap title (${titleBounds.right}) at 2x font scale",
+            syncBounds.left >= titleBounds.right,
+        )
+        assertTrue(
+            "filter button (${filterBounds.left}) must not overlap search bar (${searchBounds.right}) at 2x font scale",
+            searchBounds.right <= filterBounds.left,
+        )
+        assertTrue(
+            "advanced search button (${advancedBounds.left}) must not overlap filter button (${filterBounds.right}) at 2x font scale",
+            filterBounds.right <= advancedBounds.left,
+        )
+        assertTrue(
+            "search bar should retain usable width at 2x font scale, was ${searchBounds.right - searchBounds.left}",
+            searchBounds.right - searchBounds.left >= 120.dp,
+        )
+        assertTrue(
+            "clear button (${clearBounds.left}..${clearBounds.right}) should stay inside search bar (${searchBounds.left}..${searchBounds.right})",
+            clearBounds.left >= searchBounds.left && clearBounds.right <= searchBounds.right + 1.dp,
+        )
     }
 }

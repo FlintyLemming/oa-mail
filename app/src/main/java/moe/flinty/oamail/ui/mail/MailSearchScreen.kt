@@ -89,7 +89,13 @@ fun MailSearchRoute(
     navigation: AppNavigationState,
 ) {
     val viewModel = scopedViewModel(owner, key = "mail-search") {
-        MailSearchViewModel(dependencies.searchRepository, scope.services.readStateStore, scope.services::sources)
+        MailSearchViewModel(
+            searchRepository = dependencies.searchRepository,
+            readStateStore = scope.services.readStateStore,
+            loadSources = scope.services::sources,
+            initialForm = scope.consumeSearchPrefill() ?: SearchForm(),
+            sharedOnlineDenied = scope.onlineSearchDenied,
+        )
     }
     val settings by remember(scope) { scope.services.settingsRepository.observe() }
         .collectAsStateWithLifecycle(initialValue = null)
@@ -181,9 +187,27 @@ fun MailSearchScreen(
                         value = form.keywords,
                         onValueChange = { viewModel.update(form.copy(keywords = it)) },
                         label = { Text(stringResource(R.string.search_keywords)) },
+                        trailingIcon = if (form.keywords.isNotEmpty()) {
+                            {
+                                IconButton(
+                                    onClick = { viewModel.update(form.copy(keywords = "")) },
+                                    shapes = IconButtonDefaults.shapes(),
+                                    modifier = Modifier
+                                        .size(48.dp)
+                                        .testTag("search-keywords-clear"),
+                                ) {
+                                    Icon(
+                                        painter = painterResource(R.drawable.ic_close),
+                                        contentDescription = stringResource(R.string.mail_search_clear),
+                                    )
+                                }
+                            }
+                        } else {
+                            null
+                        },
                         singleLine = true,
                         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-                        keyboardActions = KeyboardActions(onSearch = { submit(false) }),
+                        keyboardActions = KeyboardActions(onSearch = { submit(state.onlineDenied) }),
                         modifier = Modifier
                             .fillMaxWidth()
                             .testTag("search-keywords"),
@@ -210,7 +234,7 @@ fun MailSearchScreen(
                         value = form.mailbox,
                         label = R.string.search_mailbox,
                         hint = R.string.filter_mailbox_hint,
-                        enabled = !state.onlineDenied || state.scope == SearchScope.LOCAL_CACHE,
+                        enabled = true,
                         suggestions = if (state.suggestionField == SuggestionField.MAILBOX) state.suggestions else emptyList(),
                         onChange = {
                             viewModel.update(form.copy(mailbox = it))
@@ -220,6 +244,7 @@ fun MailSearchScreen(
                             viewModel.update(form.copy(mailbox = it))
                             viewModel.clearSuggestions()
                         },
+                        fieldTestTag = "search-mailbox",
                     )
                     AddressField(
                         value = form.from,
@@ -436,6 +461,7 @@ private fun AddressField(
     suggestions: List<String>,
     onChange: (String) -> Unit,
     onPick: (String) -> Unit,
+    fieldTestTag: String? = null,
 ) {
     val motionScheme = MaterialTheme.motionScheme
     OutlinedTextField(
@@ -446,7 +472,9 @@ private fun AddressField(
         supportingText = { Text(stringResource(hint)) },
         singleLine = true,
         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email, autoCorrectEnabled = false),
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier
+            .fillMaxWidth()
+            .then(if (fieldTestTag != null) Modifier.testTag(fieldTestTag) else Modifier),
     )
     AnimatedVisibility(
         visible = suggestions.isNotEmpty(),
