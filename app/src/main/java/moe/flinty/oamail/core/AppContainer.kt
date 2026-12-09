@@ -9,6 +9,7 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -18,6 +19,8 @@ import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import moe.flinty.oamail.attachment.AttachmentExporter
 import moe.flinty.oamail.attachment.AttachmentRepository
@@ -66,12 +69,15 @@ import moe.flinty.oamail.reader.DefaultBodyRepository
 import moe.flinty.oamail.reader.ExternalImageLoader
 import moe.flinty.oamail.reader.ExternalImagePolicy
 import moe.flinty.oamail.reader.HtmlSanitizer
+import moe.flinty.oamail.reader.ReadingSession
 import moe.flinty.oamail.state.DefaultImagePermissionStore
 import moe.flinty.oamail.state.SettingsRepository
 import moe.flinty.oamail.state.SettingsSnapshot
+import moe.flinty.oamail.ui.AppDependencies
+import moe.flinty.oamail.ui.IdentityServices
 
 @OptIn(ExperimentalCoroutinesApi::class)
-class AppContainer(context: Context) {
+class AppContainer(context: Context) : AppDependencies {
     val applicationContext: Context = context.applicationContext
     val applicationScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     val sessionRuntime = SessionRuntime()
@@ -111,7 +117,7 @@ class AppContainer(context: Context) {
         },
     )
 
-    val shareLeaseStore: DefaultShareLeaseStore = DefaultShareLeaseStore(
+    override val shareLeaseStore: DefaultShareLeaseStore = DefaultShareLeaseStore(
         context = applicationContext,
         currentStamp = { sessionRuntime.current.value ?: throw StaleSessionException() },
         storageHandleFor = storageRuntime::getOrOpen,
@@ -150,7 +156,7 @@ class AppContainer(context: Context) {
             }
         }
     }
-    val externalImagePolicy: ExternalImagePolicy = ExternalImagePolicy(
+    override val externalImagePolicy: ExternalImagePolicy = ExternalImagePolicy(
         allowedSendersFlow = allowedExternalImageSenders,
         scope = applicationScope,
     )
@@ -196,32 +202,32 @@ class AppContainer(context: Context) {
     val openArchiverApi: OpenArchiverApi = DefaultOpenArchiverApi(sessionNetwork)
     val remoteContentSource = RemoteContentSource(sessionNetwork)
     val resourceAccessPolicy = ResourceAccessPolicy()
-    val mailRepository: MailRepository = DefaultMailRepository(
+    override val mailRepository: MailRepository = DefaultMailRepository(
         api = openArchiverApi,
         remoteContentSource = remoteContentSource,
         downloadCoordinator = downloadCoordinator,
         currentStamp = { sessionRuntime.current.value ?: throw StaleSessionException() },
         storageHandleFor = storageRuntime::getOrOpen,
     )
-    val searchRepository: SearchRepository = DefaultSearchRepository(
+    override val searchRepository: SearchRepository = DefaultSearchRepository(
         api = openArchiverApi,
         currentStamp = { sessionRuntime.current.value ?: throw StaleSessionException() },
         cacheManagerFor = { identity -> storageRuntime.getOrOpen(identity).cacheManager },
     )
     val htmlSanitizer = HtmlSanitizer()
-    val bodyRepository: BodyRepository = DefaultBodyRepository(
+    override val bodyRepository: BodyRepository = DefaultBodyRepository(
         mailRepository = mailRepository,
         currentStamp = { sessionRuntime.current.value ?: throw StaleSessionException() },
         storageHandleFor = storageRuntime::getOrOpen,
         htmlSanitizer = htmlSanitizer,
     )
-    val attachmentRepository: AttachmentRepository = DefaultAttachmentRepository(
+    override val attachmentRepository: AttachmentRepository = DefaultAttachmentRepository(
         remoteContentSource = remoteContentSource,
         downloadCoordinator = downloadCoordinator,
         currentStamp = { sessionRuntime.current.value ?: throw StaleSessionException() },
         storageHandleFor = storageRuntime::getOrOpen,
     )
-    val attachmentExporter: AttachmentExporter = DefaultAttachmentExporter(
+    override val attachmentExporter: AttachmentExporter = DefaultAttachmentExporter(
         contentResolver = applicationContext.contentResolver,
         remoteContentSource = remoteContentSource,
         downloadCoordinator = downloadCoordinator,
@@ -246,7 +252,7 @@ class AppContainer(context: Context) {
         prefetchRunner = prefetchRunner,
         persistentEpochFor = sessionNetwork::persistentSessionEpoch,
     )
-    val prefetchScheduler: PrefetchScheduler = defaultPrefetchScheduler
+    override val prefetchScheduler: PrefetchScheduler = defaultPrefetchScheduler
 
     private val prefetchRunnerLifecycleParticipant = object : IdentityLifecycle.Participant {
         override suspend fun stop(identity: IdentityKey) = prefetchRunner.cancelIdentity(identity)
@@ -268,14 +274,18 @@ class AppContainer(context: Context) {
         ),
     )
 
-    val connectionRepository: ConnectionRepository = DefaultConnectionRepository(
-        records,
-        sessionRuntime,
-        identityLifecycle,
-        sessionNetwork,
-        connectionCoordinator,
-        ConnectionVerifier()::verify,
+    private val trackedConnections = SavedConnectionTracker(
+        DefaultConnectionRepository(
+            records,
+            sessionRuntime,
+            identityLifecycle,
+            sessionNetwork,
+            connectionCoordinator,
+            ConnectionVerifier()::verify,
+        ),
     )
+    override val connectionRepository: ConnectionRepository = trackedConnections
+    override val currentSession: StateFlow<SessionStamp?> = sessionRuntime.current
 
     // Startup Steps 4 & 5: Restore sealed session -> CacheRecovery.reconcile -> PrefetchScheduler.reconcile -> APP_START.
     private val startupBootstrap = PrefetchStartupBootstrap(
@@ -340,6 +350,39 @@ class AppContainer(context: Context) {
 
     suspend fun bootstrap(triggerAppStart: Boolean = true): SessionStamp? =
         startupBootstrap.bootstrap(triggerAppStart = triggerAppStart)
+
+    override suspend fun startSession(triggerAppStart: Boolean): SessionStamp? =
+        bootstrap(triggerAppStart = triggerAppStart)
+
+    private val identityServicesMutex = Mutex()
+    private var identityServicesCache: ContainerIdentityServices? = null
+
+    override suspend fun identityServices(identity: IdentityKey): IdentityServices {
+        val saved = trackedConnections.saved.value?.takeIf { it.identity == identity }
+            ?: throw StaleSessionException()
+        return identityServicesMutex.withLock {
+            identityServicesCache?.takeIf { it.identity == identity && it.baseline == saved.baseline }
+                ?: ContainerIdentityServices(
+                    identity = identity,
+                    baseline = saved.baseline,
+                    handle = storageRuntime.getOrOpen(identity),
+                    api = openArchiverApi,
+                    currentStamp = { sessionRuntime.current.value },
+                ).also { identityServicesCache = it }
+        }
+    }
+
+    override suspend fun openReadingSession(key: MailKey): ReadingSession {
+        val services = identityServices(key.identity)
+        return ReadingSession.openForeground(
+            key = key,
+            bodyRepository = bodyRepository,
+            readStateStore = services.readStateStore,
+            storageHandleFor = storageRuntime::getOrOpen,
+            currentStamp = { sessionRuntime.current.value ?: throw StaleSessionException() },
+            externalImageLoader = externalImageLoader,
+        )
+    }
 
     suspend fun settingsRepositoryFor(identity: IdentityKey): SettingsRepository =
         storageRuntime.getOrOpen(identity).settingsRepository

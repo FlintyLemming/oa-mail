@@ -1,0 +1,117 @@
+package moe.flinty.oamail.ui
+
+import androidx.compose.runtime.saveable.SaverScope
+import java.time.Instant
+import moe.flinty.oamail.R
+import moe.flinty.oamail.connection.Capability
+import moe.flinty.oamail.connection.ConnectionCapabilities
+import moe.flinty.oamail.connection.VerifiedConnection
+import moe.flinty.oamail.core.AppFailure
+import moe.flinty.oamail.core.IdentityKey
+import moe.flinty.oamail.core.MailKey
+import moe.flinty.oamail.mail.cachedBodyPreview
+import moe.flinty.oamail.ui.connection.StageStatus
+import moe.flinty.oamail.ui.connection.TestStage
+import moe.flinty.oamail.ui.connection.stagesFor
+import moe.flinty.oamail.ui.connection.stagesForFailure
+import moe.flinty.oamail.ui.settings.SettingCategory
+import moe.flinty.oamail.ui.settings.SettingsCatalog
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class UiLogicTest {
+    private val identity = IdentityKey("https://archive.example/api/v1/", "user-1")
+
+    @Test
+    fun previewUsesOnlyExtractedBodyTextCollapsedToOneLine() {
+        assertNull(cachedBodyPreview("Subject\nAlice\nalice@mail.example"))
+        assertEquals("Hello world again", cachedBodyPreview("Subject\u001E  Hello\n\n world\tagain  "))
+        assertEquals(10, cachedBodyPreview("h\u001E" + "x".repeat(50), maxChars = 10)!!.length)
+        assertNull(cachedBodyPreview("h\u001E   \n "))
+    }
+
+    @Test
+    fun settingsSearchMatchesOnlyFixedLocalStrings() {
+        val strings = mapOf(
+            R.string.settings_item_density to "阅读密度",
+            R.string.settings_item_density_desc to "邮件列表的紧凑或舒适布局",
+        )
+        val results = SettingsCatalog.search("密度") { strings[it].orEmpty() }
+        assertEquals(listOf(R.string.settings_item_density), results.map { it.titleRes })
+        assertEquals(SettingCategory.APPEARANCE, results.single().category)
+        assertTrue(SettingsCatalog.search("   ") { "anything" }.isEmpty())
+        assertTrue(SettingsCatalog.search("token-value") { strings[it].orEmpty() }.isEmpty())
+    }
+
+    @Test
+    fun everyCategoryIsReachableFromTheCatalog() {
+        val categories = SettingsCatalog.entries.map { it.category }.toSet()
+        assertEquals(SettingCategory.entries.toSet(), categories)
+    }
+
+    @Test
+    fun transportFailuresStopAtTlsStageAndAuthAtIdentity() {
+        val tls = stagesForFailure(AppFailure.ClientTlsUncertain)
+        assertEquals(StageStatus.FAILED, tls.first { it.stage == TestStage.TLS }.status)
+        assertTrue(tls.filter { it.stage != TestStage.TLS }.all { it.status == StageStatus.SKIPPED })
+
+        val auth = stagesForFailure(AppFailure.Authentication)
+        assertEquals(StageStatus.PASSED, auth.first { it.stage == TestStage.TLS }.status)
+        assertEquals(StageStatus.FAILED, auth.first { it.stage == TestStage.IDENTITY }.status)
+    }
+
+    @Test
+    fun emptyArchiveIsReportedAsUnverifiedNotAsGranted() {
+        val result = VerifiedConnection(
+            draftId = "d",
+            revision = 0,
+            identity = identity,
+            capabilities = ConnectionCapabilities(Capability.AVAILABLE, Capability.UNVERIFIED, Capability.DENIED),
+            baselineCandidate = Instant.EPOCH,
+            deviceClockFallback = false,
+            searchFailure = AppFailure.CapabilityDenied,
+        )
+        val stages = stagesFor(result).associateBy { it.stage }
+        assertEquals(StageStatus.UNVERIFIED, stages.getValue(TestStage.READING).status)
+        assertEquals(R.string.stage_no_mail, stages.getValue(TestStage.READING).detailRes)
+        assertEquals(StageStatus.DENIED, stages.getValue(TestStage.SEARCH).status)
+    }
+
+    @Test
+    fun navigationKeepsPerTabStacksAndFallsBackToMail() {
+        val navigation = AppNavigationState()
+        navigation.push(AppRoute.MailDetail(MailKey(identity, "m1")))
+        navigation.selectTab(RootTab.SETTINGS)
+        assertTrue(navigation.childStack.isEmpty())
+        navigation.push(AppRoute.SettingPage(SettingCategory.STORAGE))
+        assertTrue(navigation.back())
+        assertEquals(RootTab.SETTINGS, navigation.rootTab)
+        assertTrue(navigation.back())
+        assertEquals(RootTab.MAIL, navigation.rootTab)
+        assertEquals(AppRoute.MailDetail(MailKey(identity, "m1")), navigation.currentRoute)
+        assertTrue(navigation.back())
+        assertFalse(navigation.back())
+    }
+
+    @Test
+    fun savedNavigationHoldsOnlyIdsAndRebindsTheIdentity() {
+        val navigation = AppNavigationState()
+        navigation.push(AppRoute.MailSearch)
+        navigation.push(AppRoute.MailDetail(MailKey(identity, "mail:with:colons")))
+        navigation.push(AppRoute.SettingPage(SettingCategory.PREFETCH), tab = RootTab.SETTINGS)
+        val saver = AppNavigationState.saver(identity)
+        val saved = with(saver) { SaverScope { true }.save(navigation) }!!
+        assertFalse(saved.any { it.contains(identity.apiBase) || it.contains(identity.userId) })
+
+        val restored = saver.restore(saved)!!
+        assertEquals(RootTab.SETTINGS, restored.rootTab)
+        assertEquals(AppRoute.SettingPage(SettingCategory.PREFETCH), restored.currentRoute)
+        restored.selectTab(RootTab.MAIL)
+        assertEquals(AppRoute.MailDetail(MailKey(identity, "mail:with:colons")), restored.currentRoute)
+        navigation.selectTab(RootTab.MAIL)
+        assertEquals(navigation.childStack.map { it.id }, restored.childStack.map { it.id })
+    }
+}

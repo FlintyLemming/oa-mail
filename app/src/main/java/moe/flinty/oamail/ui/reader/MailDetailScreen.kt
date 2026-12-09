@@ -1,0 +1,490 @@
+package moe.flinty.oamail.ui.reader
+
+import android.content.ActivityNotFoundException
+import android.content.Intent
+import android.net.Uri
+import android.view.ViewGroup
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBar
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalResources
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.ViewModelStoreOwner
+import androidx.lifecycle.compose.LifecycleStartEffect
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import moe.flinty.oamail.R
+import moe.flinty.oamail.core.MailKey
+import moe.flinty.oamail.mail.MailSummary
+import moe.flinty.oamail.reader.AttachmentRef
+import moe.flinty.oamail.reader.MailHeaders
+import moe.flinty.oamail.reader.Mailbox
+import moe.flinty.oamail.reader.SafeBodyWebView
+import moe.flinty.oamail.ui.AppDependencies
+import moe.flinty.oamail.ui.AppNavigationState
+import moe.flinty.oamail.ui.AppRoute
+import moe.flinty.oamail.ui.RootTab
+import moe.flinty.oamail.ui.SessionScope
+import moe.flinty.oamail.ui.formatFullTime
+import moe.flinty.oamail.ui.scopedViewModel
+import moe.flinty.oamail.ui.settings.SettingCategory
+
+@Composable
+fun MailDetailRoute(
+    dependencies: AppDependencies,
+    scope: SessionScope,
+    owner: ViewModelStoreOwner,
+    key: MailKey,
+    navigation: AppNavigationState,
+) {
+    val viewModel = scopedViewModel(owner, key = "mail-detail") {
+        MailDetailViewModel(
+            key = key,
+            initialSummary = scope.summaries[key.id],
+            openSession = dependencies::openReadingSession,
+            imagePolicy = dependencies.externalImagePolicy,
+            imagePermissionStore = scope.services.imagePermissionStore,
+            attachmentRepository = dependencies.attachmentRepository,
+            attachmentExporter = dependencies.attachmentExporter,
+            shareLeaseStore = dependencies.shareLeaseStore,
+        )
+    }
+    MailDetailScreen(
+        viewModel = viewModel,
+        onBack = { navigation.back() },
+        onIncreaseCacheLimit = {
+            navigation.push(AppRoute.SettingPage(SettingCategory.STORAGE), tab = RootTab.SETTINGS)
+        },
+    )
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun MailDetailScreen(
+    viewModel: MailDetailViewModel,
+    onBack: (() -> Unit)? = null,
+    onIncreaseCacheLimit: () -> Unit = {},
+) {
+    val context = LocalContext.current
+    val resources = LocalResources.current
+    val state by viewModel.state.collectAsStateWithLifecycle()
+    val busy by viewModel.busyAttachments.collectAsStateWithLifecycle()
+    val tooLarge by viewModel.tooLargeForCache.collectAsStateWithLifecycle()
+    val snackbar = remember { SnackbarHostState() }
+
+    var pendingSave by remember { mutableStateOf<AttachmentRef?>(null) }
+    var confirmSave by remember { mutableStateOf<AttachmentRef?>(null) }
+    var confirmEml by rememberSaveable { mutableStateOf(false) }
+    var consentFor by rememberSaveable { mutableStateOf<String?>(null) }
+    var noViewer by remember { mutableStateOf<AttachmentRef?>(null) }
+    var menuOpen by remember { mutableStateOf(false) }
+
+    val saveLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
+        val ref = pendingSave
+        pendingSave = null
+        if (uri != null && ref != null) viewModel.saveAttachment(ref, uri)
+    }
+    val emlLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("message/rfc822")) { uri ->
+        if (uri != null) viewModel.saveEml(uri)
+    }
+
+    LaunchedEffect(viewModel) {
+        viewModel.events.collect { event ->
+            when (event) {
+                is DetailEvent.Message -> snackbar.showSnackbar(resources.getString(event.messageRes))
+                is DetailEvent.OpenAttachment -> {
+                    val intent = Intent(Intent.ACTION_VIEW)
+                        .setDataAndType(event.uri, event.mimeType)
+                        .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    try {
+                        context.startActivity(intent)
+                    } catch (_: ActivityNotFoundException) {
+                        viewModel.noViewer(event.uri)
+                        noViewer = event.ref
+                    }
+                }
+            }
+        }
+    }
+    LifecycleStartEffect(viewModel) {
+        viewModel.setVisible(true)
+        onStopOrDispose { viewModel.setVisible(false) }
+    }
+
+    Scaffold(
+        snackbarHost = { SnackbarHost(snackbar) },
+        topBar = {
+            TopAppBar(
+                title = {},
+                navigationIcon = {
+                    if (onBack != null) {
+                        IconButton(onClick = onBack) {
+                            Icon(painterResource(R.drawable.ic_arrow_back), stringResource(R.string.action_back))
+                        }
+                    }
+                },
+                actions = {
+                    if (state is DetailUiState.Ready || state is DetailUiState.Failed) {
+                        IconButton(onClick = { menuOpen = true }) {
+                            Icon(painterResource(R.drawable.ic_more_vert), stringResource(R.string.detail_more))
+                        }
+                        DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                            DropdownMenuItem(
+                                text = { Text(stringResource(R.string.detail_save_eml)) },
+                                onClick = {
+                                    menuOpen = false
+                                    confirmEml = true
+                                },
+                            )
+                        }
+                    }
+                },
+            )
+        },
+    ) { padding ->
+        Column(
+            Modifier
+                .fillMaxSize()
+                .padding(padding)
+                .verticalScroll(rememberScrollState()),
+        ) {
+            when (val current = state) {
+                is DetailUiState.Loading -> {
+                    SummaryHeader(current.summary)
+                    Box(Modifier.fillMaxWidth().padding(32.dp)) { CircularProgressIndicator() }
+                }
+                is DetailUiState.MetadataOnlyOffline -> {
+                    SummaryHeader(current.summary)
+                    StatusBlock(
+                        title = stringResource(R.string.detail_not_cached),
+                        body = stringResource(R.string.detail_not_cached_body),
+                        onRetry = viewModel::open,
+                    )
+                }
+                is DetailUiState.Failed -> {
+                    SummaryHeader(current.summary)
+                    StatusBlock(
+                        title = stringResource(R.string.detail_failed),
+                        body = stringResource(current.error.messageRes),
+                        onRetry = viewModel::open,
+                    )
+                }
+                is DetailUiState.Ready -> ReadyContent(
+                    state = current,
+                    viewModel = viewModel,
+                    busy = busy,
+                    onShowOnce = viewModel::allowImagesOnce,
+                    onAllowSender = { consentFor = current.images.uniqueSender },
+                    onOpenAttachment = viewModel::openAttachment,
+                    onSaveAttachment = { confirmSave = it },
+                    onExternalLink = { uri ->
+                        try {
+                            context.startActivity(Intent(Intent.ACTION_VIEW, uri).addCategory(Intent.CATEGORY_BROWSABLE))
+                        } catch (_: ActivityNotFoundException) {
+                            // No browser: nothing to hand the link to.
+                        }
+                    },
+                )
+            }
+            Spacer(Modifier.height(32.dp))
+        }
+    }
+
+    consentFor?.let { address ->
+        ImageConsentDialog(
+            address = address,
+            onConfirm = {
+                consentFor = null
+                viewModel.allowSenderConfirmed(address)
+            },
+            onDismiss = { consentFor = null },
+        )
+    }
+    confirmSave?.let { ref ->
+        PlaintextExportDialog(
+            body = stringResource(R.string.attachment_export_body),
+            onConfirm = {
+                confirmSave = null
+                pendingSave = ref
+                saveLauncher.launch(ref.suggestedName())
+            },
+            onDismiss = { confirmSave = null },
+        )
+    }
+    if (confirmEml) {
+        PlaintextExportDialog(
+            body = stringResource(R.string.detail_save_eml_body),
+            onConfirm = {
+                confirmEml = false
+                emlLauncher.launch("mail.eml")
+            },
+            onDismiss = { confirmEml = false },
+        )
+    }
+    tooLarge?.let { ref ->
+        AlertDialog(
+            onDismissRequest = viewModel::dismissTooLarge,
+            title = { Text(stringResource(R.string.attachment_too_large_title)) },
+            text = { Text(stringResource(R.string.attachment_too_large_body)) },
+            confirmButton = {
+                TextButton(onClick = {
+                    viewModel.dismissTooLarge()
+                    confirmSave = ref
+                }) { Text(stringResource(R.string.attachment_save_to_file)) }
+            },
+            dismissButton = {
+                TextButton(onClick = {
+                    viewModel.dismissTooLarge()
+                    onIncreaseCacheLimit()
+                }) { Text(stringResource(R.string.attachment_raise_limit)) }
+            },
+        )
+    }
+    noViewer?.let { ref ->
+        AlertDialog(
+            onDismissRequest = { noViewer = null },
+            title = { Text(stringResource(R.string.attachment_no_viewer_title)) },
+            text = { Text(stringResource(R.string.attachment_no_viewer_body)) },
+            confirmButton = {
+                TextButton(onClick = {
+                    noViewer = null
+                    confirmSave = ref
+                }) { Text(stringResource(R.string.attachment_save_to_file)) }
+            },
+            dismissButton = { TextButton(onClick = { noViewer = null }) { Text(stringResource(R.string.action_cancel)) } },
+        )
+    }
+}
+
+@Composable
+private fun ReadyContent(
+    state: DetailUiState.Ready,
+    viewModel: MailDetailViewModel,
+    busy: Set<String>,
+    onShowOnce: () -> Unit,
+    onAllowSender: () -> Unit,
+    onOpenAttachment: (AttachmentRef) -> Unit,
+    onSaveAttachment: (AttachmentRef) -> Unit,
+    onExternalLink: (Uri) -> Unit,
+) {
+    HeadersBlock(state.headers, state.summary)
+    if (state.images.hasExternalImages && !state.images.allowed) {
+        BlockedImagesBanner(
+            canAllowSender = state.images.uniqueSender != null,
+            onShowOnce = onShowOnce,
+            onAllowSender = onAllowSender,
+        )
+    }
+    val session = state.bodySession
+    when {
+        session != null -> {
+            val currentOnExternalLink by rememberUpdatedState(onExternalLink)
+            DisposableEffect(state.sessionId) {
+                onDispose { viewModel.detachRenderer() }
+            }
+            AndroidView(
+                factory = { context ->
+                    SafeBodyWebView(
+                        context = context,
+                        session = session,
+                        onPresented = { viewModel.bodyPresented(state.sessionId) },
+                        onExternalLink = { uri -> currentOnExternalLink(uri) },
+                    ).also { webView ->
+                        webView.layoutParams = ViewGroup.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT,
+                        )
+                        webView.tag = state.reloadToken
+                        viewModel.attachRenderer { webView.destroySafely() }
+                    }
+                },
+                update = { webView ->
+                    if (webView.tag != state.reloadToken) {
+                        webView.tag = state.reloadToken
+                        webView.reloadBody()
+                    }
+                },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp)
+                    .testTag("mail-body-html"),
+            )
+        }
+        state.plainText != null -> {
+            var reported by remember(state.sessionId) { mutableStateOf(false) }
+            SelectionContainer {
+                Text(
+                    state.plainText,
+                    style = MaterialTheme.typography.bodyLarge,
+                    modifier = Modifier
+                        .padding(horizontal = 16.dp, vertical = 12.dp)
+                        .testTag("mail-body-text"),
+                    onTextLayout = {
+                        if (!reported) {
+                            reported = true
+                            viewModel.bodyPresented(state.sessionId)
+                        }
+                    },
+                )
+            }
+        }
+        else -> {
+            var reported by remember(state.sessionId) { mutableStateOf(false) }
+            Text(
+                stringResource(R.string.detail_empty_body),
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(16.dp),
+                onTextLayout = {
+                    if (!reported) {
+                        reported = true
+                        viewModel.bodyPresented(state.sessionId)
+                    }
+                },
+            )
+        }
+    }
+    if (state.attachments.isNotEmpty()) {
+        HorizontalDivider(Modifier.padding(vertical = 8.dp))
+        Text(
+            stringResource(R.string.detail_attachments, state.attachments.size),
+            style = MaterialTheme.typography.titleSmall,
+            modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+        )
+        state.attachments.forEach { ref ->
+            AttachmentRow(ref, busy, onOpenAttachment, onSaveAttachment)
+        }
+    }
+}
+
+@Composable
+private fun SummaryHeader(summary: MailSummary?) {
+    Column(Modifier.padding(horizontal = 16.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Text(
+            summary?.subject?.takeIf { it.isNotBlank() } ?: stringResource(R.string.mail_no_subject),
+            style = MaterialTheme.typography.headlineSmall,
+            modifier = Modifier.semantics { heading() },
+        )
+        val sender = summary?.let { listOfNotNull(it.senderName, it.senderAddress?.let { address -> "<$address>" }) }
+            ?.joinToString(" ")
+            ?.takeIf { it.isNotBlank() }
+        Text(sender ?: stringResource(R.string.mail_unknown_sender), style = MaterialTheme.typography.bodyMedium)
+        formatFullTime(summary?.sentAt)?.let {
+            Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+    }
+}
+
+@Composable
+private fun HeadersBlock(headers: MailHeaders, summary: MailSummary?) {
+    var expanded by rememberSaveable { mutableStateOf(false) }
+    Column(Modifier.padding(horizontal = 16.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Text(
+            headers.subject?.takeIf { it.isNotBlank() } ?: summary?.subject?.takeIf { it.isNotBlank() }
+                ?: stringResource(R.string.mail_no_subject),
+            style = MaterialTheme.typography.headlineSmall,
+            modifier = Modifier.semantics { heading() },
+        )
+        if (headers.from.isEmpty()) {
+            Text(stringResource(R.string.mail_unknown_sender), style = MaterialTheme.typography.bodyMedium)
+        } else {
+            headers.from.forEach { Text(it.display(), style = MaterialTheme.typography.bodyMedium) }
+        }
+        formatFullTime(headers.sentAt ?: summary?.sentAt)?.let {
+            Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        val hasRecipients = headers.to.isNotEmpty() || headers.cc.isNotEmpty() || headers.bcc.isNotEmpty()
+        if (hasRecipients) {
+            TextButton(onClick = { expanded = !expanded }) {
+                Text(stringResource(if (expanded) R.string.detail_hide_recipients else R.string.detail_show_recipients))
+            }
+            if (expanded) {
+                RecipientLine(R.string.detail_to, headers.to)
+                RecipientLine(R.string.detail_cc, headers.cc)
+                RecipientLine(R.string.detail_bcc, headers.bcc)
+            }
+        }
+    }
+}
+
+@Composable
+private fun RecipientLine(label: Int, boxes: List<Mailbox>) {
+    if (boxes.isEmpty()) return
+    Text(
+        stringResource(label, boxes.joinToString("，") { it.display() }),
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
+}
+
+private fun Mailbox.display(): String =
+    displayName?.takeIf { it.isNotBlank() }?.let { "$it <$address>" } ?: address
+
+@Composable
+private fun StatusBlock(title: String, body: String, onRetry: () -> Unit) {
+    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text(title, style = MaterialTheme.typography.titleMedium)
+        Text(body, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Button(onClick = onRetry) { Text(stringResource(R.string.action_retry)) }
+    }
+}
+
+@Composable
+private fun PlaintextExportDialog(body: String, onConfirm: () -> Unit, onDismiss: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(stringResource(R.string.attachment_export_title)) },
+        text = { Text(body) },
+        confirmButton = { TextButton(onClick = onConfirm) { Text(stringResource(R.string.attachment_export_confirm)) } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.action_cancel)) } },
+    )
+}
+
+private fun AttachmentRef.suggestedName(): String = when (this) {
+    is AttachmentRef.Remote -> reference.filename
+    is AttachmentRef.Embedded -> filename
+    is AttachmentRef.Alternatives -> label
+}.ifBlank { "attachment" }

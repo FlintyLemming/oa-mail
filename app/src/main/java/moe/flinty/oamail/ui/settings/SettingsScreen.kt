@@ -1,0 +1,454 @@
+package moe.flinty.oamail.ui.settings
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBar
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.platform.LocalResources
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.ViewModelStoreOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.flow.Flow
+import moe.flinty.oamail.R
+import moe.flinty.oamail.ui.AppDependencies
+import moe.flinty.oamail.ui.AppNavigationState
+import moe.flinty.oamail.ui.AppRoute
+import moe.flinty.oamail.ui.SessionController
+import moe.flinty.oamail.ui.SessionScope
+import moe.flinty.oamail.ui.connection.CertificateCard
+import moe.flinty.oamail.ui.formatBytes
+import moe.flinty.oamail.ui.formatFullTime
+import moe.flinty.oamail.ui.scopedViewModel
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+
+@Composable
+internal fun settingsViewModel(
+    dependencies: AppDependencies,
+    scope: SessionScope,
+    controller: SessionController,
+): SettingsViewModel = scopedViewModel(scope, key = "settings") {
+    SettingsViewModel(scope.services, dependencies.connectionRepository, controller)
+}
+
+@Composable
+fun SettingsRoute(
+    dependencies: AppDependencies,
+    scope: SessionScope,
+    controller: SessionController,
+    navigation: AppNavigationState,
+) {
+    val viewModel = settingsViewModel(dependencies, scope, controller)
+    LaunchedEffect(viewModel) {
+        viewModel.refreshUsage()
+        viewModel.refreshCertificate()
+    }
+    val resources = LocalResources.current
+    val settings by viewModel.settings.collectAsStateWithLifecycle()
+    val storage by viewModel.storage.collectAsStateWithLifecycle()
+    val certificate by viewModel.certificate.collectAsStateWithLifecycle()
+    var query by rememberSaveable { mutableStateOf("") }
+
+    val summaries = mapOf(
+        SettingCategory.CONNECTION to (
+            viewModel.identity.apiBase.toHttpUrlOrNull()?.host ?: stringResource(SettingCategory.CONNECTION.descriptionRes)
+            ),
+        SettingCategory.CERTIFICATE to (
+            certificate?.let { stringResource(R.string.settings_certificate_until, formatFullTime(it.notAfter).orEmpty()) }
+                ?: stringResource(R.string.cert_none)
+            ),
+        SettingCategory.STORAGE to (
+            storage.usage?.let {
+                stringResource(R.string.settings_storage_summary, formatBytes(resources, it.usedBytes), formatBytes(resources, it.limit))
+            } ?: stringResource(SettingCategory.STORAGE.descriptionRes)
+            ),
+        SettingCategory.PREFETCH to (
+            settings?.prefetch?.let {
+                if (it.enabled) stringResource(R.string.settings_prefetch_on, it.days, it.count) else stringResource(R.string.settings_prefetch_off)
+            } ?: stringResource(SettingCategory.PREFETCH.descriptionRes)
+            ),
+        SettingCategory.APPEARANCE to stringResource(SettingCategory.APPEARANCE.descriptionRes),
+    )
+
+    Scaffold { padding ->
+        Column(
+            Modifier
+                .fillMaxSize()
+                .padding(padding)
+                .imePadding()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp, vertical = 16.dp),
+        ) {
+            OutlinedTextField(
+                value = query,
+                onValueChange = { query = it },
+                placeholder = { Text(stringResource(R.string.settings_search_hint)) },
+                leadingIcon = { Icon(painterResource(R.drawable.ic_search), contentDescription = null) },
+                singleLine = true,
+                shape = RoundedCornerShape(50),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 56.dp)
+                    .testTag("settings-search"),
+            )
+            Spacer(Modifier.height(20.dp))
+            if (query.isBlank()) {
+                SettingsGroup {
+                    listOf(SettingCategory.CONNECTION, SettingCategory.CERTIFICATE).forEachIndexed { index, category ->
+                        CategoryRow(category, summaries.getValue(category), groupShape(index, 2)) {
+                            navigation.push(AppRoute.SettingPage(category))
+                        }
+                    }
+                }
+                SettingsGroup {
+                    listOf(SettingCategory.STORAGE, SettingCategory.PREFETCH).forEachIndexed { index, category ->
+                        CategoryRow(category, summaries.getValue(category), groupShape(index, 2)) {
+                            navigation.push(AppRoute.SettingPage(category))
+                        }
+                    }
+                }
+                SettingsGroup {
+                    CategoryRow(SettingCategory.APPEARANCE, summaries.getValue(SettingCategory.APPEARANCE), groupShape(0, 1)) {
+                        navigation.push(AppRoute.SettingPage(SettingCategory.APPEARANCE))
+                    }
+                }
+            } else {
+                val results = remember(query) { SettingsCatalog.search(query) { resources.getString(it) } }
+                if (results.isEmpty()) {
+                    Text(
+                        stringResource(R.string.settings_search_empty),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(16.dp),
+                    )
+                } else {
+                    SettingsGroup {
+                        results.forEachIndexed { index, entry ->
+                            CategoryRow(
+                                category = entry.category,
+                                summary = stringResource(entry.descriptionRes),
+                                shape = groupShape(index, results.size),
+                                title = stringResource(entry.titleRes),
+                            ) { navigation.push(entry.destination) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun SettingCategoryRoute(
+    category: SettingCategory,
+    dependencies: AppDependencies,
+    scope: SessionScope,
+    @Suppress("UNUSED_PARAMETER") owner: ViewModelStoreOwner,
+    controller: SessionController,
+    navigation: AppNavigationState,
+) {
+    val viewModel = settingsViewModel(dependencies, scope, controller)
+    val onBack = { navigation.back(); Unit }
+    when (category) {
+        SettingCategory.CONNECTION -> ConnectionSettingsPage(viewModel, onBack) { navigation.push(AppRoute.ConnectionEditor) }
+        SettingCategory.CERTIFICATE -> CertificateSettingsPage(
+            viewModel = viewModel,
+            onBack = onBack,
+            onReplace = { navigation.push(AppRoute.CertificateImport) },
+            onEditConnection = { navigation.push(AppRoute.ConnectionEditor) },
+        )
+        SettingCategory.STORAGE -> StorageSettingsScreen(viewModel, onBack)
+        SettingCategory.PREFETCH -> PrefetchSettingsScreen(viewModel, onBack)
+        SettingCategory.APPEARANCE -> AppearanceSettingsScreen(viewModel, onBack) { navigation.push(AppRoute.ImagePermissions) }
+    }
+}
+
+@Composable
+private fun ConnectionSettingsPage(viewModel: SettingsViewModel, onBack: () -> Unit, onEdit: () -> Unit) {
+    var confirmStep by rememberSaveable { mutableIntStateOf(0) }
+    val removing by viewModel.removing.collectAsStateWithLifecycle()
+    SettingsPage(SettingCategory.CONNECTION.titleRes, onBack, viewModel.events) {
+        SettingsGroup {
+            InfoRow(stringResource(R.string.settings_item_address), viewModel.identity.apiBase, groupShape(0, 2))
+            InfoRow(stringResource(R.string.settings_user_id), viewModel.identity.userId, groupShape(1, 2))
+        }
+        SettingsGroup {
+            ActionRow(stringResource(R.string.settings_edit_connection), stringResource(R.string.settings_edit_connection_desc), groupShape(0, 1), onEdit)
+        }
+        Text(
+            stringResource(R.string.settings_remove_explain),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(horizontal = 4.dp, vertical = 8.dp),
+        )
+        Button(
+            onClick = { confirmStep = 1 },
+            enabled = !removing,
+            colors = ButtonDefaults.buttonColors(
+                containerColor = MaterialTheme.colorScheme.error,
+                contentColor = MaterialTheme.colorScheme.onError,
+            ),
+            modifier = Modifier.fillMaxWidth(),
+        ) { Text(stringResource(R.string.settings_item_remove)) }
+    }
+    when (confirmStep) {
+        1 -> AlertDialog(
+            onDismissRequest = { confirmStep = 0 },
+            title = { Text(stringResource(R.string.remove_confirm_title)) },
+            text = { Text(stringResource(R.string.remove_confirm_body)) },
+            confirmButton = { TextButton(onClick = { confirmStep = 2 }) { Text(stringResource(R.string.action_continue)) } },
+            dismissButton = { TextButton(onClick = { confirmStep = 0 }) { Text(stringResource(R.string.action_cancel)) } },
+        )
+        2 -> AlertDialog(
+            onDismissRequest = { confirmStep = 0 },
+            title = { Text(stringResource(R.string.remove_final_title)) },
+            text = { Text(stringResource(R.string.remove_final_body)) },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmStep = 0
+                    viewModel.removeConnection()
+                }) { Text(stringResource(R.string.remove_final_action)) }
+            },
+            dismissButton = { TextButton(onClick = { confirmStep = 0 }) { Text(stringResource(R.string.action_cancel)) } },
+        )
+    }
+}
+
+@Composable
+private fun CertificateSettingsPage(
+    viewModel: SettingsViewModel,
+    onBack: () -> Unit,
+    onReplace: () -> Unit,
+    onEditConnection: () -> Unit,
+) {
+    LaunchedEffect(viewModel) { viewModel.refreshCertificate() }
+    val certificate by viewModel.certificate.collectAsStateWithLifecycle()
+    SettingsPage(SettingCategory.CERTIFICATE.titleRes, onBack, viewModel.events) {
+        CertificateCard(certificate)
+        Spacer(Modifier.height(12.dp))
+        Text(
+            stringResource(R.string.settings_certificate_explain),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Spacer(Modifier.height(12.dp))
+        SettingsGroup {
+            ActionRow(
+                stringResource(R.string.settings_item_cert_replace),
+                stringResource(R.string.settings_item_cert_replace_desc),
+                groupShape(0, 2),
+                onReplace,
+            )
+            ActionRow(
+                stringResource(R.string.settings_item_mtls),
+                stringResource(R.string.settings_item_mtls_desc),
+                groupShape(1, 2),
+                onEditConnection,
+            )
+        }
+    }
+}
+
+/** Second-level page frame: top bar with back, scrollable body and a snackbar for results. */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun SettingsPage(
+    titleRes: Int,
+    onBack: () -> Unit,
+    events: Flow<SettingsEvent>?,
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    val resources = LocalResources.current
+    val snackbar = remember { SnackbarHostState() }
+    if (events != null) {
+        LaunchedEffect(events) {
+            events.collect { event ->
+                when (event) {
+                    is SettingsEvent.Message -> snackbar.showSnackbar(
+                        resources.getString(event.messageRes, *event.args.toTypedArray()),
+                    )
+                }
+            }
+        }
+    }
+    Scaffold(
+        snackbarHost = { SnackbarHost(snackbar) },
+        topBar = {
+            TopAppBar(
+                title = { Text(stringResource(titleRes)) },
+                navigationIcon = {
+                    IconButton(onClick = onBack) {
+                        Icon(painterResource(R.drawable.ic_arrow_back), stringResource(R.string.action_back))
+                    }
+                },
+            )
+        },
+    ) { padding ->
+        Column(
+            Modifier
+                .fillMaxSize()
+                .padding(padding)
+                .imePadding()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp, vertical = 8.dp),
+            content = content,
+        )
+    }
+}
+
+@Composable
+internal fun SettingsGroup(content: @Composable ColumnScope.() -> Unit) {
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .padding(bottom = 16.dp),
+        verticalArrangement = Arrangement.spacedBy(2.dp),
+        content = content,
+    )
+}
+
+internal fun groupShape(index: Int, count: Int): Shape {
+    val large = 24.dp
+    val small = 4.dp
+    val top = if (index == 0) large else small
+    val bottom = if (index == count - 1) large else small
+    return RoundedCornerShape(topStart = top, topEnd = top, bottomStart = bottom, bottomEnd = bottom)
+}
+
+@Composable
+internal fun SettingCategory.containerColors(): Pair<Color, Color> {
+    val scheme = MaterialTheme.colorScheme
+    return when (this) {
+        SettingCategory.CONNECTION -> scheme.primaryContainer to scheme.onPrimaryContainer
+        SettingCategory.CERTIFICATE -> scheme.secondaryContainer to scheme.onSecondaryContainer
+        SettingCategory.STORAGE -> scheme.tertiaryContainer to scheme.onTertiaryContainer
+        SettingCategory.PREFETCH -> scheme.primary to scheme.onPrimary
+        SettingCategory.APPEARANCE -> scheme.tertiary to scheme.onTertiary
+    }
+}
+
+@Composable
+private fun CategoryRow(
+    category: SettingCategory,
+    summary: String,
+    shape: Shape,
+    title: String = stringResource(category.titleRes),
+    onClick: () -> Unit,
+) {
+    val (container, content) = category.containerColors()
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .heightIn(min = 72.dp)
+            .background(MaterialTheme.colorScheme.surfaceContainerHigh, shape)
+            .clickable(role = Role.Button, onClick = onClick)
+            .semantics(mergeDescendants = true) {}
+            .padding(horizontal = 16.dp, vertical = 12.dp)
+            .testTag("settings-row"),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(
+            Modifier
+                .size(40.dp)
+                .background(container, CircleShape),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(painterResource(category.iconRes), contentDescription = null, tint = content, modifier = Modifier.size(22.dp))
+        }
+        Spacer(Modifier.width(16.dp))
+        Column(Modifier.weight(1f)) {
+            Text(title, style = MaterialTheme.typography.titleMedium)
+            Text(summary, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+    }
+}
+
+@Composable
+internal fun ActionRow(title: String, description: String?, shape: Shape, onClick: () -> Unit) {
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .heightIn(min = 56.dp)
+            .background(MaterialTheme.colorScheme.surfaceContainerLow, shape)
+            .clickable(role = Role.Button, onClick = onClick)
+            .semantics(mergeDescendants = true) {}
+            .padding(horizontal = 16.dp, vertical = 12.dp)
+            .testTag("settings-row"),
+        verticalArrangement = Arrangement.Center,
+    ) {
+        Text(title, style = MaterialTheme.typography.bodyLarge)
+        if (!description.isNullOrBlank()) {
+            Text(description, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+    }
+}
+
+@Composable
+internal fun InfoRow(title: String, value: String, shape: Shape) {
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .heightIn(min = 56.dp)
+            .background(MaterialTheme.colorScheme.surfaceContainerLow, shape)
+            .semantics(mergeDescendants = true) {}
+            .padding(horizontal = 16.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.Center,
+    ) {
+        Text(title, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Text(value, style = MaterialTheme.typography.bodyLarge)
+    }
+}
+
+@Composable
+internal fun DangerOutlinedButton(text: String, enabled: Boolean, onClick: () -> Unit) {
+    OutlinedButton(onClick = onClick, enabled = enabled, modifier = Modifier.fillMaxWidth()) {
+        Text(text, color = MaterialTheme.colorScheme.error)
+    }
+}

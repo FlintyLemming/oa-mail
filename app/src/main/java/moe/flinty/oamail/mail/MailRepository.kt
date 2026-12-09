@@ -997,6 +997,31 @@ private fun extractBodyPortion(searchText: String): String? {
     return searchText.substring(idx + BODY_TEXT_DELIMITER.length).takeIf { it.isNotBlank() }
 }
 
+/**
+ * Short single-line plain-text preview of an already extracted (bounded, encrypted-at-rest)
+ * body text. Never contains markup; `null` when no body text has been cached.
+ */
+fun cachedBodyPreview(searchText: String, maxChars: Int = 160): String? {
+    require(maxChars > 0) { "maxChars must be positive" }
+    val body = extractBodyPortion(searchText) ?: return null
+    val collapsed = StringBuilder(minOf(body.length, maxChars))
+    var pendingSpace = false
+    for (ch in body) {
+        if (collapsed.length >= maxChars) break
+        if (ch.isWhitespace() || ch.isISOControl()) {
+            pendingSpace = collapsed.isNotEmpty()
+            continue
+        }
+        if (pendingSpace) {
+            collapsed.append(' ')
+            pendingSpace = false
+            if (collapsed.length >= maxChars) break
+        }
+        collapsed.append(ch)
+    }
+    return collapsed.toString().takeIf { it.isNotBlank() }
+}
+
 internal fun encodeRecipientsJsonBounded(recipients: List<String>): String {
     val buffer = Buffer()
     JsonWriter.of(buffer).use { writer ->

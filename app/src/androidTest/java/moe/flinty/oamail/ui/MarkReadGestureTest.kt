@@ -1,0 +1,153 @@
+package moe.flinty.oamail.ui
+
+import androidx.compose.foundation.layout.width
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.swipeDown
+import androidx.compose.ui.test.swipeLeft
+import androidx.compose.ui.test.swipeRight
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.unit.dp
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import moe.flinty.oamail.core.ReadStatus
+import moe.flinty.oamail.state.ReadingDensity
+import moe.flinty.oamail.ui.mail.MailRow
+import moe.flinty.oamail.ui.mail.MailRowUi
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+
+@RunWith(AndroidJUnit4::class)
+class MarkReadGestureTest {
+    @get:Rule
+    val rule = createComposeRule()
+
+    private class Recorder {
+        var opens = 0
+        var marks = 0
+    }
+
+    private fun setRow(read: ReadStatus = ReadStatus.UNREAD): Recorder {
+        val recorder = Recorder()
+        rule.setContent {
+            MailRow(
+                item = MailRowUi(testMail("g1", unread = read == ReadStatus.UNREAD), read, null),
+                density = ReadingDensity.COMPACT,
+                onOpen = { recorder.opens++ },
+                onMarkRead = { recorder.marks++ },
+                modifier = Modifier.width(360.dp),
+            )
+        }
+        return recorder
+    }
+
+    @Test
+    fun rightSwipePastThresholdMarksOnceAndDoesNotOpen() {
+        val recorder = setRow()
+        rule.onNodeWithTag("mail-row").performTouchInput { swipeRight(startX = left + 10f, endX = right - 10f) }
+        rule.waitForIdle()
+        assertEquals(1, recorder.marks)
+        assertEquals(0, recorder.opens)
+    }
+
+    @Test
+    fun shortDragSpringsBackWithoutMarking() {
+        val recorder = setRow()
+        rule.onNodeWithTag("mail-row").performTouchInput {
+            swipeRight(startX = left + 10f, endX = left + 10f + width * 0.15f)
+        }
+        rule.waitForIdle()
+        assertEquals(0, recorder.marks)
+        assertEquals(0, recorder.opens)
+    }
+
+    @Test
+    fun cancelledGestureDoesNotMark() {
+        val recorder = setRow()
+        rule.onNodeWithTag("mail-row").performTouchInput {
+            down(centerLeft)
+            moveBy(androidx.compose.ui.geometry.Offset(width * 0.8f, 0f))
+            cancel()
+        }
+        rule.waitForIdle()
+        assertEquals(0, recorder.marks)
+        assertEquals(0, recorder.opens)
+    }
+
+    @Test
+    fun verticalDragDoesNotMark() {
+        val recorder = setRow()
+        rule.onNodeWithTag("mail-row").performTouchInput { swipeDown() }
+        rule.waitForIdle()
+        assertEquals(0, recorder.marks)
+    }
+
+    @Test
+    fun leftSwipeDoesNothing() {
+        val recorder = setRow()
+        rule.onNodeWithTag("mail-row").performTouchInput { swipeLeft(startX = right - 10f, endX = left + 10f) }
+        rule.waitForIdle()
+        assertEquals(0, recorder.marks)
+        assertEquals(0, recorder.opens)
+    }
+
+    @Test
+    fun tapOpensWithoutMarking() {
+        val recorder = setRow()
+        rule.onNodeWithTag("mail-row").performClick()
+        rule.waitForIdle()
+        assertEquals(1, recorder.opens)
+        assertEquals(0, recorder.marks)
+    }
+
+    @Test
+    fun readRowSwipeNeitherMarksNorOpens() {
+        val recorder = setRow(ReadStatus.READ)
+        rule.onNodeWithTag("mail-row").performTouchInput { swipeRight(startX = left + 10f, endX = right - 10f) }
+        rule.waitForIdle()
+        assertEquals(0, recorder.marks)
+        assertEquals(0, recorder.opens)
+    }
+
+    @Test
+    fun accessibilityActionUsesSamePath() {
+        val recorder = setRow()
+        val actions = rule.onNodeWithTag("mail-row").fetchSemanticsNode().config[SemanticsActions.CustomActions]
+        rule.runOnUiThread { actions.single { it.label == "标记已读" }.action() }
+        rule.waitForIdle()
+        assertEquals(1, recorder.marks)
+    }
+
+    @Test
+    fun undoRestoresOnlyTheSwipeVersion() {
+        val dependencies = connectedFakeDependencies(items = listOf(testMail("u1", subject = "Undo me")))
+        rule.setContent { OAMailApp(dependencies = dependencies) }
+        rule.onNodeWithTag("mail-row").performTouchInput { swipeRight(startX = left + 10f, endX = right - 10f) }
+        rule.waitUntil(5_000) { dependencies.primary.readStateStore.isRecorded("u1") }
+        rule.onNodeWithText("撤销").performClick()
+        rule.waitUntil(5_000) { !dependencies.primary.readStateStore.isRecorded("u1") }
+        assertFalse(dependencies.primary.readStateStore.isRecorded("u1"))
+    }
+
+    @Test
+    fun undoAfterLaterReadIsReportedExpired() {
+        val dependencies = connectedFakeDependencies(items = listOf(testMail("u2", subject = "Read later")))
+        rule.setContent { OAMailApp(dependencies = dependencies) }
+        rule.onNodeWithTag("mail-row").performTouchInput { swipeRight(startX = left + 10f, endX = right - 10f) }
+        rule.waitUntil(5_000) { dependencies.primary.readStateStore.isRecorded("u2") }
+        // A real read (new version) happens before the user taps undo.
+        kotlinx.coroutines.runBlocking {
+            dependencies.primary.readStateStore.markOpened(testMail("u2").key)
+        }
+        rule.onNodeWithText("撤销").performClick()
+        rule.onNodeWithText("撤销已过期", substring = true).assertExists()
+        assertTrue(dependencies.primary.readStateStore.isRecorded("u2"))
+    }
+}
