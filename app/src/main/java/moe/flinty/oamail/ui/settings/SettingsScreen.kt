@@ -43,6 +43,7 @@ import androidx.compose.material3.ListItemShapes
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SegmentedListItem
 import androidx.compose.material3.SnackbarHost
@@ -50,6 +51,7 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -133,9 +135,11 @@ fun SettingsRoute(
         SettingCategory.APPEARANCE to stringResource(SettingCategory.APPEARANCE.descriptionRes),
     )
 
+    val surfaces = rememberSettingsSurfaceColors()
     val navBarBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
     val bottomClearance = GoogleBottomNavBarDefaults.reserveHeight(navBarBottom) + 16.dp
     Scaffold(
+        containerColor = surfaces.canvas,
         contentWindowInsets = WindowInsets.systemBars.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Top),
     ) { padding ->
         Column(
@@ -158,6 +162,18 @@ fun SettingsRoute(
                 leadingIcon = { Icon(painterResource(R.drawable.ic_search), contentDescription = null) },
                 singleLine = true,
                 shape = RoundedCornerShape(50),
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedContainerColor = surfaces.searchBar,
+                    unfocusedContainerColor = surfaces.searchBar,
+                    disabledContainerColor = surfaces.searchBar,
+                    focusedBorderColor = MaterialTheme.colorScheme.primary,
+                    unfocusedBorderColor = Color.Transparent,
+                    disabledBorderColor = Color.Transparent,
+                    focusedLeadingIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                    unfocusedLeadingIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                    focusedPlaceholderColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                    unfocusedPlaceholderColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                ),
                 modifier = Modifier
                     .fillMaxWidth()
                     .heightIn(min = 56.dp)
@@ -334,7 +350,7 @@ private fun CertificateSettingsPage(
     LaunchedEffect(viewModel) { viewModel.refreshCertificate() }
     val certificate by viewModel.certificate.collectAsStateWithLifecycle()
     SettingsPage(SettingCategory.CERTIFICATE.titleRes, onBack, viewModel.events) {
-        CertificateCard(certificate)
+        CertificateCard(certificate, containerColor = rememberSettingsSurfaceColors().card)
         Spacer(Modifier.height(12.dp))
         Text(
             stringResource(R.string.settings_certificate_explain),
@@ -381,11 +397,17 @@ internal fun SettingsPage(
             }
         }
     }
+    val surfaces = rememberSettingsSurfaceColors()
     Scaffold(
+        containerColor = surfaces.canvas,
         snackbarHost = { SnackbarHost(snackbar) },
         topBar = {
             TopAppBar(
                 title = { Text(stringResource(titleRes)) },
+                colors = TopAppBarDefaults.topAppBarColors(
+                    containerColor = surfaces.canvas,
+                    scrolledContainerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                ),
                 navigationIcon = {
                     IconButton(onClick = onBack, shapes = IconButtonDefaults.shapes()) {
                         Icon(painterResource(R.drawable.ic_arrow_back), stringResource(R.string.action_back))
@@ -443,7 +465,7 @@ internal fun standaloneListItemShapes(): ListItemShapes = ListItemDefaults.shape
 )
 
 @Composable
-internal fun settingsRowColors(containerColor: Color = MaterialTheme.colorScheme.surfaceContainerLow): ListItemColors =
+internal fun settingsRowColors(containerColor: Color = rememberSettingsSurfaceColors().card): ListItemColors =
     ListItemDefaults.segmentedColors(
         containerColor = containerColor,
         contentColor = MaterialTheme.colorScheme.onSurface,
@@ -463,7 +485,7 @@ private fun CategoryRow(
     SegmentedListItem(
         onClick = onClick,
         shapes = shapes,
-        colors = settingsRowColors(containerColor = MaterialTheme.colorScheme.surfaceContainerHigh),
+        colors = settingsRowColors(),
         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
         modifier = Modifier
             .fillMaxWidth()

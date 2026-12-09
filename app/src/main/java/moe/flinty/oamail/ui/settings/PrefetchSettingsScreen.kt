@@ -94,7 +94,7 @@ fun PrefetchSettingsScreen(viewModel: SettingsViewModel, onBack: () -> Unit) {
         ) { Text(stringResource(R.string.action_save)) }
 
         Card(
-            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerHigh),
+            colors = CardDefaults.cardColors(containerColor = rememberSettingsSurfaceColors().card),
             modifier = Modifier.fillMaxWidth(),
         ) {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -147,7 +147,7 @@ internal fun ToggleRow(
         shapes = shapes ?: standaloneListItemShapes(),
         enabled = enabled,
         colors = settingsRowColors(
-            containerColor = if (grouped) MaterialTheme.colorScheme.surfaceContainerLow else Color.Transparent,
+            containerColor = if (grouped) rememberSettingsSurfaceColors().card else Color.Transparent,
         ),
         contentPadding = PaddingValues(horizontal = if (grouped) 16.dp else 4.dp, vertical = 10.dp),
         modifier = Modifier
