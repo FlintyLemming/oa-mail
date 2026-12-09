@@ -31,3 +31,4 @@ captures/
 .DS_Store
 Thumbs.db
 *.log
+.superpowers/
