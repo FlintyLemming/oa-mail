@@ -452,18 +452,6 @@ internal fun settingsRowColors(containerColor: Color = MaterialTheme.colorScheme
     )
 
 @Composable
-internal fun SettingCategory.containerColors(): Pair<Color, Color> {
-    val scheme = MaterialTheme.colorScheme
-    return when (this) {
-        SettingCategory.CONNECTION -> scheme.primaryContainer to scheme.onPrimaryContainer
-        SettingCategory.CERTIFICATE -> scheme.secondaryContainer to scheme.onSecondaryContainer
-        SettingCategory.STORAGE -> scheme.tertiaryContainer to scheme.onTertiaryContainer
-        SettingCategory.PREFETCH -> scheme.primary to scheme.onPrimary
-        SettingCategory.APPEARANCE -> scheme.tertiary to scheme.onTertiary
-    }
-}
-
-@Composable
 private fun CategoryRow(
     category: SettingCategory,
     summary: String,
