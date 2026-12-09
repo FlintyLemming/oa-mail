@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Front lower envelope pocket -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M30.5,48.0L51.4,61.5C53.0,62.6 55.0,62.6 56.6,61.5L77.5,48.0V71.5A5.0,5.0 0 0,1 72.5,76.5H35.5A5.0,5.0 0 0,1 30.5,71.5Z" />
+    <!-- Top envelope flap peak -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M46.8,33.2L51.8,30.0C53.2,29.1 54.8,29.1 56.2,30.0L61.2,33.2Z" />
+    <!-- Left and right open-flap side wings -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M35.5,41.8V48.6L30.5,45.4ZM72.5,41.8L77.5,45.4L72.5,48.6Z" />
+    <!-- Letter card frame -->
+    <path
+        android:pathData="M38.6,50.2V39.5A3.2,3.2 0 0,1 41.8,36.3H66.2A3.2,3.2 0 0,1 69.4,39.5V50.2"
+        android:strokeColor="#FFFFFF"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="2.6" />
+    <!-- Two rounded message text lines -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M44.6,41.6H63.4A1.4,1.4 0 0,1 63.4,44.4H44.6A1.4,1.4 0 0,1 44.6,41.6ZM44.6,46.8H56.2A1.4,1.4 0 0,1 56.2,49.6H44.6A1.4,1.4 0 0,1 44.6,46.8Z" />
+</vector>
