@@ -1,0 +1,77 @@
+From: "Depth Probe" <depth@example.test>
+To: reader@example.test
+Date: Tue, 08 Dec 2026 12:01:00 +0000
+Subject: Deep Multipart Nesting Fixture (Depth 17 > Limit 16)
+X-Generator-Seed: max-depth=16;max-parts=512
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="d1"
+
+--d1
+Content-Type: multipart/mixed; boundary="d2"
+
+--d2
+Content-Type: multipart/mixed; boundary="d3"
+
+--d3
+Content-Type: multipart/mixed; boundary="d4"
+
+--d4
+Content-Type: multipart/mixed; boundary="d5"
+
+--d5
+Content-Type: multipart/mixed; boundary="d6"
+
+--d6
+Content-Type: multipart/mixed; boundary="d7"
+
+--d7
+Content-Type: multipart/mixed; boundary="d8"
+
+--d8
+Content-Type: multipart/mixed; boundary="d9"
+
+--d9
+Content-Type: multipart/mixed; boundary="d10"
+
+--d10
+Content-Type: multipart/mixed; boundary="d11"
+
+--d11
+Content-Type: multipart/mixed; boundary="d12"
+
+--d12
+Content-Type: multipart/mixed; boundary="d13"
+
+--d13
+Content-Type: multipart/mixed; boundary="d14"
+
+--d14
+Content-Type: multipart/mixed; boundary="d15"
+
+--d15
+Content-Type: multipart/mixed; boundary="d16"
+
+--d16
+Content-Type: multipart/mixed; boundary="d17"
+
+--d17
+Content-Type: text/plain; charset=UTF-8
+
+Depth 17 leaf body must be rejected by MIME depth budget.
+--d17--
+--d16--
+--d15--
+--d14--
+--d13--
+--d12--
+--d11--
+--d10--
+--d9--
+--d8--
+--d7--
+--d6--
+--d5--
+--d4--
+--d3--
+--d2--
+--d1--

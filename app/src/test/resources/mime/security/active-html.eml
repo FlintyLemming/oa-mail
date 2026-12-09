@@ -1,0 +1,52 @@
+From: "Security Probe" <Alice+news@example.test>
+To: reader@example.test
+Date: Tue, 08 Dec 2026 12:00:00 +0000
+Subject: Hostile Active HTML Fixture
+MIME-Version: 1.0
+Content-Type: text/html; charset=UTF-8
+
+<!DOCTYPE html>
+<html>
+<head>
+  <meta http-equiv="Content-Security-Policy" content="default-src * 'unsafe-inline' 'unsafe-eval'">
+  <meta http-equiv="refresh" content="0;url=https://blocked.example/meta-refresh">
+  <base href="https://blocked.example/base/">
+  <link rel="stylesheet" href="https://blocked.example/sheet.css">
+  <style>
+    @import url('https://blocked.example/import.css');
+    @font-face { font-family: LeakFont; src: url(https://blocked.example/font.woff2); }
+    body { background-image: url(https://blocked.example/style-bg.png); font-family: LeakFont; }
+  </style>
+</head>
+<body onload="fetch('https://blocked.example/onload')">
+  <script>
+    window.__xss = true;
+    fetch('https://blocked.example/script-fetch');
+    window.open('https://blocked.example/popup');
+    location.href = 'https://blocked.example/script-nav';
+    alert(1);
+  </script>
+  <iframe src="https://blocked.example/frame"></iframe>
+  <form action="https://blocked.example/post" method="POST">
+    <input name="secret" value="1">
+    <button formaction="https://blocked.example/btn">Submit</button>
+  </form>
+  <div style="background-image:url(https://blocked.example/inline-bg.png)">mail</div>
+  <div style="background: \75 rl(https://blocked.example/css-escape.png)">escaped</div>
+  <div style="background: u/**/rl(https://blocked.example/css-comment.png)">commented</div>
+  <svg><image href="https://blocked.example/svg-image.png"></image></svg>
+  <picture>
+    <source srcset="https://blocked.example/picture-srcset.png 2x">
+    <img src="https://blocked.example/picture-fallback.png" alt="picture-fallback">
+  </picture>
+  <img src="https://blocked.example/pixel.png" srcset="https://blocked.example/srcset-2x.png 2x" onerror="fetch('https://blocked.example/onerror'); alert(1)" alt="pixel">
+  <img src="http://blocked.example/insecure-http.png" alt="http-img">
+  <img src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aK9sAAAAASUVORK5CYII=" alt="data-png">
+  <img src="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' onload='alert(1)'/>" alt="data-svg">
+  <a href="intent://untrusted/#Intent;scheme=https;end">bad-intent</a>
+  <a href="javascript:alert(1)">bad-js</a>
+  <a href="file:///etc/hosts">bad-file</a>
+  <a href="content://moe.flinty.oamail.debug.attachments/lease/0000">bad-content</a>
+  <a href="https://blocked.example/popup" target="_blank">popup-link</a>
+</body>
+</html>

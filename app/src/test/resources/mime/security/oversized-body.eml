@@ -1,0 +1,15 @@
+From: "Budget Probe" <budget@example.test>
+To: reader@example.test
+Date: Tue, 08 Dec 2026 12:03:00 +0000
+Subject: Oversized Body Generator Descriptor
+X-Budget-Decoded-Bytes: 134217728
+X-Budget-Single-Body-Bytes: 4194304
+X-Budget-Raw-Tag-Openers: 20000
+X-Budget-Max-Parts: 512
+X-Budget-Max-Depth: 16
+X-Budget-Image-Encoded-Bytes: 8388608
+X-Budget-Image-Pixels: 16000000
+MIME-Version: 1.0
+Content-Type: text/html; charset=UTF-8
+
+<html><body>{{BODY_PAYLOAD}}</body></html>

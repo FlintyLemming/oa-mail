@@ -1,0 +1,36 @@
+From: "CID Probe" <cid@example.test>
+To: reader@example.test
+Date: Tue, 08 Dec 2026 12:02:00 +0000
+Subject: CID Traversal and Scheme Abuse Fixture
+MIME-Version: 1.0
+Content-Type: multipart/related; boundary="cid-sec-boundary"
+
+--cid-sec-boundary
+Content-Type: text/html; charset=UTF-8
+
+<html>
+<body>
+  <p>Traversal and scheme probes:</p>
+  <img src="cid:../secret.txt" alt="dotdot-cid">
+  <img src="cid:..%2f..%2fetc%2fpasswd" alt="encoded-dotdot-cid">
+  <img src="file:///etc/hosts" alt="file-uri">
+  <img src="content://moe.flinty.oamail.debug.attachments/lease/0000000000000000000000000000000000000000000000000000000000000000" alt="content-uri">
+  <img src="intent://untrusted/#Intent;scheme=https;end" alt="intent-uri">
+  <img src="cid:valid-logo@example.test" alt="valid-cid">
+</body>
+</html>
+--cid-sec-boundary
+Content-Type: image/png; name="traversal.png"
+Content-ID: <../secret.txt>
+Content-Disposition: inline; filename="traversal.png"
+Content-Transfer-Encoding: base64
+
+iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aK9sAAAAASUVORK5CYII=
+--cid-sec-boundary
+Content-Type: image/png; name="valid-logo.png"
+Content-ID: <valid-logo@example.test>
+Content-Disposition: inline; filename="valid-logo.png"
+Content-Transfer-Encoding: base64
+
+iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aK9sAAAAASUVORK5CYII=
+--cid-sec-boundary--
