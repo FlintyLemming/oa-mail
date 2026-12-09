@@ -1,6 +1,8 @@
 package moe.flinty.oamail.core
 
 import android.content.Context
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import androidx.work.WorkManager
 import java.time.Instant
 import java.util.concurrent.atomic.AtomicBoolean
@@ -178,7 +180,21 @@ class AppContainer(context: Context) : AppDependencies {
         policy = externalImagePolicy,
         downloadCoordinator = downloadCoordinator,
         stampProvider = { sessionRuntime.current.value ?: throw StaleSessionException() },
+        isVpnActive = { isActiveNetworkVpn(applicationContext) },
     )
+
+    private fun isActiveNetworkVpn(context: Context): Boolean {
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return false
+        return try {
+            val active = cm.activeNetwork ?: return false
+            val caps = cm.getNetworkCapabilities(active) ?: return false
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+        } catch (_: SecurityException) {
+            false
+        } catch (_: RuntimeException) {
+            false
+        }
+    }
 
     private fun suppressAndCloseExternalImages(identity: IdentityKey) {
         val epoch = sessionRuntime.current.value?.takeIf { it.identity == identity }?.epoch

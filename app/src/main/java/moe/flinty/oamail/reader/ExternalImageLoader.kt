@@ -2,6 +2,7 @@ package moe.flinty.oamail.reader
 
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.util.Log
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.Closeable
@@ -126,11 +127,12 @@ class ExternalImageLoader internal constructor(
         policy: ExternalImagePolicy,
         downloadCoordinator: DownloadCoordinator,
         stampProvider: () -> SessionStamp,
+        isVpnActive: () -> Boolean = { false },
     ) : this(
         policy = policy,
         downloadCoordinator = downloadCoordinator,
         stampProvider = stampProvider,
-        dns = PublicOnlyDns(Dns.SYSTEM),
+        dns = PublicOnlyDns(Dns.SYSTEM, isVpnActive = isVpnActive),
         sslSocketFactory = null,
         trustManager = null,
     )
@@ -405,7 +407,12 @@ class ExternalImageLoader internal constructor(
             return null
         }
 
-        if (outcome !is ImageResult.Loaded) return null
+        if (outcome !is ImageResult.Loaded) {
+            if (outcome is ImageResult.Blocked) {
+                logBlockedReason(outcome.reason)
+            }
+            return null
+        }
         synchronized(state.lock) {
             if (state.closed || session.isClosed || !state.visible) return null
             if (!policy.isAllowed(session.id, state.uniqueSender)) return null
@@ -791,11 +798,13 @@ class ExternalImageLoader internal constructor(
 
     /**
      * Public-only OkHttp [Dns] wrapper: resolves once via [delegate], validates EVERY returned
-     * [InetAddress] against [PublicAddressPolicy.isPublic], rejects the entire result if any single
-     * address is non-public, and hands the exact validated list directly to OkHttp (no second lookup).
+     * [InetAddress] against [PublicAddressPolicy.isAllowedDnsResolution], rejects the entire result
+     * if any single address is forbidden, and hands the exact validated list directly to OkHttp
+     * (no second lookup).
      */
     class PublicOnlyDns(
         private val delegate: Dns = Dns.SYSTEM,
+        private val isVpnActive: () -> Boolean = { false },
     ) : Dns {
         override fun lookup(hostname: String): List<InetAddress> {
             if (!PublicAddressPolicy.isAllowedHostname(hostname)) {
@@ -805,8 +814,9 @@ class ExternalImageLoader internal constructor(
             if (resolved.isEmpty()) {
                 throw UnknownHostException("Empty DNS lookup")
             }
+            val vpnActive = runCatching { isVpnActive() }.getOrDefault(false)
             for (addr in resolved) {
-                if (!PublicAddressPolicy.isPublic(addr)) {
+                if (!PublicAddressPolicy.isAllowedDnsResolution(addr, vpnActive = vpnActive)) {
                     throw PrivateAddressBlockedException()
                 }
             }
@@ -814,9 +824,21 @@ class ExternalImageLoader internal constructor(
         }
     }
 
+    private fun logBlockedReason(reason: ImageBlockReason) {
+        if (reason == ImageBlockReason.NOT_CONSENTED ||
+            reason == ImageBlockReason.SESSION_INACTIVE ||
+            reason == ImageBlockReason.REVOKED_OR_CANCELLED
+        ) {
+            return
+        }
+        // Strictly redacted diagnostic category (zero URL, host, query, sender, or body data).
+        runCatching { Log.w(LOG_TAG, "Blocked external image: reason=${reason.name}") }
+    }
+
     override fun toString(): String = "ExternalImageLoader(redacted)"
 
     companion object {
+        private const val LOG_TAG: String = "OAMail.ImageLoader"
         const val DEFAULT_MAX_IMAGE_ENCODED_BYTES: Long = 8L * MIB
         const val DEFAULT_MAX_SESSION_DOWNLOAD_BYTES: Long = 32L * MIB
         const val DEFAULT_MAX_IMAGE_PIXELS: Long = 16_000_000L

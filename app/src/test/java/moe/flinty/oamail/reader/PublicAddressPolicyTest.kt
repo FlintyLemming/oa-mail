@@ -114,5 +114,83 @@ class PublicAddressPolicyTest {
         }
         assertTrue(PublicAddressPolicy.isAllowedHostname("cdn.example.com"))
         assertTrue(PublicAddressPolicy.isAllowedHostname("images.archive.org"))
+        // Explicit Fake-IP and NAT64 IP literals must ALWAYS be rejected before DNS.
+        listOf(
+            "198.18.0.36",
+            "198.19.255.254",
+            "[2001:2::24]",
+            "[fc00::1]",
+            "[64:ff9b::8.8.8.8]",
+        ).forEach { literal ->
+            assertFalse("Expected literal '$literal' to be rejected", PublicAddressPolicy.isAllowedHostname(literal))
+        }
+    }
+
+    @Test
+    fun dnsResolutionAllowsFakeIpAndPublicNat64WhileBlockingPrivateAndLocalRanges() {
+        // Benchmarking Fake-IP ranges (RFC 2544 & RFC 5180) are allowed for DNS resolution under both
+        // on-device VPN and transparent LAN gateways, while isPublic() remains false.
+        listOf(
+            "198.18.0.1",
+            "198.18.0.36",
+            "198.19.255.254",
+            "2001:2::1",
+            "2001:2::24",
+            "2001:2:0:ffff::1",
+            "64:ff9b::8.8.8.8",
+            "64:ff9b::93.184.216.34",
+        ).forEach { ip ->
+            val addr = InetAddress.getByName(ip)
+            assertFalse("isPublic($ip) must remain false", PublicAddressPolicy.isPublic(addr))
+            assertTrue("DNS resolution should allow $ip (vpnActive=false)", PublicAddressPolicy.isAllowedDnsResolution(addr, vpnActive = false))
+            assertTrue("DNS resolution should allow $ip (vpnActive=true)", PublicAddressPolicy.isAllowedDnsResolution(addr, vpnActive = true))
+        }
+
+        // Clash/Mihomo IPv6 Fake-IP (fc00::/18) is allowed ONLY when VPN is active.
+        listOf("fc00::1", "fc00:0:1::2", "fc00:3fff:ffff::1").forEach { ip ->
+            val addr = InetAddress.getByName(ip)
+            assertFalse("fc00::/18 ($ip) must be blocked without VPN", PublicAddressPolicy.isAllowedDnsResolution(addr, vpnActive = false))
+            assertTrue("fc00::/18 ($ip) should be allowed with VPN", PublicAddressPolicy.isAllowedDnsResolution(addr, vpnActive = true))
+        }
+
+        // Private, loopback, link-local, CGNAT, real LAN ULA (fd00::/8), out-of-range fc00,
+        // and private/non-public NAT64 must remain blocked even when VPN is active.
+        listOf(
+            "127.0.0.1",
+            "0.0.0.0",
+            "10.0.0.1",
+            "172.16.0.1",
+            "192.168.1.1",
+            "169.254.169.254",
+            "100.64.0.1",
+            "198.51.100.1",
+            "224.0.0.1",
+            "::1",
+            "::",
+            "fe80::1",
+            "fd00::1",
+            "fd58:8680:b319::1",
+            "fdfe:dcba:9876::1",
+            "fc00:4000::1",
+            "fc01::1",
+            "2001:db8::1",
+            "64:ff9b::127.0.0.1",
+            "64:ff9b::10.0.0.1",
+            "64:ff9b::192.168.1.1",
+            "64:ff9b::169.254.169.254",
+            "64:ff9b::100.64.0.1",
+            "64:ff9b::198.18.0.1",
+            "64:ff9b:1::8.8.8.8",
+        ).forEach { ip ->
+            val addr = InetAddress.getByName(ip)
+            assertFalse("Expected $ip blocked (vpnActive=false)", PublicAddressPolicy.isAllowedDnsResolution(addr, vpnActive = false))
+            assertFalse("Expected $ip blocked (vpnActive=true)", PublicAddressPolicy.isAllowedDnsResolution(addr, vpnActive = true))
+        }
+
+        // Scoped IPv6 Fake-IP and NAT64 addresses must always be rejected.
+        listOf("2001:2::24", "fc00::1", "64:ff9b::8.8.8.8").forEach { ip ->
+            val scoped = Inet6Address.getByAddress("cdn.example", InetAddress.getByName(ip).address, 1)
+            assertFalse("Scoped $ip must be blocked", PublicAddressPolicy.isAllowedDnsResolution(scoped, vpnActive = true))
+        }
     }
 }

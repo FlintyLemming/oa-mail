@@ -346,13 +346,19 @@ class ExternalImageLoaderTest {
             assertFalse("APNG must be stripped of acTL animation chunks", RasterImageInspector.isAnimatedPng(apngLoaded.bytes))
             assertTrue("Stripped PNG must be smaller than APNG source", apngLoaded.bytes.size < sampleApng().size)
 
-            // IP literals and URL credentials blocked BEFORE any network call!
+            // IP literals (including Fake-IP literals) and URL credentials blocked BEFORE any network call!
             val loopbackLiteral = loader.load(session, "image/8", "https://127.0.0.1/secret.png".toHttpUrl())
             assertEquals(ImageBlockReason.PRIVATE_NETWORK, (loopbackLiteral as ImageResult.Blocked).reason)
             val ipv6Loopback = loader.load(session, "image/9", "https://[::1]/secret.png".toHttpUrl())
             assertEquals(ImageBlockReason.PRIVATE_NETWORK, (ipv6Loopback as ImageResult.Blocked).reason)
             val metadataIp = loader.load(session, "image/10", "https://169.254.169.254/latest".toHttpUrl())
             assertEquals(ImageBlockReason.PRIVATE_NETWORK, (metadataIp as ImageResult.Blocked).reason)
+            val fakeIpv4Literal = loader.load(session, "image/10b", "https://198.18.0.36/secret.png".toHttpUrl())
+            assertEquals(ImageBlockReason.PRIVATE_NETWORK, (fakeIpv4Literal as ImageResult.Blocked).reason)
+            val fakeIpv6Literal = loader.load(session, "image/10c", "https://[2001:2::24]/secret.png".toHttpUrl())
+            assertEquals(ImageBlockReason.PRIVATE_NETWORK, (fakeIpv6Literal as ImageResult.Blocked).reason)
+            val fakeUlaLiteral = loader.load(session, "image/10d", "https://[fc00::1]/secret.png".toHttpUrl())
+            assertEquals(ImageBlockReason.PRIVATE_NETWORK, (fakeUlaLiteral as ImageResult.Blocked).reason)
             val credsUrl = loader.load(session, "image/11", "https://user:pass@$host:${server.port}/x.png".toHttpUrl())
             assertEquals(ImageBlockReason.INVALID_URL, (credsUrl as ImageResult.Blocked).reason)
         } finally {
@@ -862,6 +868,98 @@ class ExternalImageLoaderTest {
             policyScope.cancel()
             server.shutdown()
         }
+    }
+
+    @Test
+    fun publicOnlyDnsAllowsBenchmarkingFakeIpAndPublicNat64HostnamesButRejectsLiteralsAndMixedPrivate() {
+        val fakeIpResolved = listOf(
+            InetAddress.getByName("198.18.0.36"),
+            InetAddress.getByName("2001:2::24"),
+        )
+        val nat64Public = listOf(InetAddress.getByName("64:ff9b::93.184.216.34"))
+        val nat64Private = listOf(InetAddress.getByName("64:ff9b::127.0.0.1"))
+        val mixedFakeAndLan = listOf(
+            InetAddress.getByName("198.18.0.36"),
+            InetAddress.getByName("192.168.88.1"),
+        )
+        val delegateCalls = AtomicInteger(0)
+        val dns = ExternalImageLoader.PublicOnlyDns(
+            delegate = object : Dns {
+                override fun lookup(hostname: String): List<InetAddress> {
+                    delegateCalls.incrementAndGet()
+                    return when (hostname) {
+                        "cdn.example.com" -> fakeIpResolved
+                        "nat64-public.example.com" -> nat64Public
+                        "nat64-private.example.com" -> nat64Private
+                        "mixed-fake-lan.example.com" -> mixedFakeAndLan
+                        else -> listOf(InetAddress.getByName("93.184.216.34"))
+                    }
+                }
+            },
+        )
+
+        assertEquals(fakeIpResolved, dns.lookup("cdn.example.com"))
+        assertEquals(nat64Public, dns.lookup("nat64-public.example.com"))
+
+        for (blockedHost in listOf("nat64-private.example.com", "mixed-fake-lan.example.com")) {
+            var rejected = false
+            try {
+                dns.lookup(blockedHost)
+            } catch (_: PrivateAddressBlockedException) {
+                rejected = true
+            }
+            assertTrue("Expected $blockedHost to be rejected", rejected)
+        }
+
+        // Explicit Fake-IP / NAT64 IP literals must be rejected BEFORE calling delegate DNS!
+        val callsBeforeLiterals = delegateCalls.get()
+        for (literal in listOf("198.18.0.36", "[2001:2::24]", "[fc00::1]", "[64:ff9b::93.184.216.34]")) {
+            var rejected = false
+            try {
+                dns.lookup(literal)
+            } catch (_: PrivateAddressBlockedException) {
+                rejected = true
+            }
+            assertTrue("Expected literal $literal to be rejected before DNS", rejected)
+        }
+        assertEquals("Blocked IP literals must never invoke delegate DNS", callsBeforeLiterals, delegateCalls.get())
+
+        // VPN-only IPv6 Fake-IP (fc00::/18) is allowed ONLY when isVpnActive() is true; fd00::/8 LAN ULA is always blocked.
+        val mihomoFakeIp = listOf(
+            InetAddress.getByName("198.18.0.36"),
+            InetAddress.getByName("fc00::1"),
+        )
+        val mixedWithLanUla = listOf(
+            InetAddress.getByName("198.18.0.36"),
+            InetAddress.getByName("fd58:8680:b319::1"),
+        )
+        val ulaDelegate = object : Dns {
+            override fun lookup(hostname: String): List<InetAddress> = when (hostname) {
+                "mihomo.example.com" -> mihomoFakeIp
+                "lan-ula.example.com" -> mixedWithLanUla
+                else -> listOf(InetAddress.getByName("93.184.216.34"))
+            }
+        }
+        val noVpnDns = ExternalImageLoader.PublicOnlyDns(delegate = ulaDelegate, isVpnActive = { false })
+        val vpnDns = ExternalImageLoader.PublicOnlyDns(delegate = ulaDelegate, isVpnActive = { true })
+
+        var fc00BlockedWithoutVpn = false
+        try {
+            noVpnDns.lookup("mihomo.example.com")
+        } catch (_: PrivateAddressBlockedException) {
+            fc00BlockedWithoutVpn = true
+        }
+        assertTrue("fc00::/18 must be blocked when VPN is inactive", fc00BlockedWithoutVpn)
+
+        assertEquals(mihomoFakeIp, vpnDns.lookup("mihomo.example.com"))
+
+        var lanUlaBlockedWithVpn = false
+        try {
+            vpnDns.lookup("lan-ula.example.com")
+        } catch (_: PrivateAddressBlockedException) {
+            lanUlaBlockedWithVpn = true
+        }
+        assertTrue("Real LAN ULA fd00::/8 must remain blocked even when VPN is active", lanUlaBlockedWithVpn)
     }
 
     private fun sampleAnimatedWebp(width: Int, height: Int): ByteArray {

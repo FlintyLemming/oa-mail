@@ -30,6 +30,37 @@ object PublicAddressPolicy {
     }
 
     /**
+     * Validates an [InetAddress] returned by system DNS resolution for a non-IP external hostname.
+     *
+     * Unlike [isPublic] (which also gates explicit IP literals in URLs), this permits:
+     * - Standard public unicast addresses ([isPublic]).
+     * - RFC 2544 (`198.18.0.0/15`) and RFC 5180 (`2001:2::/48`) benchmarking ranges widely used as
+     *   synthetic Fake-IP pools by on-device TUN VPNs and transparent LAN gateways.
+     * - Clash/Mihomo IPv6 Fake-IP (`fc00::/18`, unassigned `L=0` ULA) strictly while [vpnActive] is
+     *   true (real locally-assigned `fd00::/8` ULA LANs remain unconditionally blocked).
+     * - RFC 6052 Well-Known NAT64 (`64:ff9b::/96`) strictly when the embedded IPv4 destination is
+     *   public ([isPublicIpv4]).
+     *
+     * Explicit IP literals in URLs MUST still pass [isAllowedHostname] -> [isPublic] before DNS.
+     */
+    fun isAllowedDnsResolution(address: InetAddress, vpnActive: Boolean = false): Boolean {
+        if (isPublic(address)) return true
+        if (address.isAnyLocalAddress ||
+            address.isLoopbackAddress ||
+            address.isLinkLocalAddress ||
+            address.isSiteLocalAddress ||
+            address.isMulticastAddress
+        ) {
+            return false
+        }
+        return when (address) {
+            is Inet4Address -> isBenchmarkingFakeIpv4(address.address)
+            is Inet6Address -> isAllowedSpecialDnsIpv6(address, vpnActive)
+            else -> false
+        }
+    }
+
+    /**
      * Defense-in-depth hostname filter that blocks local/internal names before DNS resolution.
      * Never replaces [isPublic] IP verification on resolved addresses.
      */
@@ -163,6 +194,43 @@ object PublicAddressPolicy {
         if (b0 == 0x3F && b1 == 0xFF && (b2 and 0xF0) == 0x00) return false
 
         return true
+    }
+
+    private fun isBenchmarkingFakeIpv4(bytes: ByteArray): Boolean {
+        if (bytes.size != 4) return false
+        val b0 = bytes[0].toInt() and 0xFF
+        val b1 = bytes[1].toInt() and 0xFF
+        // 198.18.0.0/15 (RFC 2544 Benchmarking / universal Fake-IPv4 pool)
+        return b0 == 198 && (b1 and 0xFE) == 18
+    }
+
+    private fun isAllowedSpecialDnsIpv6(address: Inet6Address, vpnActive: Boolean): Boolean {
+        if (address.scopeId != 0 || address.scopedInterface != null) return false
+        if (address.isIPv4CompatibleAddress) return false
+
+        val bytes = address.address
+        if (bytes.size != 16) return false
+        val b0 = bytes[0].toInt() and 0xFF
+        val b1 = bytes[1].toInt() and 0xFF
+        val b2 = bytes[2].toInt() and 0xFF
+        val b3 = bytes[3].toInt() and 0xFF
+        val b4 = bytes[4].toInt() and 0xFF
+        val b5 = bytes[5].toInt() and 0xFF
+
+        // 2001:2::/48 (RFC 5180 IPv6 Benchmarking / sing-box & Mdbox Fake-IPv6 pool)
+        if (b0 == 0x20 && b1 == 0x01 && b2 == 0x00 && b3 == 0x02 && b4 == 0x00 && b5 == 0x00) {
+            return true
+        }
+        // fc00::/18 (unassigned L=0 ULA range used as Fake-IPv6 by Clash/Mihomo when VPN is active;
+        // real local ULA networks use fd00::/8 and remain unconditionally blocked).
+        if (vpnActive && b0 == 0xFC && b1 == 0x00 && (b2 and 0xC0) == 0x00) {
+            return true
+        }
+        // 64:ff9b::/96 (RFC 6052 Well-Known NAT64): allow ONLY when the embedded IPv4 is public.
+        if (b0 == 0x00 && b1 == 0x64 && b2 == 0xFF && b3 == 0x9B && allZero(bytes, 4, 12)) {
+            return isPublicIpv4(bytes.copyOfRange(12, 16))
+        }
+        return false
     }
 
     private fun allZero(bytes: ByteArray, start: Int, endExclusive: Int): Boolean {
