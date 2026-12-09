@@ -343,7 +343,11 @@ class IdentityStorageRuntime(
     override suspend fun stop(identity: IdentityKey) {
         val removed = runtimeMutex.withLock { handles.remove(identity) }
         if (removed != null) {
-            removed.cacheManager.stopForLifecycle { onCancelRecoveryWork(identity) }
+            try {
+                removed.cacheManager.stopForLifecycle { onCancelRecoveryWork(identity) }
+            } finally {
+                removed.objectStore.clearCachedKek()
+            }
             withContext(Dispatchers.IO) { removed.userStateDatabase.close() }
         } else {
             onCancelRecoveryWork(identity)

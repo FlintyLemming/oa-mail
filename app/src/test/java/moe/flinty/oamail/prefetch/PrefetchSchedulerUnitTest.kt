@@ -13,10 +13,13 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.yield
 import moe.flinty.oamail.cache.DatabaseFactory
 import moe.flinty.oamail.cache.MIB
 import moe.flinty.oamail.connection.derivePersistentSessionEpoch
@@ -362,6 +365,96 @@ class PrefetchSchedulerUnitTest {
             listOf("restore", "cache_recovery", "read_settings", "reconcile_scheduler"),
             events,
         )
+    }
+
+    @Test
+    fun bootstrapFastReturnsBeforeSchedulerAndCompletePostBootstrapSerializesWithWorker() = runBlocking {
+        val events = CopyOnWriteArrayList<String>()
+        val recovered = AtomicBoolean(false)
+        var liveStamp: SessionStamp? = null
+        val settings = SettingsSnapshot(PrefetchPolicy(), Appearance(), 512L * MIB, 1L)
+        var reconcileStarted: CompletableDeferred<Unit>? = null
+        var releaseReconcile: CompletableDeferred<Unit>? = null
+        var deepVerifyStarted: CompletableDeferred<Unit>? = null
+        var releaseDeepVerify: CompletableDeferred<Unit>? = null
+
+        val bootstrap = PrefetchStartupBootstrap(
+            currentStamp = { liveStamp },
+            restoreSession = {
+                events += "restore"
+                liveStamp = stamp1
+                stamp1
+            },
+            isRecoveryReady = { recovered.get() },
+            reconcileCacheRecovery = {
+                events += "cache_recovery_full"
+                recovered.set(true)
+            },
+            readSettings = {
+                events += "read_settings"
+                settings
+            },
+            reconcileScheduler = { _, _ ->
+                events += "reconcile_scheduler"
+                reconcileStarted?.complete(Unit)
+                releaseReconcile?.await()
+            },
+            triggerAppStart = { _ -> events += "trigger_app_start" },
+            reconcileCacheRecoveryFast = {
+                events += "cache_recovery_fast"
+                recovered.set(true)
+            },
+            verifyCommittedObjectsBackground = { _ ->
+                events += "deep_verify"
+                deepVerifyStarted?.complete(Unit)
+                releaseDeepVerify?.await()
+            },
+        )
+
+        // 1. bootstrapFast executes ONLY restore + fast cache recovery and returns stamp1 immediately.
+        assertEquals(stamp1, bootstrap.bootstrapFast())
+        assertEquals(listOf("restore", "cache_recovery_fast"), events)
+
+        // 2. completePostBootstrap runs settings -> reconcile_scheduler -> trigger_app_start -> deep_verify
+        //    and serializes scheduler reconciliation with ensureReadyForWorker() via mutex, while running
+        //    deep_verify outside the mutex so workers are not blocked by background integrity scanning.
+        events.clear()
+        val started = CompletableDeferred<Unit>().also { reconcileStarted = it }
+        val release = CompletableDeferred<Unit>().also { releaseReconcile = it }
+        val verifyStarted = CompletableDeferred<Unit>().also { deepVerifyStarted = it }
+        val verifyRelease = CompletableDeferred<Unit>().also { releaseDeepVerify = it }
+
+        val postJob = async { bootstrap.completePostBootstrap(stamp1, triggerAppStart = true) }
+        started.await()
+
+        val workerJob = async { bootstrap.ensureReadyForWorker() }
+        repeat(5) { yield() }
+        assertFalse(
+            "ensureReadyForWorker must serialize behind completePostBootstrap scheduler reconciliation",
+            workerJob.isCompleted,
+        )
+
+        release.complete(Unit)
+        verifyStarted.await()
+        assertEquals(stamp1, workerJob.await())
+        assertFalse("deep_verify should still be running outside mutex", postJob.isCompleted)
+
+        verifyRelease.complete(Unit)
+        postJob.await()
+        assertEquals(
+            listOf("read_settings", "reconcile_scheduler", "trigger_app_start", "deep_verify"),
+            events,
+        )
+
+        // 3. Stale stamp skips all post-bootstrap work when currentStamp() changed before execution.
+        events.clear()
+        reconcileStarted = null
+        releaseReconcile = null
+        deepVerifyStarted = null
+        releaseDeepVerify = null
+        liveStamp = SessionStamp(identity1, 2L)
+        bootstrap.completePostBootstrap(stamp1, triggerAppStart = true)
+        assertTrue("Stale stamp must skip post-bootstrap work, got $events", events.isEmpty())
     }
 
     @Test

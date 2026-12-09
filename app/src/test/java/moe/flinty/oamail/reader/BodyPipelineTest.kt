@@ -77,6 +77,10 @@ class BodyPipelineTest {
         var failNextCommitWith: Throwable? = null
         var onAfterCommit: (() -> Unit)? = null
         var commitCount = 0
+        val corruptObjectIds = LinkedHashSet<ObjectId>()
+        val quarantinedMails = mutableListOf<Pair<SessionStamp, String>>()
+        var onQuarantine: ((SessionStamp, String) -> Unit)? = null
+        var onVerifyObject: (suspend (ObjectId, CacheObjectKind) -> Unit)? = null
 
         fun seedMail(id: String, presence: AttachmentPresence = AttachmentPresence.UNKNOWN) {
             mails[id] = StoredMailRow(attachmentPresence = presence)
@@ -111,8 +115,30 @@ class BodyPipelineTest {
             objectId in committedObjectIds
 
         override suspend fun verifyObject(objectId: ObjectId, expectedKind: CacheObjectKind): Boolean {
+            onVerifyObject?.invoke(objectId, expectedKind)
+            if (objectId in corruptObjectIds) return false
             val entry = objects[objectId] ?: return false
             return entry.first == expectedKind
+        }
+
+        override suspend fun quarantineCorruptBody(stamp: SessionStamp, mailId: String) {
+            quarantinedMails += stamp to mailId
+            onQuarantine?.invoke(stamp, mailId)
+            val mail = mails[mailId] ?: return
+            if (mail.bodyState != CacheBodyState.READY) return
+            val oldManifest = manifests.remove(mailId)
+            if (oldManifest != null) {
+                val ids = LinkedHashSet<ObjectId>()
+                runCatching { ObjectId(oldManifest.mimeObjectId) }.getOrNull()?.let { ids += it }
+                oldManifest.htmlObjectId?.let { runCatching { ObjectId(it) }.getOrNull()?.let { id -> ids += id } }
+                oldManifest.textObjectId?.let { runCatching { ObjectId(it) }.getOrNull()?.let { id -> ids += id } }
+                ManifestMetadataCodec.decodeStringMap(oldManifest.cidMapJson)?.values?.forEach {
+                    runCatching { ObjectId(it) }.getOrNull()?.let { id -> ids += id }
+                }
+                committedObjectIds.removeAll(ids)
+                ids.forEach { objects.remove(it) }
+            }
+            mail.bodyState = CacheBodyState.METADATA_ONLY
         }
 
         override suspend fun writeObject(
@@ -715,5 +741,146 @@ class BodyPipelineTest {
         assertTrue(updatedEntity.searchFolded.contains("final_tail_token"))
         assertTrue(updatedEntity.searchText.length > 80_000)
         assertTrue(updatedEntity.searchFolded.length > 80_000)
+    }
+
+    @Test
+    fun corruptReadyObjectTriggersReadTimeQuarantineBeforeRefetch() = runTest {
+        val backend = FakeBodyStorageBackend(identity)
+        val key = MailKey(identity, "m-corrupt-html")
+        backend.seedMail(key.id, AttachmentPresence.UNKNOWN)
+
+        val events = mutableListOf<String>()
+        backend.onQuarantine = { _, mailId -> events += "quarantine:$mailId" }
+
+        val rawMime = (
+            "From: a@example.test\r\n" +
+                "Subject: Corrupt HTML\r\n" +
+                "Content-Type: text/html; charset=UTF-8\r\n\r\n" +
+                "<p>Fresh body</p>"
+            ).toByteArray(StandardCharsets.UTF_8)
+
+        val mailRepo = FakeMailRepository { k, prio ->
+            events += "fetch:${k.id}"
+            val mimeId = backend.storeMime(rawMime)
+            FetchedMime(CacheTicket(stamp, 1L, prio), sampleSummary(k), emptyList(), mimeId)
+        }
+        val bodyRepo = DefaultBodyRepository(
+            mailRepository = mailRepo,
+            currentStamp = { stamp },
+            backendFor = { backend },
+        )
+
+        // Seed a valid READY snapshot first.
+        bodyRepo.ensureBody(key, FetchPriority.FOREGROUND).use { initial ->
+            assertTrue(initial.hasHtml)
+        }
+        val seededManifest = backend.manifests.getValue(key.id)
+        val corruptHtmlId = ObjectId(seededManifest.htmlObjectId!!)
+
+        // Simulate a corrupted READY HTML object whose verifyObject() now returns false.
+        events.clear()
+        backend.corruptObjectIds += corruptHtmlId
+
+        val refetched = bodyRepo.ensureBody(key, FetchPriority.FOREGROUND)
+        try {
+            assertEquals(listOf(stamp to key.id), backend.quarantinedMails)
+            assertEquals(listOf("quarantine:${key.id}", "fetch:${key.id}"), events)
+            assertEquals(2, mailRepo.fetchCalls)
+            assertEquals(CacheBodyState.READY, backend.mails.getValue(key.id).bodyState)
+            assertFalse(
+                "Old corrupt HTML object must have been quarantined and replaced",
+                backend.manifests.getValue(key.id).htmlObjectId == corruptHtmlId.value,
+            )
+            assertTrue(refetched.hasHtml)
+        } finally {
+            refetched.close()
+        }
+        assertEquals(0, backend.activePins)
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun staleCorruptDetectionDoesNotQuarantineConcurrentlyCommittedValidBody() = runTest {
+        val backend = FakeBodyStorageBackend(identity)
+        val key = MailKey(identity, "m-race-corrupt")
+        backend.seedMail(key.id, AttachmentPresence.UNKNOWN)
+
+        var fetchIndex = 0
+        val mailRepo = FakeMailRepository { k, prio ->
+            fetchIndex++
+            val html = if (fetchIndex == 1) "<p>Stale V1</p>" else "<p>Fresh Valid V2</p>"
+            val rawMime = (
+                "From: a@example.test\r\n" +
+                    "Subject: Race Test #$fetchIndex\r\n" +
+                    "Content-Type: text/html; charset=UTF-8\r\n\r\n" +
+                    html
+                ).toByteArray(StandardCharsets.UTF_8)
+            val mimeId = backend.storeMime(rawMime)
+            FetchedMime(CacheTicket(stamp, 1L, prio), sampleSummary(k), emptyList(), mimeId)
+        }
+        val bodyRepo = DefaultBodyRepository(
+            mailRepository = mailRepo,
+            currentStamp = { stamp },
+            backendFor = { backend },
+        )
+
+        // Seed V1 READY, then corrupt V1's HTML object.
+        bodyRepo.ensureBody(key, FetchPriority.FOREGROUND).close()
+        val v1HtmlId = ObjectId(backend.manifests.getValue(key.id).htmlObjectId!!)
+        backend.corruptObjectIds += v1HtmlId
+
+        // Pause Coroutine A right when its unlocked fast path detects V1 corruption, while Coroutine B
+        // concurrently quarantines V1, refetches, and commits fresh valid V2 (holding an active BodyHandle).
+        val callerAPausedOnCorruptV1 = CompletableDeferred<Unit>()
+        val releaseCallerA = CompletableDeferred<Unit>()
+        var pausedOnce = false
+        backend.onVerifyObject = { objId, _ ->
+            if (objId == v1HtmlId && !pausedOnce) {
+                pausedOnce = true
+                callerAPausedOnCorruptV1.complete(Unit)
+                releaseCallerA.await()
+            }
+        }
+
+        val jobA = async { bodyRepo.ensureBody(key, FetchPriority.FOREGROUND) }
+        runCurrent()
+        assertTrue("Coroutine A should pause on unlocked V1 HTML check", callerAPausedOnCorruptV1.isCompleted)
+
+        // Coroutine B runs end-to-end: quarantines V1, refetches & commits V2, and keeps V2's handle open.
+        val handleB = bodyRepo.ensureBody(key, FetchPriority.FOREGROUND)
+        try {
+            assertEquals(1, backend.quarantinedMails.size)
+            assertEquals(2, mailRepo.fetchCalls)
+            val v2Manifest = backend.manifests.getValue(key.id)
+            assertFalse(v2Manifest.htmlObjectId == v1HtmlId.value)
+
+            // Resume Coroutine A with its stale V1 verifyObject==false result:
+            // under withKeyLock it must re-check, observe valid V2, and reuse V2 without quarantining it!
+            releaseCallerA.complete(Unit)
+            val handleA = jobA.await()
+            try {
+                assertEquals("Stale corruption check must not quarantine V2", 1, backend.quarantinedMails.size)
+                assertEquals("Coroutine A must reuse V2 without an extra refetch", 2, mailRepo.fetchCalls)
+                assertEquals(handleB.manifestId, handleA.manifestId)
+                assertEquals(CacheBodyState.READY, backend.mails.getValue(key.id).bodyState)
+                assertEquals(v2Manifest, backend.manifests[key.id])
+
+                // Verify V2's HTML object is still intact and readable through Coroutine B's open session!
+                val sessionB = handleB.openBodySession()
+                try {
+                    val docResp = sessionB.resources.resolveUrl(sessionB.documentUrl)
+                    assertEquals(200, docResp.statusCode)
+                    val rendered = docResp.stream.use { it.readBytes().toString(StandardCharsets.UTF_8) }
+                    assertTrue("V2 HTML must survive intact", rendered.contains("Fresh Valid V2"))
+                } finally {
+                    sessionB.close()
+                }
+            } finally {
+                handleA.close()
+            }
+        } finally {
+            handleB.close()
+        }
+        assertEquals(0, backend.activePins)
     }
 }

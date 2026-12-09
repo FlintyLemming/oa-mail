@@ -3,13 +3,19 @@ package moe.flinty.oamail.cache
 import androidx.room.withTransaction
 import com.squareup.moshi.JsonReader
 import java.io.File
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.yield
 import moe.flinty.oamail.core.AppFailure
 import moe.flinty.oamail.core.AppFailureException
 import moe.flinty.oamail.core.IdentityKey
@@ -31,6 +37,7 @@ class CacheRecovery(
     }
 
     private val recoveryMutex = Mutex()
+    private val deepVerifyMutex = Mutex()
     private val readyState = MutableStateFlow(false)
     val isReady: StateFlow<Boolean> = readyState.asStateFlow()
 
@@ -57,18 +64,15 @@ class CacheRecovery(
             }
 
             // 3. Read short snapshots from DB (never keep cursors open across verification I/O).
-            val (readyMails, stagingMails, allManifests, allObjects, allAttachments) = withContext(Dispatchers.IO) {
-                Snapshot(
-                    readyMails = db.mailDao().findByBodyState(CacheBodyState.READY),
-                    stagingMails = db.mailDao().findByBodyState(CacheBodyState.STAGING),
-                    allManifests = db.bodyManifestDao().findAll(),
-                    allObjects = db.cacheObjectDao().findAll(),
-                    allAttachments = db.attachmentDao().findAll(),
-                )
-            }
+            val snapshot = readSnapshot(db)
+            val objectsById = snapshot.allObjects.associateBy { it.objectId }
+            val manifestsByMailId = snapshot.allManifests.associateBy { it.mailId }
+            val verifiedAttachments = HashMap<Pair<String, String>, Boolean>()
 
-            val objectsById = allObjects.associateBy { it.objectId }
-            val manifestsByMailId = allManifests.associateBy { it.mailId }
+            suspend fun verifyAttachmentOnce(mailId: String, objId: ObjectId): Boolean =
+                verifiedAttachments.getOrPut(mailId to objId.value) {
+                    verifySingleObject(mailId, objId, CacheObjectKind.ATTACHMENT, objectsById)
+                }
 
             val validReadyMailIds = HashSet<String>()
             val validObjectIds = HashSet<String>()
@@ -76,7 +80,7 @@ class CacheRecovery(
             val attachmentsToClear = LinkedHashSet<String>()
 
             // 4. Verify every READY mail's manifest and required objects (MIME, HTML, TEXT, and all CIDs).
-            for (mail in readyMails) {
+            for (mail in snapshot.readyMails) {
                 val pin = cacheManager.pin(MailKey(identity, mail.id))
                 try {
                     val manifest = manifestsByMailId[mail.id]
@@ -95,7 +99,7 @@ class CacheRecovery(
 
                         // Optional standalone attachments listed in manifest do NOT invalidate body READY if missing.
                         parseOptionalManifestAttachments(manifest).forEach { attObjId ->
-                            if (verifySingleObject(mail.id, attObjId, CacheObjectKind.ATTACHMENT, objectsById)) {
+                            if (verifyAttachmentOnce(mail.id, attObjId)) {
                                 validObjectIds += attObjId.value
                             }
                         }
@@ -106,30 +110,27 @@ class CacheRecovery(
             }
 
             // 5. Any mail left in STAGING state did not complete atomic commit and must be downgraded.
-            stagingMails.forEach { mail -> mailsToDowngrade += mail.id }
+            snapshot.stagingMails.forEach { mail -> mailsToDowngrade += mail.id }
 
-            // 6. Reconcile standalone attachment object references.
-            for (attachment in allAttachments) {
+            // 6. Reconcile standalone attachment object references (reusing verified attachment results).
+            for (attachment in snapshot.allAttachments) {
                 val rawObjectId = attachment.objectId ?: continue
-                val mailExists = withContext(Dispatchers.IO) {
-                    db.mailDao().findById(attachment.mailId) != null
-                }
-                if (!mailExists || attachment.mailId in mailsToDowngrade) {
+                if (attachment.mailId !in snapshot.existingAttachmentMailIds || attachment.mailId in mailsToDowngrade) {
                     attachmentsToClear += attachment.id
                     continue
                 }
                 val parsedId = runCatching { ObjectId(rawObjectId) }.getOrNull()
-                if (parsedId != null && verifySingleObject(attachment.mailId, parsedId, CacheObjectKind.ATTACHMENT, objectsById)) {
+                if (parsedId != null && verifyAttachmentOnce(attachment.mailId, parsedId)) {
                     validObjectIds += parsedId.value
                 } else {
                     attachmentsToClear += attachment.id
                 }
             }
 
-            val manifestsToDelete = allManifests
+            val manifestsToDelete = snapshot.allManifests
                 .map { it.mailId }
                 .filter { it !in validReadyMailIds }
-            val cacheObjectIdsToDelete = allObjects
+            val cacheObjectIdsToDelete = snapshot.allObjects
                 .map { it.objectId }
                 .filter { it !in validObjectIds }
 
@@ -148,6 +149,503 @@ class CacheRecovery(
             cacheManager.reconcile()
             readyState.value = true
         }
+    }
+
+    suspend fun reconcileFast(identity: IdentityKey) {
+        require(identity == this.identity) { "CacheRecovery identity mismatch" }
+        recoveryMutex.withLock {
+            readyState.value = false
+
+            // 1. Invalidate any in-flight tickets from a previous process generation before touching cache files.
+            bumpPersistentGeneration()
+            onCancelOldWork()
+
+            // 2. Delete uncommitted staging/temp/share files and root strays; only reconcile before DB open
+            //    if cleanup actually removed files so clean cold starts avoid redundant disk walks.
+            val deletedTempOrStray = deleteTemporaryAndStrayFiles()
+            if (deletedTempOrStray) {
+                cacheManager.reconcile()
+            }
+
+            val dbWasOpen = cacheManager.openedDatabaseOrNull() != null
+            val db = cacheManager.openExistingDatabaseForRecovery()
+            if (db == null) {
+                withContext(Dispatchers.IO) {
+                    objectStore.verifyAndCacheKek(requireExisting = false)
+                }
+                deleteAllObjectsAndStrayDbFiles()
+                cacheManager.reconcile()
+                readyState.value = true
+                return
+            }
+
+            // 3. Read short DB snapshot, then verify & cache KEK once (fail-closed if READY/objects exist).
+            val snapshot = readSnapshot(db)
+            withContext(Dispatchers.IO) {
+                objectStore.verifyAndCacheKek(
+                    requireExisting = snapshot.allObjects.isNotEmpty() || snapshot.readyMails.isNotEmpty(),
+                )
+            }
+
+            // 4. Single-pass objects/ scan checking regular-file existence and minimum header size.
+            val diskObjects = withContext(Dispatchers.IO) { scanObjectsDirectory() }
+            val objectsById = snapshot.allObjects.associateBy { it.objectId }
+            val manifestsByMailId = snapshot.allManifests.associateBy { it.mailId }
+            val verifiedAttachments = HashMap<Pair<String, String>, Boolean>()
+
+            fun verifyAttachmentFastOnce(mailId: String, objId: ObjectId): Boolean =
+                verifiedAttachments.getOrPut(mailId to objId.value) {
+                    verifySingleObjectFast(mailId, objId, CacheObjectKind.ATTACHMENT, objectsById, diskObjects)
+                }
+
+            val validReadyMailIds = HashSet<String>()
+            val validObjectIds = HashSet<String>()
+            val mailsToDowngrade = LinkedHashSet<String>()
+            val attachmentsToClear = LinkedHashSet<String>()
+
+            for (mail in snapshot.readyMails) {
+                val pin = cacheManager.pin(MailKey(identity, mail.id))
+                try {
+                    val manifest = manifestsByMailId[mail.id]
+                    val required = manifest?.let { parseRequiredManifestObjects(it) }
+                    if (manifest == null || required == null) {
+                        mailsToDowngrade += mail.id
+                        continue
+                    }
+
+                    val allPresent = required.all { (objId, expectedKind) ->
+                        verifySingleObjectFast(mail.id, objId, expectedKind, objectsById, diskObjects)
+                    }
+                    if (!allPresent) {
+                        mailsToDowngrade += mail.id
+                    } else {
+                        validReadyMailIds += mail.id
+                        required.forEach { (id, _) -> validObjectIds += id.value }
+
+                        parseOptionalManifestAttachments(manifest).forEach { attObjId ->
+                            if (verifyAttachmentFastOnce(mail.id, attObjId)) {
+                                validObjectIds += attObjId.value
+                            }
+                        }
+                    }
+                } finally {
+                    pin.close()
+                }
+            }
+
+            snapshot.stagingMails.forEach { mail -> mailsToDowngrade += mail.id }
+
+            for (attachment in snapshot.allAttachments) {
+                val rawObjectId = attachment.objectId ?: continue
+                if (attachment.mailId !in snapshot.existingAttachmentMailIds || attachment.mailId in mailsToDowngrade) {
+                    attachmentsToClear += attachment.id
+                    continue
+                }
+                val parsedId = runCatching { ObjectId(rawObjectId) }.getOrNull()
+                if (parsedId != null && verifyAttachmentFastOnce(attachment.mailId, parsedId)) {
+                    validObjectIds += parsedId.value
+                } else {
+                    attachmentsToClear += attachment.id
+                }
+            }
+
+            val manifestsToDelete = snapshot.allManifests
+                .map { it.mailId }
+                .filter { it !in validReadyMailIds }
+            val cacheObjectIdsToDelete = snapshot.allObjects
+                .map { it.objectId }
+                .filter { it !in validObjectIds }
+
+            val deletedUnreferenced = deleteUnreferencedDiskEntries(diskObjects, validObjectIds)
+            val hasDbCleanup = mailsToDowngrade.isNotEmpty() ||
+                manifestsToDelete.isNotEmpty() ||
+                attachmentsToClear.isNotEmpty() ||
+                cacheObjectIdsToDelete.isNotEmpty()
+
+            if (deletedUnreferenced && hasDbCleanup) {
+                cacheManager.reconcile()
+            }
+
+            applyDatabaseCleanup(
+                mailsToDowngrade = mailsToDowngrade.toList(),
+                manifestsToDelete = manifestsToDelete,
+                attachmentsToClear = attachmentsToClear.toList(),
+                cacheObjectIdsToDelete = cacheObjectIdsToDelete,
+            )
+
+            // Reconcile budget once if not already reconciled by DB open or DB cleanup writes.
+            if (!hasDbCleanup && (deletedUnreferenced || dbWasOpen)) {
+                cacheManager.reconcile()
+            }
+            readyState.value = true
+        }
+    }
+
+    suspend fun verifyCommittedObjectsBackground(
+        identity: IdentityKey,
+        batchSize: Int = DEFAULT_DEEP_VERIFY_BATCH_SIZE,
+        interBatchDelayMillis: Long = DEFAULT_DEEP_VERIFY_DELAY_MILLIS,
+    ) {
+        require(identity == this.identity) { "CacheRecovery identity mismatch" }
+        require(batchSize > 0) { "batchSize must be positive" }
+        require(interBatchDelayMillis >= 0L) { "interBatchDelayMillis must be non-negative" }
+
+        deepVerifyMutex.withLock {
+            withContext(Dispatchers.IO) {
+                currentCoroutineContext().ensureActive()
+                val db = try {
+                    cacheManager.openedDatabaseOrNull()
+                        ?: cacheManager.openExistingDatabaseForRecovery()
+                        ?: return@withContext
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: AppFailureException) {
+                    if (e.failure == AppFailure.KeyUnavailable) throw e
+                    return@withContext
+                } catch (_: IllegalStateException) {
+                    return@withContext
+                }
+
+                val snapshot = try {
+                    readSnapshot(db)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: IllegalStateException) {
+                    return@withContext
+                }
+
+                val objectsById = snapshot.allObjects.associateBy { it.objectId }
+                val manifestsByMailId = snapshot.allManifests.associateBy { it.mailId }
+                val verifiedAttachments = HashMap<Pair<String, String>, Boolean>()
+                val downgradedMailIds = HashSet<String>()
+                var processedInBatch = 0
+
+                suspend fun throttleBatch() {
+                    processedInBatch++
+                    if (processedInBatch >= batchSize) {
+                        processedInBatch = 0
+                        if (interBatchDelayMillis > 0L) {
+                            delay(interBatchDelayMillis)
+                        } else {
+                            yield()
+                        }
+                    }
+                }
+
+                // Verify committed READY manifests for unpinned mails only; NEVER sweep objects/ globally
+                // and NEVER bump cacheGeneration.
+                for (mail in snapshot.readyMails) {
+                    currentCoroutineContext().ensureActive()
+                    val mailKey = MailKey(identity, mail.id)
+                    if (cacheManager.isPinned(mailKey)) continue
+
+                    val manifest = manifestsByMailId[mail.id]
+                    val required = manifest?.let { parseRequiredManifestObjects(it) }
+                    val allValid = if (manifest == null || required == null) {
+                        false
+                    } else {
+                        verifyObjectSet(mail.id, required, objectsById)
+                    }
+
+                    if (!allValid) {
+                        val downgraded = try {
+                            downgradeCorruptMailIfUnchanged(
+                                mailId = mail.id,
+                                expectedManifest = manifest,
+                            )
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: AppFailureException) {
+                            if (e.failure == AppFailure.KeyUnavailable) throw e
+                            false
+                        } catch (_: StaleCacheGenerationException) {
+                            return@withContext
+                        } catch (_: IllegalStateException) {
+                            return@withContext
+                        }
+                        if (downgraded) {
+                            downgradedMailIds += mail.id
+                        }
+                    }
+                    throttleBatch()
+                }
+
+                // Verify committed standalone attachment objects for unpinned mails not already downgraded.
+                for (attachment in snapshot.allAttachments) {
+                    currentCoroutineContext().ensureActive()
+                    val rawObjectId = attachment.objectId ?: continue
+                    if (attachment.mailId in downgradedMailIds) continue
+                    val mailKey = MailKey(identity, attachment.mailId)
+                    if (cacheManager.isPinned(mailKey)) continue
+
+                    val parsedId = runCatching { ObjectId(rawObjectId) }.getOrNull()
+                    val valid = parsedId != null && verifiedAttachments.getOrPut(attachment.mailId to parsedId.value) {
+                        verifySingleObject(attachment.mailId, parsedId, CacheObjectKind.ATTACHMENT, objectsById)
+                    }
+                    if (!valid) {
+                        try {
+                            clearCorruptAttachmentIfUnchanged(
+                                attachmentId = attachment.id,
+                                mailId = attachment.mailId,
+                                expectedObjectId = rawObjectId,
+                            )
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: AppFailureException) {
+                            if (e.failure == AppFailure.KeyUnavailable) throw e
+                        } catch (_: StaleCacheGenerationException) {
+                            return@withContext
+                        } catch (_: IllegalStateException) {
+                            return@withContext
+                        }
+                    }
+                    throttleBatch()
+                }
+            }
+        }
+    }
+
+    suspend fun quarantineCorruptBody(mailId: String) {
+        require(mailId.isNotBlank()) { "mailId must not be blank" }
+        cacheManager.openedDatabaseOrNull()
+            ?: cacheManager.openExistingDatabaseForRecovery()
+            ?: return
+
+        val objectIdsToDelete = cacheManager.writeRecoveryMetadata(growthPages = 0) { txDb ->
+            val mail = txDb.mailDao().findById(mailId) ?: return@writeRecoveryMetadata emptyList()
+            if (mail.bodyState != CacheBodyState.READY) {
+                return@writeRecoveryMetadata emptyList()
+            }
+            val manifest = txDb.bodyManifestDao().findByMailId(mailId)
+            val mailObjects = txDb.cacheObjectDao().findByMailId(mailId)
+            val mailAttachments = txDb.attachmentDao().findByMailId(mailId)
+
+            val ids = LinkedHashSet<String>()
+            mailObjects.filter { it.committed }.forEach { ids += it.objectId }
+            manifest?.let { collectManifestObjectIds(it, ids) }
+            mailAttachments.mapNotNull { it.objectId }.forEach { ids += it }
+
+            txDb.mailDao().updateBodyState(mailId, CacheBodyState.METADATA_ONLY)
+            txDb.bodyManifestDao().deleteByMailId(mailId)
+            mailAttachments.forEach { att ->
+                if (att.objectId != null) {
+                    txDb.attachmentDao().updateObjectId(att.id, null)
+                }
+            }
+            txDb.cacheObjectDao().deleteByMailId(mailId)
+            ids.toList()
+        }
+
+        if (objectIdsToDelete.isNotEmpty()) {
+            withContext(NonCancellable + Dispatchers.IO) {
+                for (rawId in objectIdsToDelete) {
+                    val parsed = runCatching { ObjectId(rawId) }.getOrNull() ?: continue
+                    runCatching { objectStore.deleteIfExists(parsed) }
+                }
+            }
+            withContext(NonCancellable) {
+                runCatching { cacheManager.reconcile() }
+            }
+        }
+    }
+
+    private suspend fun downgradeCorruptMailIfUnchanged(
+        mailId: String,
+        expectedManifest: BodyManifestEntity?,
+    ): Boolean {
+        val mailKey = MailKey(identity, mailId)
+        if (cacheManager.isPinned(mailKey)) return false
+
+        val result = cacheManager.writeRecoveryMetadata(growthPages = 0) { txDb ->
+            if (cacheManager.isPinned(mailKey)) return@writeRecoveryMetadata null
+            val liveMail = txDb.mailDao().findById(mailId) ?: return@writeRecoveryMetadata null
+            if (liveMail.bodyState != CacheBodyState.READY) return@writeRecoveryMetadata null
+
+            val liveManifest = txDb.bodyManifestDao().findByMailId(mailId)
+            if (!manifestMatches(liveManifest, expectedManifest)) {
+                return@writeRecoveryMetadata null
+            }
+
+            val mailObjects = txDb.cacheObjectDao().findByMailId(mailId)
+            val mailAttachments = txDb.attachmentDao().findByMailId(mailId)
+            val ids = LinkedHashSet<String>()
+            mailObjects.filter { it.committed }.forEach { ids += it.objectId }
+            liveManifest?.let { collectManifestObjectIds(it, ids) }
+            mailAttachments.mapNotNull { it.objectId }.forEach { ids += it }
+
+            txDb.mailDao().updateBodyState(mailId, CacheBodyState.METADATA_ONLY)
+            txDb.bodyManifestDao().deleteByMailId(mailId)
+            mailAttachments.forEach { att ->
+                if (att.objectId != null) {
+                    txDb.attachmentDao().updateObjectId(att.id, null)
+                }
+            }
+            txDb.cacheObjectDao().deleteByMailId(mailId)
+            ids.toList()
+        } ?: return false
+
+        if (result.isNotEmpty()) {
+            withContext(NonCancellable + Dispatchers.IO) {
+                for (rawId in result) {
+                    val parsed = runCatching { ObjectId(rawId) }.getOrNull() ?: continue
+                    runCatching { objectStore.deleteIfExists(parsed) }
+                }
+            }
+            withContext(NonCancellable) {
+                runCatching { cacheManager.reconcile() }
+            }
+        }
+        return true
+    }
+
+    private suspend fun clearCorruptAttachmentIfUnchanged(
+        attachmentId: String,
+        mailId: String,
+        expectedObjectId: String,
+    ) {
+        val mailKey = MailKey(identity, mailId)
+        if (cacheManager.isPinned(mailKey)) return
+
+        val deletedObjectId = cacheManager.writeRecoveryMetadata(growthPages = 0) { txDb ->
+            if (cacheManager.isPinned(mailKey)) return@writeRecoveryMetadata null
+            val liveAtt = txDb.attachmentDao().findByMailId(mailId)
+                .firstOrNull { it.id == attachmentId }
+                ?: return@writeRecoveryMetadata null
+            if (liveAtt.objectId != expectedObjectId) return@writeRecoveryMetadata null
+
+            txDb.attachmentDao().updateObjectId(attachmentId, null)
+            val objRow = txDb.cacheObjectDao().findById(expectedObjectId)
+            if (objRow != null && objRow.mailId == mailId && objRow.kind == CacheObjectKind.ATTACHMENT) {
+                txDb.cacheObjectDao().deleteById(expectedObjectId)
+            }
+            expectedObjectId
+        } ?: return
+
+        val parsed = runCatching { ObjectId(deletedObjectId) }.getOrNull()
+        if (parsed != null) {
+            withContext(NonCancellable + Dispatchers.IO) {
+                runCatching { objectStore.deleteIfExists(parsed) }
+            }
+            withContext(NonCancellable) {
+                runCatching { cacheManager.reconcile() }
+            }
+        }
+    }
+
+    private suspend fun readSnapshot(db: MailCacheDatabase): Snapshot = withContext(Dispatchers.IO) {
+        val readyMails = db.mailDao().findByBodyState(CacheBodyState.READY)
+        val stagingMails = db.mailDao().findByBodyState(CacheBodyState.STAGING)
+        val allManifests = db.bodyManifestDao().findAll()
+        val allObjects = db.cacheObjectDao().findAll()
+        val allAttachments = db.attachmentDao().findAll()
+        val attachmentMailIds = allAttachments
+            .asSequence()
+            .filter { it.objectId != null }
+            .map { it.mailId }
+            .distinct()
+            .toList()
+        val existingAttachmentMailIds = if (attachmentMailIds.isEmpty()) {
+            emptySet()
+        } else {
+            attachmentMailIds.chunked(500).flatMapTo(HashSet()) { chunk ->
+                db.mailDao().findByIds(chunk).map { it.id }
+            }
+        }
+        Snapshot(
+            readyMails = readyMails,
+            stagingMails = stagingMails,
+            allManifests = allManifests,
+            allObjects = allObjects,
+            allAttachments = allAttachments,
+            existingAttachmentMailIds = existingAttachmentMailIds,
+        )
+    }
+
+    private fun verifySingleObjectFast(
+        mailId: String,
+        objId: ObjectId,
+        expectedKind: CacheObjectKind,
+        objectsById: Map<String, CacheObjectEntity>,
+        diskObjects: Map<String, DiskObjectEntry>,
+    ): Boolean {
+        val row = objectsById[objId.value] ?: return false
+        val expectedRelativeId = "${CacheFiles.OBJECTS_DIR_NAME}/${objId.value}"
+        if (!row.committed ||
+            row.mailId != mailId ||
+            row.kind != expectedKind ||
+            row.relativeId != expectedRelativeId
+        ) {
+            return false
+        }
+        val disk = diskObjects[objId.value] ?: return false
+        return disk.isRegularFile && disk.lengthBytes >= EncryptedObjectStore.HEADER_BYTES.toLong()
+    }
+
+    private fun scanObjectsDirectory(): Map<String, DiskObjectEntry> {
+        val files = cacheManager.cacheFiles
+        val objectsDir = files.objectsDir
+        if (!files.exists(objectsDir)) return emptyMap()
+        if (files.isSymlink(objectsDir) || !objectsDir.isDirectory) {
+            throw AppFailureException(AppFailure.Storage)
+        }
+        val entries = objectsDir.listFiles() ?: throw AppFailureException(AppFailure.Storage)
+        val result = HashMap<String, DiskObjectEntry>(entries.size)
+        for (entry in entries) {
+            val symlink = files.isSymlink(entry)
+            val regular = !symlink && entry.isFile
+            val length = if (regular) entry.length() else 0L
+            result[entry.name] = DiskObjectEntry(
+                file = entry,
+                isRegularFile = regular,
+                lengthBytes = length,
+            )
+        }
+        return result
+    }
+
+    private suspend fun deleteUnreferencedDiskEntries(
+        diskObjects: Map<String, DiskObjectEntry>,
+        validObjectIds: Set<String>,
+    ): Boolean {
+        var deletedAny = false
+        withContext(Dispatchers.IO) {
+            for ((name, entry) in diskObjects) {
+                if (!entry.isRegularFile || name !in validObjectIds) {
+                    deleteRecursivelyChecked(entry.file)
+                    deletedAny = true
+                }
+            }
+        }
+        return deletedAny
+    }
+
+    private fun manifestMatches(
+        live: BodyManifestEntity?,
+        expected: BodyManifestEntity?,
+    ): Boolean {
+        if (expected == null) return live == null
+        if (live == null) return false
+        return live.generation == expected.generation &&
+            live.committedAtMillis == expected.committedAtMillis &&
+            live.mimeObjectId == expected.mimeObjectId &&
+            live.htmlObjectId == expected.htmlObjectId &&
+            live.textObjectId == expected.textObjectId &&
+            live.cidMapJson == expected.cidMapJson &&
+            live.attachmentsJson == expected.attachmentsJson
+    }
+
+    private fun collectManifestObjectIds(manifest: BodyManifestEntity, target: MutableSet<String>) {
+        runCatching { ObjectId(manifest.mimeObjectId) }.getOrNull()?.let { target += it.value }
+        manifest.htmlObjectId?.let { raw ->
+            runCatching { ObjectId(raw) }.getOrNull()?.let { target += it.value }
+        }
+        manifest.textObjectId?.let { raw ->
+            runCatching { ObjectId(raw) }.getOrNull()?.let { target += it.value }
+        }
+        parseStringMap(manifest.cidMapJson)?.values?.forEach { raw ->
+            runCatching { ObjectId(raw) }.getOrNull()?.let { target += it.value }
+        }
+        parseOptionalManifestAttachments(manifest).forEach { target += it.value }
     }
 
     private suspend fun bumpPersistentGeneration() {
@@ -270,16 +768,17 @@ class CacheRecovery(
         }
     }
 
-    private suspend fun deleteTemporaryAndStrayFiles() {
+    private suspend fun deleteTemporaryAndStrayFiles(): Boolean {
         val files = cacheManager.cacheFiles
-        withContext(Dispatchers.IO) {
-            if (!files.exists(files.rootDir)) return@withContext
+        return withContext(Dispatchers.IO) {
+            if (!files.exists(files.rootDir)) return@withContext false
             if (files.isSymlink(files.rootDir) || !files.rootDir.isDirectory) {
                 throw AppFailureException(AppFailure.Storage)
             }
-            deleteDirectoryContents(files.stagingDir)
-            deleteDirectoryContents(files.tempDir)
-            deleteDirectoryContents(files.shareDir)
+            var deletedAny = false
+            if (deleteDirectoryContents(files.stagingDir)) deletedAny = true
+            if (deleteDirectoryContents(files.tempDir)) deletedAny = true
+            if (deleteDirectoryContents(files.shareDir)) deletedAny = true
 
             val rootChildren = files.rootDir.listFiles() ?: throw AppFailureException(AppFailure.Storage)
             for (child in rootChildren) {
@@ -291,8 +790,10 @@ class CacheRecovery(
                     child.name == CacheFiles.SHARE_DIR_NAME
                 if (!keep) {
                     deleteRecursivelyChecked(child)
+                    deletedAny = true
                 }
             }
+            deletedAny
         }
     }
 
@@ -329,25 +830,27 @@ class CacheRecovery(
         }
     }
 
-    private fun deleteDirectoryContents(directory: File) {
+    private fun deleteDirectoryContents(directory: File): Boolean {
         val files = cacheManager.cacheFiles
-        if (!files.exists(directory)) return
+        if (!files.exists(directory)) return false
         // Check symlink BEFORE isDirectory()/listFiles() so a symlinked directory is unlinked
         // itself and never descended into.
         if (files.isSymlink(directory)) {
             if (!directory.delete() && files.exists(directory)) {
                 throw AppFailureException(AppFailure.Storage)
             }
-            return
+            return true
         }
         if (!directory.isDirectory) {
             deleteRecursivelyChecked(directory)
-            return
+            return true
         }
         val children = directory.listFiles() ?: throw AppFailureException(AppFailure.Storage)
+        if (children.isEmpty()) return false
         for (child in children) {
             deleteRecursivelyChecked(child)
         }
+        return true
     }
 
     private fun deleteRecursivelyChecked(target: File) {
@@ -409,5 +912,17 @@ class CacheRecovery(
         val allManifests: List<BodyManifestEntity>,
         val allObjects: List<CacheObjectEntity>,
         val allAttachments: List<AttachmentEntity>,
+        val existingAttachmentMailIds: Set<String>,
     )
+
+    private data class DiskObjectEntry(
+        val file: File,
+        val isRegularFile: Boolean,
+        val lengthBytes: Long,
+    )
+
+    companion object {
+        const val DEFAULT_DEEP_VERIFY_BATCH_SIZE: Int = 8
+        const val DEFAULT_DEEP_VERIFY_DELAY_MILLIS: Long = 50L
+    }
 }

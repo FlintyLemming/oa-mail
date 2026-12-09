@@ -83,6 +83,58 @@ class EncryptedObjectStore internal constructor(
     }
 
     private val kekSecretName: String = objectKekSecretName(identity)
+    private val kekLock = Any()
+    private var cachedKek: ByteArray? = null
+    private var cachedKekVaultVersion: Long = -1L
+
+    fun verifyAndCacheKek(requireExisting: Boolean) {
+        synchronized(kekLock) {
+            clearCachedKekLocked()
+            if (!requireExisting && !vault.inventory().any { it.name == kekSecretName && it.committed }) {
+                return
+            }
+            val (loaded, version) = vault.openWithVersion(kekSecretName)
+            if (loaded.size != DEK_BYTES) {
+                loaded.fill(0)
+                throw AppFailureException(AppFailure.KeyUnavailable)
+            }
+            cachedKek = loaded
+            cachedKekVaultVersion = version
+        }
+    }
+
+    fun clearCachedKek() {
+        synchronized(kekLock) {
+            clearCachedKekLocked()
+        }
+    }
+
+    private fun clearCachedKekLocked() {
+        cachedKek?.fill(0)
+        cachedKek = null
+        cachedKekVaultVersion = -1L
+    }
+
+    private fun getOrLoadKekSpec(createIfMissing: Boolean): SecretKeySpec = synchronized(kekLock) {
+        val currentVersion = vault.secretMutationVersion()
+        val existing = cachedKek
+        if (existing != null && cachedKekVaultVersion == currentVersion) {
+            return@synchronized SecretKeySpec(existing, "AES")
+        }
+        clearCachedKekLocked()
+        val (loaded, version) = if (createIfMissing) {
+            vault.loadOrCreateDatabaseSecretWithVersion(kekSecretName)
+        } else {
+            vault.openWithVersion(kekSecretName)
+        }
+        if (loaded.size != DEK_BYTES) {
+            loaded.fill(0)
+            throw AppFailureException(AppFailure.KeyUnavailable)
+        }
+        cachedKek = loaded
+        cachedKekVaultVersion = version
+        SecretKeySpec(loaded, "AES")
+    }
 
     fun objectFile(id: ObjectId): File =
         cacheManager.cacheFiles.resolveSafeRelative("${CacheFiles.OBJECTS_DIR_NAME}/${id.value}")
@@ -306,12 +358,12 @@ class EncryptedObjectStore internal constructor(
         noncePrefix: ByteArray,
         wrapNonce: ByteArray,
     ): ByteArray {
-        val kek = vault.loadOrCreateDatabaseSecret(kekSecretName)
+        val kekKey = getOrLoadKekSpec(createIfMissing = true)
         return try {
             val cipher = Cipher.getInstance(CIPHER_TRANSFORMATION)
             cipher.init(
                 Cipher.ENCRYPT_MODE,
-                SecretKeySpec(kek, "AES"),
+                kekKey,
                 GCMParameterSpec(GCM_TAG_BITS, wrapNonce),
             )
             cipher.updateAAD(buildWrapAad(id, kindCode, noncePrefix))
@@ -324,8 +376,6 @@ class EncryptedObjectStore internal constructor(
             throw failure
         } catch (_: GeneralSecurityException) {
             throw AppFailureException(AppFailure.KeyUnavailable)
-        } finally {
-            kek.fill(0)
         }
     }
 
@@ -336,15 +386,12 @@ class EncryptedObjectStore internal constructor(
         noncePrefix: ByteArray,
         wrapNonce: ByteArray,
     ): ByteArray {
-        val kek = vault.open(kekSecretName)
+        val kekKey = getOrLoadKekSpec(createIfMissing = false)
         return try {
-            if (kek.size != DEK_BYTES) {
-                throw AppFailureException(AppFailure.KeyUnavailable)
-            }
             val cipher = Cipher.getInstance(CIPHER_TRANSFORMATION)
             cipher.init(
                 Cipher.DECRYPT_MODE,
-                SecretKeySpec(kek, "AES"),
+                kekKey,
                 GCMParameterSpec(GCM_TAG_BITS, wrapNonce),
             )
             cipher.updateAAD(buildWrapAad(id, kindCode, noncePrefix))
@@ -358,8 +405,6 @@ class EncryptedObjectStore internal constructor(
             throw failure
         } catch (_: GeneralSecurityException) {
             throw AppFailureException(AppFailure.CorruptContent)
-        } finally {
-            kek.fill(0)
         }
     }
 

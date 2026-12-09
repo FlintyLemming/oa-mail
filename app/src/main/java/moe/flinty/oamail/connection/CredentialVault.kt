@@ -14,6 +14,7 @@ import java.io.IOException
 import java.io.RandomAccessFile
 import java.security.KeyStore
 import java.security.SecureRandom
+import java.util.concurrent.atomic.AtomicLong
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -44,6 +45,18 @@ internal class VaultRecords(private val vault: CredentialVault) : EncryptedRecor
 class CredentialVault(context: Context) {
     private val directory = File(context.noBackupFilesDir, "secure")
     private val keyAlias = "${context.packageName}.credentials.v1"
+    @Volatile
+    private var cachedKey: SecretKey? = null
+
+    internal fun secretMutationVersion(): Long = Companion.secretMutationVersion.get()
+
+    internal fun openWithVersion(name: String): Pair<ByteArray, Long> = locked(name) {
+        openLocked(name) to Companion.secretMutationVersion.get()
+    }
+
+    internal fun loadOrCreateDatabaseSecretWithVersion(name: String): Pair<ByteArray, Long> = locked(name) {
+        loadOrCreateDatabaseSecretLocked(name) to Companion.secretMutationVersion.get()
+    }
 
     fun seal(name: String, plaintext: ByteArray): Unit = locked(name) {
         if (plaintext.size > MAX_IDENTITY_BYTES) throw AppFailureException(AppFailure.Limit)
@@ -70,11 +83,17 @@ class CredentialVault(context: Context) {
     }
 
     fun remove(name: String): Unit = locked(name) {
-        AtomicFile(record(name)).delete()
-        if (recordExists(name)) throw AppFailureException(AppFailure.Storage)
+        try {
+            AtomicFile(record(name)).delete()
+            if (recordExists(name)) throw AppFailureException(AppFailure.Storage)
+        } finally {
+            Companion.secretMutationVersion.incrementAndGet()
+        }
     }
 
     fun reset(): Unit = locked("reset") {
+        cachedKey = null
+        Companion.secretMutationVersion.incrementAndGet()
         val files = directory.listFiles() ?: throw AppFailureException(AppFailure.Storage)
         files.filter { it.name != LOCK_FILE }.forEach { entry ->
             if (!entry.deleteRecursively() || entry.exists()) throw AppFailureException(AppFailure.Storage)
@@ -88,6 +107,10 @@ class CredentialVault(context: Context) {
     }
 
     fun loadOrCreateDatabaseSecret(name: String): ByteArray = locked(name) {
+        loadOrCreateDatabaseSecretLocked(name)
+    }
+
+    private fun loadOrCreateDatabaseSecretLocked(name: String): ByteArray =
         if (committedRecordExists(name)) {
             val secret = openLocked(name)
             if (secret.size != 32) {
@@ -105,14 +128,12 @@ class CredentialVault(context: Context) {
                 throw failure
             }
         }
-    }
 
     private fun sealLocked(name: String, plaintext: ByteArray) {
         if (listOf(name, "$name.bak", "$name.new").any { File(directory, it).isDirectory }) {
             throw AppFailureException(AppFailure.Storage)
         }
-        val key = key(create = true)
-        val envelope = crypto {
+        val envelope = withKeyRetry(create = true) { key ->
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
             cipher.init(Cipher.ENCRYPT_MODE, key)
             cipher.updateAAD(name.toByteArray(Charsets.UTF_8))
@@ -138,6 +159,7 @@ class CredentialVault(context: Context) {
             stream.flush()
             stream.fd.sync()
             atomic.finishWrite(stream)
+            Companion.secretMutationVersion.incrementAndGet()
             if (!record(name).isFile || File(directory, "$name.new").exists() ||
                 File(directory, "$name.bak").exists()) throw IOException()
         } catch (_: Exception) {
@@ -152,7 +174,8 @@ class CredentialVault(context: Context) {
     }
 
     private fun openLocked(name: String): ByteArray {
-        val key = key(create = false)
+        val hadCachedKey = cachedKey != null
+        val initialKey = key(create = false)
         val envelope = try {
             DataInputStream(AtomicFile(record(name)).openRead()).use { input ->
                 if (input.readUnsignedByte() != 1) throw AppFailureException(AppFailure.KeyUnavailable)
@@ -171,18 +194,64 @@ class CredentialVault(context: Context) {
         } catch (_: FileNotFoundException) {
             throw AppFailureException(if (recordExists(name)) AppFailure.Storage else AppFailure.KeyUnavailable)
         }
-        return crypto {
-            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-            cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(TAG_BYTES * 8, envelope.first))
-            cipher.updateAAD(name.toByteArray(Charsets.UTF_8))
-            cipher.doFinal(envelope.second)
+        return try {
+            decryptEnvelope(initialKey, name, envelope.first, envelope.second)
+        } catch (failure: AppFailureException) {
+            cachedKey = null
+            if (!hadCachedKey || failure.failure != AppFailure.KeyUnavailable) {
+                throw failure
+            }
+            val refreshedKey = key(create = false, forceRefresh = true)
+            try {
+                decryptEnvelope(refreshedKey, name, envelope.first, envelope.second)
+            } catch (retryFailure: AppFailureException) {
+                cachedKey = null
+                throw retryFailure
+            }
         }
     }
 
-    private fun key(create: Boolean): SecretKey {
+    private fun decryptEnvelope(
+        key: SecretKey,
+        name: String,
+        nonce: ByteArray,
+        encrypted: ByteArray,
+    ): ByteArray = crypto {
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(TAG_BYTES * 8, nonce))
+        cipher.updateAAD(name.toByteArray(Charsets.UTF_8))
+        cipher.doFinal(encrypted)
+    }
+
+    private fun <T> withKeyRetry(create: Boolean, block: (SecretKey) -> T): T {
+        val hadCachedKey = cachedKey != null
+        val initialKey = key(create = create)
+        return try {
+            crypto { block(initialKey) }
+        } catch (failure: AppFailureException) {
+            cachedKey = null
+            if (!hadCachedKey || failure.failure != AppFailure.KeyUnavailable) {
+                throw failure
+            }
+            val refreshedKey = key(create = create, forceRefresh = true)
+            try {
+                crypto { block(refreshedKey) }
+            } catch (retryFailure: AppFailureException) {
+                cachedKey = null
+                throw retryFailure
+            }
+        }
+    }
+
+    private fun key(create: Boolean, forceRefresh: Boolean = false): SecretKey {
+        if (!forceRefresh) {
+            cachedKey?.let { return it }
+        }
+        cachedKey = null
         val store = crypto { KeyStore.getInstance("AndroidKeyStore").apply { load(null) } }
         if (crypto { store.containsAlias(keyAlias) }) {
             return crypto { store.getKey(keyAlias, null) as? SecretKey ?: throw IllegalStateException() }
+                .also { cachedKey = it }
         }
         if (!create) throw AppFailureException(AppFailure.KeyUnavailable)
         val records = directory.list() ?: throw AppFailureException(AppFailure.Storage)
@@ -196,7 +265,7 @@ class CredentialVault(context: Context) {
                     .setRandomizedEncryptionRequired(true)
                     .build())
             }.generateKey()
-        }
+        }.also { cachedKey = it }
     }
 
     private fun record(name: String) = File(directory, name)
@@ -238,5 +307,6 @@ class CredentialVault(context: Context) {
         const val LOCK_FILE = ".lock"
         val RECORD_NAME = Regex("[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
         val processLock = Any()
+        val secretMutationVersion = AtomicLong(0L)
     }
 }

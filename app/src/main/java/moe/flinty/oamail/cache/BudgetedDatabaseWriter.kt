@@ -64,7 +64,7 @@ class BudgetedDatabaseWriter internal constructor(
             }
             return writeMutex.withLock {
                 validateBeforeOpen()
-                val (existsNow, openReserveBytes) = withContext(Dispatchers.IO) {
+                val (existsNow, currentWalBytes, openReserveBytes) = withContext(Dispatchers.IO) {
                     val exists = cacheFiles.exists(file)
                     val blockSize = cacheFiles.allocationBlockSize()
                     val currentShmBytes = cacheFiles.measureFileOrZeroIfMissing(cacheFiles.shmFile)
@@ -83,7 +83,7 @@ class BudgetedDatabaseWriter internal constructor(
                     } catch (_: ArithmeticException) {
                         throw AppFailureException(AppFailure.Limit, LimitCause.CACHE_BUDGET)
                     }
-                    exists to reserveBytes
+                    Triple(exists, currentWalBytes, reserveBytes)
                 }
                 val reservation = reserveOpen(openReserveBytes)
                 var openedDb: MailCacheDatabase? = null
@@ -95,7 +95,9 @@ class BudgetedDatabaseWriter internal constructor(
                         withContext(Dispatchers.IO) {
                             val sqlDb = result.openHelper.writableDatabase
                             enforceCacheSpillOff(sqlDb)
-                            walCheckpointTruncate(sqlDb)
+                            if (!existsNow || currentWalBytes > 0L) {
+                                walCheckpointTruncate(sqlDb)
+                            }
                         }
                     }
                     result

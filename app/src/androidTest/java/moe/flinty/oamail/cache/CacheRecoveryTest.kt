@@ -524,6 +524,180 @@ class CacheRecoveryTest {
         assertEquals("Stale commit failure cleanup must not force-open closed DB", 0, dbOpenCalls)
     }
 
+    @Test
+    fun reconcileFastSucceedsWithMetadataOnlyAndFailsClosedWhenKekMissingForReadyObjects() = runBlocking {
+        val stamp = sessionRuntime.activate(identity)
+        val userDb = openUserState(identity, limitBytes = 8L * MIB)
+        val kekName = EncryptedObjectStore.objectKekSecretName(identity)
+
+        // 1. Metadata-only cache (no encrypted objects ever written, no obj_kek in vault) must succeed reconcileFast.
+        val manager1 = createManager(identity, userDb)
+        val ticket1 = manager1.ticket(stamp, FetchPriority.FOREGROUND)
+        manager1.writeMetadata(ticket1, growthPages = 4) { db ->
+            db.mailDao().upsert(sampleMail("mail-meta-only", bodyState = CacheBodyState.METADATA_ONLY))
+        }
+        assertFalse("obj_kek must not exist for metadata-only cache", vault.exists(kekName))
+        manager1.close()
+
+        val manager2 = createManager(identity, userDb)
+        val store2 = EncryptedObjectStore(identity, vault, manager2)
+        val recovery2 = CacheRecovery(identity, userDb, manager2, store2)
+        recovery2.reconcileFast(identity)
+        assertTrue("reconcileFast must succeed for metadata-only DB without KEK", recovery2.isReady.value)
+
+        // 2. Commit a READY mail (creating obj_kek), delete obj_kek from vault, and restart -> must fail closed!
+        val ticket2 = manager2.ticket(stamp, FetchPriority.FOREGROUND)
+        val committer2 = CacheCommitter(identity, manager2, store2)
+        manager2.writeMetadata(ticket2, growthPages = 4) { db ->
+            db.mailDao().upsert(sampleMail("mail-ready"))
+        }
+        val mimeId = store2.write(ticket2, CacheObjectKind.MIME, ByteArrayInputStream("ready-mime".toByteArray()))
+        val htmlId = store2.write(ticket2, CacheObjectKind.HTML, ByteArrayInputStream("<p>ready</p>".toByteArray()))
+        committer2.commit(
+            ticket2,
+            StagedBody(MailKey(identity, "mail-ready"), mimeId, htmlId, null, emptyMap(), emptyList()),
+        )
+        assertTrue(vault.exists(kekName))
+        manager2.close()
+
+        vault.remove(kekName)
+        assertFalse(vault.exists(kekName))
+
+        val manager3 = createManager(identity, userDb)
+        val store3 = EncryptedObjectStore(identity, vault, manager3)
+        val recovery3 = CacheRecovery(identity, userDb, manager3, store3)
+        val failure = expectAppFailure { recovery3.reconcileFast(identity) }
+        assertEquals(AppFailure.KeyUnavailable, failure.failure)
+        assertFalse("Recovery must remain not-ready when KEK is missing for READY objects", recovery3.isReady.value)
+    }
+
+    @Test
+    fun reconcileFastSkipsGcmByteScanAndBackgroundDeepVerifyDowngradesTamperedObject() = runBlocking {
+        val stamp = sessionRuntime.activate(identity)
+        val userDb = openUserState(identity, limitBytes = 8L * MIB)
+        val manager1 = createManager(identity, userDb)
+        val store1 = EncryptedObjectStore(identity, vault, manager1)
+        val committer1 = CacheCommitter(identity, manager1, store1)
+        val ticket1 = manager1.ticket(stamp, FetchPriority.FOREGROUND)
+
+        manager1.writeMetadata(ticket1, growthPages = 4) { db ->
+            db.mailDao().upsertAll(listOf(sampleMail("m-ok"), sampleMail("m-corrupt")))
+        }
+
+        val okMime = store1.write(ticket1, CacheObjectKind.MIME, ByteArrayInputStream("ok-mime".toByteArray()))
+        val okHtml = store1.write(ticket1, CacheObjectKind.HTML, ByteArrayInputStream("<p>ok</p>".toByteArray()))
+        committer1.commit(
+            ticket1,
+            StagedBody(MailKey(identity, "m-ok"), okMime, okHtml, null, emptyMap(), emptyList()),
+        )
+
+        val badMime = store1.write(ticket1, CacheObjectKind.MIME, ByteArrayInputStream("bad-mime".toByteArray()))
+        val badHtml = store1.write(ticket1, CacheObjectKind.HTML, ByteArrayInputStream("<p>tampered</p>".toByteArray()))
+        committer1.commit(
+            ticket1,
+            StagedBody(MailKey(identity, "m-corrupt"), badMime, badHtml, null, emptyMap(), emptyList()),
+        )
+
+        // Tamper m-corrupt HTML ciphertext without changing file length; also leave an orphan object & stray staging file.
+        flipByteInObject(store1.objectFile(badHtml))
+        val orphanId = store1.write(ticket1, CacheObjectKind.TEXT, ByteArrayInputStream("orphan-obj".toByteArray()))
+        manager1.cacheFiles.stagingDir.mkdirs()
+        val strayStaging = File(manager1.cacheFiles.stagingDir, "stg-leftover").apply { writeBytes(ByteArray(64)) }
+        manager1.close()
+
+        val manager2 = createManager(identity, userDb)
+        val store2 = EncryptedObjectStore(identity, vault, manager2)
+        val recovery2 = CacheRecovery(identity, userDb, manager2, store2)
+        recovery2.reconcileFast(identity)
+
+        assertTrue(recovery2.isReady.value)
+        assertFalse("reconcileFast must delete stray staging files", strayStaging.exists())
+        assertFalse("reconcileFast must delete unreferenced orphan object files", store2.objectFile(orphanId).exists())
+
+        val freshTicket = manager2.ticket(stamp, FetchPriority.FOREGROUND)
+        manager2.writeMetadata(freshTicket, growthPages = 0) { db ->
+            // Both m-ok and m-corrupt stay READY after fast startup pass because file size/existence is intact.
+            assertEquals(CacheBodyState.READY, db.mailDao().findById("m-ok")?.bodyState)
+            assertEquals(CacheBodyState.READY, db.mailDao().findById("m-corrupt")?.bodyState)
+        }
+
+        // Background deep verify detects tampered GCM frame and downgrades only m-corrupt.
+        recovery2.verifyCommittedObjectsBackground(identity, batchSize = 1, interBatchDelayMillis = 0L)
+
+        manager2.writeMetadata(freshTicket, growthPages = 0) { db ->
+            assertEquals(CacheBodyState.READY, db.mailDao().findById("m-ok")?.bodyState)
+            assertEquals(CacheBodyState.METADATA_ONLY, db.mailDao().findById("m-corrupt")?.bodyState)
+            assertNotNull(db.bodyManifestDao().findByMailId("m-ok"))
+            assertNull(db.bodyManifestDao().findByMailId("m-corrupt"))
+            assertTrue(db.cacheObjectDao().findByMailId("m-corrupt").isEmpty())
+        }
+        assertFalse(store2.objectFile(badMime).exists())
+        assertFalse(store2.objectFile(badHtml).exists())
+        assertArrayEquals("<p>ok</p>".toByteArray(), store2.open(okHtml).use { it.readBytes() })
+        assertEquals(0L, manager2.usage().reserved)
+    }
+
+    @Test
+    fun backgroundDeepVerifySkipsPinnedMailsAndNeverDeletesUncommittedInFlightObjects() = runBlocking {
+        val stamp = sessionRuntime.activate(identity)
+        val userDb = openUserState(identity, limitBytes = 8L * MIB)
+        val manager1 = createManager(identity, userDb)
+        val store1 = EncryptedObjectStore(identity, vault, manager1)
+        val committer1 = CacheCommitter(identity, manager1, store1)
+        val ticket1 = manager1.ticket(stamp, FetchPriority.FOREGROUND)
+
+        manager1.writeMetadata(ticket1, growthPages = 4) { db ->
+            db.mailDao().upsert(sampleMail("m-pinned-corrupt"))
+        }
+        val pinnedMime = store1.write(ticket1, CacheObjectKind.MIME, ByteArrayInputStream("pinned-mime".toByteArray()))
+        val pinnedHtml = store1.write(ticket1, CacheObjectKind.HTML, ByteArrayInputStream("<p>pinned</p>".toByteArray()))
+        committer1.commit(
+            ticket1,
+            StagedBody(MailKey(identity, "m-pinned-corrupt"), pinnedMime, pinnedHtml, null, emptyMap(), emptyList()),
+        )
+        flipByteInObject(store1.objectFile(pinnedHtml))
+        manager1.close()
+
+        val manager2 = createManager(identity, userDb)
+        val store2 = EncryptedObjectStore(identity, vault, manager2)
+        val recovery2 = CacheRecovery(identity, userDb, manager2, store2)
+        recovery2.reconcileFast(identity)
+
+        val generationBefore = userDb.cachePolicyDao().get()!!.cacheGeneration
+        val activeTicket = manager2.ticket(stamp, FetchPriority.FOREGROUND)
+        // Pin m-pinned-corrupt (simulating active ReadingSession) AND stage an uncommitted object in objects/.
+        val pin = manager2.pin(MailKey(identity, "m-pinned-corrupt"))
+        val inFlightPayload = "in-flight-uncommitted-mime".toByteArray()
+        val inFlightId = store2.write(activeTicket, CacheObjectKind.MIME, ByteArrayInputStream(inFlightPayload))
+        try {
+            recovery2.verifyCommittedObjectsBackground(identity, batchSize = 1, interBatchDelayMillis = 0L)
+
+            // Pinned mail must NOT be downgraded, uncommitted in-flight object must NOT be deleted,
+            // and cacheGeneration must NOT be bumped.
+            assertEquals(generationBefore, userDb.cachePolicyDao().get()!!.cacheGeneration)
+            manager2.validateTicket(activeTicket)
+            assertTrue("Uncommitted in-flight object in objects/ must survive background deep verify", store2.objectFile(inFlightId).exists())
+            assertArrayEquals(inFlightPayload, store2.open(inFlightId).use { it.readBytes() })
+            manager2.writeMetadata(activeTicket, growthPages = 0) { db ->
+                assertEquals(CacheBodyState.READY, db.mailDao().findById("m-pinned-corrupt")?.bodyState)
+                assertNotNull(db.bodyManifestDao().findByMailId("m-pinned-corrupt"))
+            }
+            assertTrue(store2.objectFile(pinnedHtml).exists())
+        } finally {
+            pin.close()
+        }
+
+        // Once unpinned, a subsequent background pass downgrades m-pinned-corrupt while still preserving inFlightId!
+        recovery2.verifyCommittedObjectsBackground(identity, batchSize = 1, interBatchDelayMillis = 0L)
+        assertTrue("Uncommitted in-flight object must STILL survive after unpinned downgrade", store2.objectFile(inFlightId).exists())
+        manager2.writeMetadata(activeTicket, growthPages = 0) { db ->
+            assertEquals(CacheBodyState.METADATA_ONLY, db.mailDao().findById("m-pinned-corrupt")?.bodyState)
+            assertNull(db.bodyManifestDao().findByMailId("m-pinned-corrupt"))
+        }
+        assertFalse(store2.objectFile(pinnedMime).exists())
+        assertFalse(store2.objectFile(pinnedHtml).exists())
+    }
+
     private suspend fun openUserState(identity: IdentityKey, limitBytes: Long): UserStateDatabase {
         val db = factory.openUserState(identity)
         openUserDbs += db

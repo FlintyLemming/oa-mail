@@ -121,41 +121,49 @@ internal class RealWorkManagerGateway(
     private val workManagerProvider: () -> WorkManager,
 ) : WorkManagerGateway {
     override suspend fun enqueueUniquePeriodicWork(spec: ScheduledPeriodicWork) {
-        val builder = PeriodicWorkRequestBuilder<PrefetchWorker>(
-            spec.intervalMinutes,
-            TimeUnit.MINUTES,
-        )
-            .setConstraints(spec.constraints)
-            .setInputData(spec.inputData)
-        spec.tags.forEach { builder.addTag(it) }
-        workManagerProvider()
-            .enqueueUniquePeriodicWork(spec.uniqueWorkName, spec.existingPolicy, builder.build())
-            .await()
+        withContext(Dispatchers.IO) {
+            val builder = PeriodicWorkRequestBuilder<PrefetchWorker>(
+                spec.intervalMinutes,
+                TimeUnit.MINUTES,
+            )
+                .setConstraints(spec.constraints)
+                .setInputData(spec.inputData)
+            spec.tags.forEach { builder.addTag(it) }
+            workManagerProvider()
+                .enqueueUniquePeriodicWork(spec.uniqueWorkName, spec.existingPolicy, builder.build())
+                .await()
+        }
     }
 
     override suspend fun enqueueUniqueWork(spec: ScheduledOneTimeWork) {
-        val builder = OneTimeWorkRequestBuilder<PrefetchWorker>()
-            .setConstraints(spec.constraints)
-            .setInputData(spec.inputData)
-        if (spec.initialDelayMillis > 0L) {
-            builder.setInitialDelay(spec.initialDelayMillis, TimeUnit.MILLISECONDS)
+        withContext(Dispatchers.IO) {
+            val builder = OneTimeWorkRequestBuilder<PrefetchWorker>()
+                .setConstraints(spec.constraints)
+                .setInputData(spec.inputData)
+            if (spec.initialDelayMillis > 0L) {
+                builder.setInitialDelay(spec.initialDelayMillis, TimeUnit.MILLISECONDS)
+            }
+            spec.tags.forEach { builder.addTag(it) }
+            workManagerProvider()
+                .enqueueUniqueWork(spec.uniqueWorkName, spec.existingPolicy, builder.build())
+                .await()
         }
-        spec.tags.forEach { builder.addTag(it) }
-        workManagerProvider()
-            .enqueueUniqueWork(spec.uniqueWorkName, spec.existingPolicy, builder.build())
-            .await()
     }
 
     override suspend fun cancelUniqueWork(uniqueWorkName: String) {
-        workManagerProvider()
-            .cancelUniqueWork(uniqueWorkName)
-            .await()
+        withContext(Dispatchers.IO) {
+            workManagerProvider()
+                .cancelUniqueWork(uniqueWorkName)
+                .await()
+        }
     }
 
     override suspend fun cancelAllWorkByTag(tag: String) {
-        workManagerProvider()
-            .cancelAllWorkByTag(tag)
-            .await()
+        withContext(Dispatchers.IO) {
+            workManagerProvider()
+                .cancelAllWorkByTag(tag)
+                .await()
+        }
     }
 }
 
@@ -424,6 +432,8 @@ class PrefetchStartupBootstrap(
     private val readSettings: suspend (IdentityKey) -> SettingsSnapshot,
     private val reconcileScheduler: suspend (SessionStamp, SettingsSnapshot) -> Unit,
     private val triggerAppStart: suspend (SessionStamp) -> Unit,
+    private val reconcileCacheRecoveryFast: suspend (IdentityKey) -> Unit = reconcileCacheRecovery,
+    private val verifyCommittedObjectsBackground: suspend (IdentityKey) -> Unit = {},
 ) {
     private val mutex = Mutex()
 
@@ -438,6 +448,30 @@ class PrefetchStartupBootstrap(
             triggerAppStart(stamp)
         }
         stamp
+    }
+
+    suspend fun bootstrapFast(): SessionStamp? = mutex.withLock {
+        val stamp = restoreSession() ?: return@withLock null
+        if (!isRecoveryReady(stamp.identity)) {
+            reconcileCacheRecoveryFast(stamp.identity)
+        }
+        stamp
+    }
+
+    suspend fun completePostBootstrap(stamp: SessionStamp, triggerAppStart: Boolean) {
+        val shouldVerify = mutex.withLock {
+            if (currentStamp() != stamp) return@withLock false
+            val settings = readSettings(stamp.identity)
+            if (currentStamp() != stamp) return@withLock false
+            reconcileScheduler(stamp, settings)
+            if (triggerAppStart && currentStamp() == stamp) {
+                triggerAppStart(stamp)
+            }
+            currentStamp() == stamp
+        }
+        if (shouldVerify && currentStamp() == stamp) {
+            verifyCommittedObjectsBackground(stamp.identity)
+        }
     }
 
     suspend fun ensureReadyForWorker(): SessionStamp? = mutex.withLock {

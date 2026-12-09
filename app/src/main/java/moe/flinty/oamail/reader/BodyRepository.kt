@@ -119,6 +119,7 @@ internal interface BodyStorageBackend {
     suspend fun readReadySnapshot(stamp: SessionStamp, mailId: String): ReadyBodySnapshot?
     suspend fun isObjectCommitted(stamp: SessionStamp, objectId: ObjectId): Boolean
     suspend fun verifyObject(objectId: ObjectId, expectedKind: CacheObjectKind): Boolean
+    suspend fun quarantineCorruptBody(stamp: SessionStamp, mailId: String) = Unit
     suspend fun writeObject(ticket: CacheTicket, kind: CacheObjectKind, source: InputStream): ObjectId
     fun openObject(objectId: ObjectId): InputStream
     suspend fun deleteObjectIfUncommitted(stamp: SessionStamp, objectId: ObjectId)
@@ -171,11 +172,44 @@ class DefaultBodyRepository internal constructor(
         val backend = backendFor(key.identity)
         val pin = backend.pin(key)
         var handleCreated = false
+        val quarantinedManifestIds = HashSet<String>()
         try {
             // Fast path outside withKeyLock: already-READY verified bodies never contend with other work.
-            tryLoadVerifiedReadyHandle(backend, initialStamp, key, pin)?.let { existing ->
-                handleCreated = true
-                return existing
+            when (
+                val fastAttempt = tryLoadVerifiedReadyHandle(
+                    backend = backend,
+                    stamp = initialStamp,
+                    key = key,
+                    pin = pin,
+                    quarantineOnCorrupt = false,
+                    quarantinedManifestIds = quarantinedManifestIds,
+                )
+            ) {
+                is ReadyHandleAttempt.Ready -> {
+                    handleCreated = true
+                    return fastAttempt.handle
+                }
+                ReadyHandleAttempt.Corrupt -> {
+                    // Serialize read-time quarantine under withKeyLock so a stale corruption check
+                    // never wipes a newer valid READY body committed concurrently; release lock
+                    // before fetchMime so DownloadCoordinator coalescing stays unlocked.
+                    val rechecked = withKeyLock(key) {
+                        val lockedStamp = requireMatchingStamp(key.identity)
+                        tryLoadVerifiedReadyHandle(
+                            backend = backend,
+                            stamp = lockedStamp,
+                            key = key,
+                            pin = pin,
+                            quarantineOnCorrupt = true,
+                            quarantinedManifestIds = quarantinedManifestIds,
+                        )
+                    }
+                    if (rechecked is ReadyHandleAttempt.Ready) {
+                        handleCreated = true
+                        return rechecked.handle
+                    }
+                }
+                ReadyHandleAttempt.Missing -> Unit
             }
 
             // Call mailRepository.fetchMime OUTSIDE withKeyLock(key) so a concurrent FOREGROUND caller
@@ -198,9 +232,17 @@ class DefaultBodyRepository internal constructor(
             try {
                 val handle = withKeyLock(key) {
                     val activeStamp = requireMatchingStamp(key.identity)
-                    tryLoadVerifiedReadyHandle(backend, activeStamp, key, pin)?.let { existing ->
+                    val lockedAttempt = tryLoadVerifiedReadyHandle(
+                        backend = backend,
+                        stamp = activeStamp,
+                        key = key,
+                        pin = pin,
+                        quarantineOnCorrupt = true,
+                        quarantinedManifestIds = quarantinedManifestIds,
+                    )
+                    if (lockedAttempt is ReadyHandleAttempt.Ready) {
                         committedOrReused = true
-                        return@withKeyLock existing
+                        return@withKeyLock lockedAttempt.handle
                     }
                     parseSanitizeCommitAndBuildHandle(
                         backend = backend,
@@ -438,50 +480,87 @@ class DefaultBodyRepository internal constructor(
         }
     }
 
+    private sealed interface ReadyHandleAttempt {
+        data class Ready(val handle: BodyHandle) : ReadyHandleAttempt
+        data object Missing : ReadyHandleAttempt
+        data object Corrupt : ReadyHandleAttempt
+    }
+
     private suspend fun tryLoadVerifiedReadyHandle(
         backend: BodyStorageBackend,
         stamp: SessionStamp,
         key: MailKey,
         pin: CachePin,
-    ): BodyHandle? {
-        val snapshot = backend.readReadySnapshot(stamp, key.id) ?: return null
-        if (snapshot.bodyState != CacheBodyState.READY) return null
-        val manifest = snapshot.manifest ?: return null
+        quarantineOnCorrupt: Boolean,
+        quarantinedManifestIds: MutableSet<String>,
+    ): ReadyHandleAttempt {
+        val snapshot = backend.readReadySnapshot(stamp, key.id) ?: return ReadyHandleAttempt.Missing
+        if (snapshot.bodyState != CacheBodyState.READY) return ReadyHandleAttempt.Missing
+        val manifest = snapshot.manifest ?: return ReadyHandleAttempt.Missing
 
-        val metadata = ManifestMetadataCodec.decode(manifest.headersJson) ?: return null
-        val cidMapRaw = ManifestMetadataCodec.decodeStringMap(manifest.cidMapJson) ?: return null
-        val externalImagesRaw = ManifestMetadataCodec.decodeStringMap(manifest.externalImagesJson) ?: return null
+        val metadata = ManifestMetadataCodec.decode(manifest.headersJson) ?: return ReadyHandleAttempt.Missing
+        val cidMapRaw = ManifestMetadataCodec.decodeStringMap(manifest.cidMapJson) ?: return ReadyHandleAttempt.Missing
+        val externalImagesRaw = ManifestMetadataCodec.decodeStringMap(manifest.externalImagesJson)
+            ?: return ReadyHandleAttempt.Missing
 
-        val mimeId = runCatching { ObjectId(manifest.mimeObjectId) }.getOrNull() ?: return null
-        val htmlId = manifest.htmlObjectId?.let { runCatching { ObjectId(it) }.getOrNull() ?: return null }
-        val textId = manifest.textObjectId?.let { runCatching { ObjectId(it) }.getOrNull() ?: return null }
+        val mimeId = runCatching { ObjectId(manifest.mimeObjectId) }.getOrNull() ?: return ReadyHandleAttempt.Missing
+        val htmlId = manifest.htmlObjectId?.let {
+            runCatching { ObjectId(it) }.getOrNull() ?: return ReadyHandleAttempt.Missing
+        }
+        val textId = manifest.textObjectId?.let {
+            runCatching { ObjectId(it) }.getOrNull() ?: return ReadyHandleAttempt.Missing
+        }
 
         val cidObjectMap = LinkedHashMap<String, ObjectId>(cidMapRaw.size)
         for ((opaquePath, rawObjId) in cidMapRaw) {
-            val objId = runCatching { ObjectId(rawObjId) }.getOrNull() ?: return null
+            val objId = runCatching { ObjectId(rawObjId) }.getOrNull() ?: return ReadyHandleAttempt.Missing
             cidObjectMap[opaquePath] = objId
         }
 
         val externalImages = LinkedHashMap<String, HttpUrl>(externalImagesRaw.size)
         for ((opaquePath, rawUrl) in externalImagesRaw) {
-            val parsedUrl = rawUrl.toHttpUrlOrNull() ?: return null
-            if (parsedUrl.scheme != "https") return null
+            val parsedUrl = rawUrl.toHttpUrlOrNull() ?: return ReadyHandleAttempt.Missing
+            if (parsedUrl.scheme != "https") return ReadyHandleAttempt.Missing
             externalImages[opaquePath] = parsedUrl
         }
 
+        val manifestId = buildManifestId(
+            mailId = manifest.mailId,
+            mimeObjectId = manifest.mimeObjectId,
+            generation = manifest.generation,
+            committedAtMillis = manifest.committedAtMillis,
+        )
+
+        suspend fun onCorruptObject(): ReadyHandleAttempt {
+            if (quarantineOnCorrupt && quarantinedManifestIds.add(manifestId)) {
+                try {
+                    backend.quarantineCorruptBody(stamp, key.id)
+                } catch (error: CancellationException) {
+                    throw error
+                } catch (error: StaleSessionException) {
+                    throw error
+                } catch (error: AppFailureException) {
+                    if (error.failure == AppFailure.KeyUnavailable) throw error
+                } catch (_: Throwable) {
+                    // Best-effort read-time quarantine before refetching.
+                }
+            }
+            return ReadyHandleAttempt.Corrupt
+        }
+
         // Verify all required objects + any embedded attachment objects referenced by the handle.
-        if (!backend.verifyObject(mimeId, CacheObjectKind.MIME)) return null
-        if (htmlId != null && !backend.verifyObject(htmlId, CacheObjectKind.HTML)) return null
-        if (textId != null && !backend.verifyObject(textId, CacheObjectKind.TEXT)) return null
+        if (!backend.verifyObject(mimeId, CacheObjectKind.MIME)) return onCorruptObject()
+        if (htmlId != null && !backend.verifyObject(htmlId, CacheObjectKind.HTML)) return onCorruptObject()
+        if (textId != null && !backend.verifyObject(textId, CacheObjectKind.TEXT)) return onCorruptObject()
         for (cidObjId in cidObjectMap.values) {
-            if (!backend.verifyObject(cidObjId, CacheObjectKind.CID)) return null
+            if (!backend.verifyObject(cidObjId, CacheObjectKind.CID)) return onCorruptObject()
         }
         for (embObjId in collectEmbeddedObjectIds(metadata.attachments)) {
-            if (!backend.verifyObject(embObjId, CacheObjectKind.ATTACHMENT)) return null
+            if (!backend.verifyObject(embObjId, CacheObjectKind.ATTACHMENT)) return onCorruptObject()
         }
 
         val activeGeneration = backend.currentCacheGeneration(stamp)
-        if (activeGeneration != null && manifest.generation > activeGeneration) return null
+        if (activeGeneration != null && manifest.generation > activeGeneration) return ReadyHandleAttempt.Missing
 
         val cidProviders = cidObjectMap.mapValues { (opaquePath, objId) ->
             CidResourceProvider(
@@ -490,24 +569,21 @@ class DefaultBodyRepository internal constructor(
             )
         }
 
-        return BodyHandle(
-            key = key,
-            headers = metadata.headers,
-            manifestId = buildManifestId(
-                mailId = manifest.mailId,
-                mimeObjectId = manifest.mimeObjectId,
-                generation = manifest.generation,
-                committedAtMillis = manifest.committedAtMillis,
+        return ReadyHandleAttempt.Ready(
+            BodyHandle(
+                key = key,
+                headers = metadata.headers,
+                manifestId = manifestId,
+                attachments = metadata.attachments,
+                hasHtml = htmlId != null,
+                hasText = textId != null,
+                externalImages = externalImages,
+                cacheGeneration = activeGeneration ?: manifest.generation,
+                openHtmlStream = htmlId?.let { id -> { backend.openObject(id) } },
+                openTextStream = textId?.let { id -> { backend.openObject(id) } },
+                cidProviders = cidProviders,
+                pin = pin,
             ),
-            attachments = metadata.attachments,
-            hasHtml = htmlId != null,
-            hasText = textId != null,
-            externalImages = externalImages,
-            cacheGeneration = activeGeneration ?: manifest.generation,
-            openHtmlStream = htmlId?.let { id -> { backend.openObject(id) } },
-            openTextStream = textId?.let { id -> { backend.openObject(id) } },
-            cidProviders = cidProviders,
-            pin = pin,
         )
     }
 
@@ -666,6 +742,13 @@ private class RealBodyStorageBackend(
                 }
             }
         }
+
+    override suspend fun quarantineCorruptBody(stamp: SessionStamp, mailId: String) {
+        if (stamp.identity != handle.identity) {
+            throw StaleSessionException()
+        }
+        handle.recovery.quarantineCorruptBody(mailId)
+    }
 
     override suspend fun writeObject(
         ticket: CacheTicket,
