@@ -71,6 +71,12 @@ internal class PrefetchMimeLimitException(
     val limitCause: LimitCause = LimitCause.CONTENT_SIZE,
 ) : IOException("Prefetch MIME limit exceeded")
 
+data class PreloadedCachedPage(
+    val query: ListQuery,
+    val window: MailWindow,
+    val lastSyncedAtMillis: Long?,
+)
+
 interface MailRepository {
     fun list(query: ListQuery): Flow<MailWindow>
     suspend fun loadNext()
@@ -89,6 +95,15 @@ interface MailRepository {
     )
 
     suspend fun lastSyncedAtMillis(): Long? = null
+
+    /**
+     * Synchronously consumes a one-shot preloaded cached page staged for [stamp] and [query]
+     * during cold start, returning `null` if unavailable, stale, or already consumed.
+     */
+    fun consumePreloadedCachedPage(
+        stamp: SessionStamp?,
+        query: ListQuery,
+    ): PreloadedCachedPage? = null
 }
 
 class DefaultMailRepository(
@@ -249,8 +264,54 @@ class DefaultMailRepository(
         var cachedLoadedCount: Int = 0,
     )
 
+    private data class StagedColdStartPreload(
+        val stamp: SessionStamp,
+        val page: PreloadedCachedPage,
+    )
+
     private val sessionLock = Any()
     private var activeSession: QuerySession = QuerySession(ListQuery())
+    private val stagedColdStartPreload = AtomicReference<StagedColdStartPreload?>(null)
+
+    internal fun stageColdStartPreload(
+        stamp: SessionStamp,
+        query: ListQuery,
+        window: MailWindow,
+        lastSyncedAtMillis: Long?,
+    ) {
+        stagedColdStartPreload.set(
+            StagedColdStartPreload(
+                stamp = stamp,
+                page = PreloadedCachedPage(
+                    query = query,
+                    window = window,
+                    lastSyncedAtMillis = lastSyncedAtMillis,
+                ),
+            ),
+        )
+    }
+
+    internal fun clearColdStartPreload() {
+        stagedColdStartPreload.set(null)
+    }
+
+    override fun consumePreloadedCachedPage(
+        stamp: SessionStamp?,
+        query: ListQuery,
+    ): PreloadedCachedPage? {
+        if (stamp == null) return null
+        val staged = stagedColdStartPreload.get() ?: return null
+        if (staged.stamp != stamp) {
+            stagedColdStartPreload.compareAndSet(staged, null)
+            return null
+        }
+        if (staged.page.query != query) return null
+        return if (stagedColdStartPreload.compareAndSet(staged, null)) {
+            staged.page
+        } else {
+            null
+        }
+    }
 
     override fun list(query: ListQuery): Flow<MailWindow> {
         val session = synchronized(sessionLock) {

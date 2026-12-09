@@ -3,12 +3,17 @@ package moe.flinty.oamail.core
 import android.content.Context
 import androidx.work.WorkManager
 import java.time.Instant
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -48,7 +53,9 @@ import moe.flinty.oamail.mail.DefaultMailRepository
 import moe.flinty.oamail.mail.DefaultOpenArchiverApi
 import moe.flinty.oamail.mail.DefaultSearchRepository
 import moe.flinty.oamail.mail.DownloadCoordinator
+import moe.flinty.oamail.mail.ListQuery
 import moe.flinty.oamail.mail.MailRepository
+import moe.flinty.oamail.mail.MergedSourcePager
 import moe.flinty.oamail.mail.OpenArchiverApi
 import moe.flinty.oamail.mail.RemoteContentSource
 import moe.flinty.oamail.mail.ResourceAccessPolicy
@@ -75,9 +82,12 @@ import moe.flinty.oamail.reader.ExternalImagePolicy
 import moe.flinty.oamail.reader.HtmlSanitizer
 import moe.flinty.oamail.reader.ReadingSession
 import moe.flinty.oamail.state.DefaultImagePermissionStore
+import moe.flinty.oamail.state.DefaultSettingsRepository
+import moe.flinty.oamail.state.PreferencesEntity
 import moe.flinty.oamail.state.SettingsRepository
 import moe.flinty.oamail.state.SettingsSnapshot
 import moe.flinty.oamail.ui.AppDependencies
+import moe.flinty.oamail.ui.ColdStartPreload
 import moe.flinty.oamail.ui.IdentityServices
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -206,13 +216,14 @@ class AppContainer(context: Context) : AppDependencies {
     val openArchiverApi: OpenArchiverApi = DefaultOpenArchiverApi(sessionNetwork)
     val remoteContentSource = RemoteContentSource(sessionNetwork)
     val resourceAccessPolicy = ResourceAccessPolicy()
-    override val mailRepository: MailRepository = DefaultMailRepository(
+    private val defaultMailRepository: DefaultMailRepository = DefaultMailRepository(
         api = openArchiverApi,
         remoteContentSource = remoteContentSource,
         downloadCoordinator = downloadCoordinator,
         currentStamp = { sessionRuntime.current.value ?: throw StaleSessionException() },
         storageHandleFor = storageRuntime::getOrOpen,
     )
+    override val mailRepository: MailRepository = defaultMailRepository
     override val searchRepository: SearchRepository = DefaultSearchRepository(
         api = openArchiverApi,
         currentStamp = { sessionRuntime.current.value ?: throw StaleSessionException() },
@@ -268,6 +279,12 @@ class AppContainer(context: Context) : AppDependencies {
     private val postBootstrapLock = Any()
     private var postBootstrapJob: Job? = null
 
+    private val coldStartLock = Any()
+    private val coldStartInProgress = AtomicBoolean(false)
+    private val coldStartPreload = AtomicReference<ColdStartPreload?>(null)
+    private var coldStartBootstrapDeferred: Deferred<SessionStamp?>? = null
+    private var coldStartBootstrapConsumed = false
+
     private fun cancelPostBootstrap() {
         synchronized(postBootstrapLock) {
             postBootstrapJob?.cancel()
@@ -275,11 +292,26 @@ class AppContainer(context: Context) : AppDependencies {
         }
     }
 
+    private fun clearColdStartPreload(invalidateDeferred: Boolean) {
+        coldStartPreload.set(null)
+        defaultMailRepository.clearColdStartPreload()
+        if (invalidateDeferred) {
+            synchronized(coldStartLock) {
+                coldStartBootstrapConsumed = true
+            }
+        }
+    }
+
+    private fun onLifecycleStop() {
+        cancelPostBootstrap()
+        clearColdStartPreload(invalidateDeferred = !coldStartInProgress.get())
+    }
+
     private val postBootstrapLifecycleParticipant = object : IdentityLifecycle.Participant {
-        override suspend fun stop(identity: IdentityKey) = cancelPostBootstrap()
-        override suspend fun stopAndPurge(identity: IdentityKey) = cancelPostBootstrap()
-        override suspend fun stopAll() = cancelPostBootstrap()
-        override suspend fun stopAndPurgeAll() = cancelPostBootstrap()
+        override suspend fun stop(identity: IdentityKey) = onLifecycleStop()
+        override suspend fun stopAndPurge(identity: IdentityKey) = onLifecycleStop()
+        override suspend fun stopAll() = onLifecycleStop()
+        override suspend fun stopAndPurgeAll() = onLifecycleStop()
     }
 
     // Startup Step 3: Register ALL IdentityLifecycle participants BEFORE ConnectionRepository / restore().
@@ -376,11 +408,149 @@ class AppContainer(context: Context) : AppDependencies {
 
     val workerFactory: OAMailWorkerFactory = OAMailWorkerFactory { workerDependencies }
 
+    /**
+     * Launches cold-start session restoration, SQLCipher native library preload, and initial UI
+     * cache hydration on [Dispatchers.IO]. [startSession] joins the same in-flight/completed work
+     * once so startup recovery never runs twice.
+     */
+    fun prewarmColdStart() {
+        synchronized(coldStartLock) {
+            if (coldStartBootstrapDeferred != null || coldStartBootstrapConsumed) return
+            coldStartInProgress.set(true)
+            coldStartBootstrapDeferred = applicationScope.async(Dispatchers.IO) {
+                try {
+                    val sqlCipherPreload = launch(Dispatchers.IO) {
+                        try {
+                            System.loadLibrary("sqlcipher")
+                        } catch (_: LinkageError) {
+                            // DatabaseFactory enforces native load if a DB actually opens.
+                        } catch (_: SecurityException) {
+                            // Ignore and let DatabaseFactory handle normally.
+                        }
+                    }
+                    val stamp = startupBootstrap.bootstrapFast()
+                    if (stamp == null) {
+                        sqlCipherPreload.cancel()
+                        coldStartPreload.set(ColdStartPreload(stamp = null))
+                        return@async null
+                    }
+                    val preloaded = preloadForStamp(stamp)
+                    if (sessionRuntime.current.value == stamp) {
+                        preloaded.initialCachedPage?.let { page ->
+                            defaultMailRepository.stageColdStartPreload(
+                                stamp = stamp,
+                                query = ListQuery(),
+                                window = page,
+                                lastSyncedAtMillis = preloaded.lastSyncedAtMillis,
+                            )
+                        }
+                        coldStartPreload.set(preloaded)
+                    }
+                    stamp
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (failure: AppFailureException) {
+                    coldStartPreload.set(ColdStartPreload(stamp = null, failure = failure.failure))
+                    throw failure
+                } finally {
+                    coldStartInProgress.set(false)
+                }
+            }
+        }
+    }
+
+    private suspend fun preloadForStamp(stamp: SessionStamp): ColdStartPreload = coroutineScope {
+        val servicesDeferred = async(Dispatchers.IO) {
+            try {
+                identityServices(stamp.identity)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                null
+            }
+        }
+        val appearanceDeferred = async(Dispatchers.IO) {
+            try {
+                val handle = storageRuntime.getOrOpen(stamp.identity)
+                val prefs = handle.userStateDatabase.preferencesDao().get() ?: PreferencesEntity()
+                DefaultSettingsRepository.run { prefs.toAppearance() }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                null
+            }
+        }
+        val lastSyncedDeferred = async(Dispatchers.IO) {
+            try {
+                defaultMailRepository.lastSyncedAtMillis()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                null
+            }
+        }
+        val cachedPageDeferred = async(Dispatchers.IO) {
+            try {
+                defaultMailRepository.readAllCachedPage(
+                    query = ListQuery(),
+                    limit = MergedSourcePager.DEFAULT_PAGE_SIZE,
+                    offset = 0,
+                )
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                null
+            }
+        }
+        ColdStartPreload(
+            stamp = stamp,
+            appearance = appearanceDeferred.await(),
+            initialCachedPage = cachedPageDeferred.await(),
+            lastSyncedAtMillis = lastSyncedDeferred.await(),
+            failure = null,
+            identityServices = servicesDeferred.await(),
+        )
+    }
+
+    override fun isColdStartInProgress(): Boolean = coldStartInProgress.get()
+
+    override fun peekColdStartPreload(): ColdStartPreload? {
+        val snapshot = coldStartPreload.get() ?: return null
+        val liveStamp = sessionRuntime.current.value
+        if (snapshot.stamp != liveStamp) {
+            coldStartPreload.compareAndSet(snapshot, null)
+            defaultMailRepository.clearColdStartPreload()
+            return null
+        }
+        return snapshot
+    }
+
     suspend fun bootstrap(triggerAppStart: Boolean = true): SessionStamp? =
         startupBootstrap.bootstrap(triggerAppStart = triggerAppStart)
 
     override suspend fun startSession(triggerAppStart: Boolean): SessionStamp? {
-        val stamp = startupBootstrap.bootstrapFast() ?: return null
+        val prewarm = synchronized(coldStartLock) {
+            val current = coldStartBootstrapDeferred
+            if (current != null && !coldStartBootstrapConsumed) {
+                coldStartBootstrapConsumed = true
+                current
+            } else {
+                coldStartBootstrapConsumed = true
+                null
+            }
+        }
+        val stamp = if (prewarm != null) {
+            val prewarmed = prewarm.await()
+            if (prewarmed == null && sessionRuntime.current.value != null) {
+                clearColdStartPreload(invalidateDeferred = true)
+                startupBootstrap.bootstrapFast()
+            } else {
+                prewarmed
+            }
+        } else {
+            clearColdStartPreload(invalidateDeferred = true)
+            startupBootstrap.bootstrapFast()
+        } ?: return null
         synchronized(postBootstrapLock) {
             postBootstrapJob?.cancel()
             postBootstrapJob = applicationScope.launch {

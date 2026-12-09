@@ -8,10 +8,12 @@ import moe.flinty.oamail.attachment.ShareLeaseStore
 import moe.flinty.oamail.cache.CacheMaintenance
 import moe.flinty.oamail.cache.CacheUsage
 import moe.flinty.oamail.connection.ConnectionRepository
+import moe.flinty.oamail.core.AppFailure
 import moe.flinty.oamail.core.IdentityKey
 import moe.flinty.oamail.core.MailKey
 import moe.flinty.oamail.core.SessionStamp
 import moe.flinty.oamail.mail.MailRepository
+import moe.flinty.oamail.mail.MailWindow
 import moe.flinty.oamail.mail.SearchRepository
 import moe.flinty.oamail.mail.SourceSummary
 import moe.flinty.oamail.prefetch.NetworkEligibilityProvider
@@ -20,9 +22,24 @@ import moe.flinty.oamail.prefetch.PrefetchStatusSnapshot
 import moe.flinty.oamail.reader.BodyRepository
 import moe.flinty.oamail.reader.ExternalImagePolicy
 import moe.flinty.oamail.reader.ReadingSession
+import moe.flinty.oamail.state.Appearance
 import moe.flinty.oamail.state.ImagePermissionStore
 import moe.flinty.oamail.state.ReadStateStore
 import moe.flinty.oamail.state.SettingsRepository
+
+/**
+ * Non-sensitive startup snapshot preloaded on `Dispatchers.IO` during cold start so the UI can
+ * render the connected shell, saved appearance, and initial cached rows on Frame 1 without
+ * flashing a blocking restore screen.
+ */
+data class ColdStartPreload(
+    val stamp: SessionStamp?,
+    val appearance: Appearance? = null,
+    val initialCachedPage: MailWindow? = null,
+    val lastSyncedAtMillis: Long? = null,
+    val failure: AppFailure? = null,
+    val identityServices: IdentityServices? = null,
+)
 
 /**
  * Everything the Compose layer may touch. Pages only receive domain interfaces and redacted
@@ -55,6 +72,12 @@ interface AppDependencies {
 
     /** Opens a FOREGROUND reading session; the caller owns and must close the result. */
     suspend fun openReadingSession(key: MailKey): ReadingSession
+
+    /** True while cold-start prewarm is still running before the first frame should be drawn. */
+    fun isColdStartInProgress(): Boolean = false
+
+    /** Returns the completed cold-start preload snapshot for the current session, or `null`. */
+    fun peekColdStartPreload(): ColdStartPreload? = null
 }
 
 interface IdentityServices {

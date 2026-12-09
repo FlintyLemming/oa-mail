@@ -37,6 +37,12 @@ interface MailDao {
     @Query("SELECT * FROM mail WHERE bodyState = :bodyState")
     suspend fun findByBodyState(bodyState: CacheBodyState): List<MailEntity>
 
+    @Query("SELECT id FROM mail WHERE bodyState = :bodyState")
+    suspend fun findIdsByBodyState(bodyState: CacheBodyState): List<String>
+
+    @Query("SELECT id FROM mail WHERE id IN (:ids)")
+    suspend fun findExistingIds(ids: List<String>): List<String>
+
     @Query("SELECT COUNT(*) FROM mail")
     suspend fun count(): Int
 

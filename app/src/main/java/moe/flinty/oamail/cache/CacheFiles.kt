@@ -4,9 +4,15 @@ import android.os.StatFs
 import android.system.ErrnoException
 import android.system.Os
 import android.system.OsConstants
+import android.system.StructStat
 import java.io.File
 import moe.flinty.oamail.core.AppFailure
 import moe.flinty.oamail.core.AppFailureException
+
+data class DiskEntryStat(
+    val allocatedBytes: Long,
+    val isDirectory: Boolean,
+)
 
 interface PhysicalDiskMeter {
     /**
@@ -36,6 +42,28 @@ interface PhysicalDiskMeter {
      * [AppFailureException] ([AppFailure.Storage]) on any other filesystem error.
      */
     fun exists(path: File): Boolean
+
+    /**
+     * Stats [path] in a single operation using a precomputed [knownBlockSize] for regular files.
+     * Rejects symlinks and unsupported file types with [AppFailureException] ([AppFailure.Storage]).
+     */
+    fun statEntry(path: File, knownBlockSize: Long): DiskEntryStat {
+        if (isSymlink(path)) {
+            throw AppFailureException(AppFailure.Storage)
+        }
+        return DiskEntryStat(
+            allocatedBytes = allocatedBytes(path),
+            isDirectory = isDirectory(path),
+        )
+    }
+
+    /**
+     * Like [statEntry], returning `null` strictly on ENOENT.
+     */
+    fun statEntryOrNullIfMissing(path: File, knownBlockSize: Long): DiskEntryStat? {
+        if (!exists(path)) return null
+        return statEntry(path, knownBlockSize)
+    }
 }
 
 object AndroidPhysicalDiskMeter : PhysicalDiskMeter {
@@ -43,6 +71,46 @@ object AndroidPhysicalDiskMeter : PhysicalDiskMeter {
 
     override fun allocatedBytes(path: File): Long {
         val stat = lstatOrThrow(path)
+        return allocatedBytesFromStat(stat) { allocationBlockSize(path.parentFile ?: path) }
+    }
+
+    override fun statEntry(path: File, knownBlockSize: Long): DiskEntryStat {
+        if (knownBlockSize <= 0L) {
+            throw AppFailureException(AppFailure.Storage)
+        }
+        val stat = lstatOrThrow(path)
+        val bytes = allocatedBytesFromStat(stat) { knownBlockSize }
+        return DiskEntryStat(
+            allocatedBytes = bytes,
+            isDirectory = OsConstants.S_ISDIR(stat.st_mode),
+        )
+    }
+
+    override fun statEntryOrNullIfMissing(path: File, knownBlockSize: Long): DiskEntryStat? {
+        if (knownBlockSize <= 0L) {
+            throw AppFailureException(AppFailure.Storage)
+        }
+        val stat = try {
+            Os.lstat(path.absolutePath)
+        } catch (error: ErrnoException) {
+            if (error.errno == OsConstants.ENOENT) {
+                return null
+            }
+            throw AppFailureException(AppFailure.Storage)
+        } catch (_: Exception) {
+            throw AppFailureException(AppFailure.Storage)
+        }
+        val bytes = allocatedBytesFromStat(stat) { knownBlockSize }
+        return DiskEntryStat(
+            allocatedBytes = bytes,
+            isDirectory = OsConstants.S_ISDIR(stat.st_mode),
+        )
+    }
+
+    private inline fun allocatedBytesFromStat(
+        stat: StructStat,
+        blockSizeProvider: () -> Long,
+    ): Long {
         if (OsConstants.S_ISLNK(stat.st_mode)) {
             throw AppFailureException(AppFailure.Storage)
         }
@@ -61,7 +129,7 @@ object AndroidPhysicalDiskMeter : PhysicalDiskMeter {
             if (stat.st_size == 0L) {
                 return blocksBytes
             }
-            val blockSize = allocationBlockSize(path.parentFile ?: path)
+            val blockSize = blockSizeProvider()
             val minLogicalAllocation = try {
                 roundUpToBlock(stat.st_size, blockSize)
             } catch (_: ArithmeticException) {
@@ -169,6 +237,14 @@ class CacheFiles(
         return meter.allocatedBytes(file)
     }
 
+    internal fun measureFileOrZeroIfMissing(file: File, knownBlockSize: Long): Long {
+        val stat = meter.statEntryOrNullIfMissing(file, knownBlockSize) ?: return 0L
+        if (stat.isDirectory) {
+            throw AppFailureException(AppFailure.Storage)
+        }
+        return stat.allocatedBytes
+    }
+
     fun exists(file: File): Boolean = meter.exists(file)
 
     fun isSymlink(file: File): Boolean = meter.isSymlink(file)
@@ -193,36 +269,38 @@ class CacheFiles(
 
     fun scan(): CacheDiskScan {
         val blockSize = allocationBlockSize()
-        if (!meter.exists(rootDir)) {
-            return CacheDiskScan(
+        val rootStat = meter.statEntryOrNullIfMissing(rootDir, blockSize)
+            ?: return CacheDiskScan(
                 databaseBytes = 0L,
                 contentBytes = 0L,
                 temporaryBytes = 0L,
                 blockSizeBytes = blockSize,
             )
-        }
-        if (meter.isSymlink(rootDir) || !meter.isDirectory(rootDir)) {
+        if (!rootStat.isDirectory) {
             throw AppFailureException(AppFailure.Storage)
         }
 
-        var databaseBytes = meter.allocatedBytes(rootDir)
+        var databaseBytes = rootStat.allocatedBytes
         var contentBytes = 0L
         var temporaryBytes = 0L
 
         for (child in meter.listChildren(rootDir)) {
-            if (meter.isSymlink(child)) {
-                throw AppFailureException(AppFailure.Storage)
-            }
-            val childIsDir = meter.isDirectory(child)
+            val childStat = meter.statEntry(child, blockSize)
             when {
-                !childIsDir && isDatabaseFileName(child.name) -> {
-                    databaseBytes = checkedAddStorage(databaseBytes, meter.allocatedBytes(child))
+                !childStat.isDirectory && isDatabaseFileName(child.name) -> {
+                    databaseBytes = checkedAddStorage(databaseBytes, childStat.allocatedBytes)
                 }
-                childIsDir && child.name == OBJECTS_DIR_NAME -> {
-                    contentBytes = checkedAddStorage(contentBytes, measureSubtree(child))
+                childStat.isDirectory && child.name == OBJECTS_DIR_NAME -> {
+                    contentBytes = checkedAddStorage(
+                        contentBytes,
+                        measureSubtree(child, childStat, blockSize),
+                    )
                 }
                 else -> {
-                    temporaryBytes = checkedAddStorage(temporaryBytes, measureSubtree(child))
+                    temporaryBytes = checkedAddStorage(
+                        temporaryBytes,
+                        measureSubtree(child, childStat, blockSize),
+                    )
                 }
             }
         }
@@ -256,17 +334,20 @@ class CacheFiles(
         return candidatePath.startsWith(rootPath + File.separator)
     }
 
-    private fun measureSubtree(root: File): Long {
-        var total = 0L
+    private fun measureSubtree(root: File, rootStat: DiskEntryStat, blockSize: Long): Long {
+        var total = rootStat.allocatedBytes
+        if (!rootStat.isDirectory) {
+            return total
+        }
         val stack = ArrayDeque<File>()
-        stack.addLast(root)
+        for (child in meter.listChildren(root)) {
+            stack.addLast(child)
+        }
         while (stack.isNotEmpty()) {
             val entry = stack.removeLast()
-            if (meter.isSymlink(entry)) {
-                throw AppFailureException(AppFailure.Storage)
-            }
-            total = checkedAddStorage(total, meter.allocatedBytes(entry))
-            if (meter.isDirectory(entry)) {
+            val entryStat = meter.statEntry(entry, blockSize)
+            total = checkedAddStorage(total, entryStat.allocatedBytes)
+            if (entryStat.isDirectory) {
                 for (child in meter.listChildren(entry)) {
                     stack.addLast(child)
                 }

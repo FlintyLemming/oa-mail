@@ -109,7 +109,7 @@ class LocalSearch(
 
         val countSql = "SELECT COUNT(*) FROM mail m$whereSql"
         val offset = (query.page - 1L) * query.limit.toLong()
-        val selectSql = "SELECT m.* FROM mail m$whereSql$orderSql LIMIT ? OFFSET ?"
+        val selectSql = "SELECT $MAIL_SUMMARY_PROJECTION FROM mail m$whereSql$orderSql LIMIT ? OFFSET ?"
         val selectArgs = ArrayList<Any>(args.size + 2).apply {
             addAll(args)
             add(query.limit.toLong())
@@ -196,7 +196,7 @@ class LocalSearch(
         }
 
         val whereSql = if (whereClauses.isEmpty()) "" else " WHERE " + whereClauses.joinToString(" AND ")
-        val sql = "SELECT m.* FROM mail m$whereSql " +
+        val sql = "SELECT $MAIL_SUMMARY_PROJECTION FROM mail m$whereSql " +
             "ORDER BY CASE WHEN m.sentAtMillis IS NULL THEN 1 ELSE 0 END ASC, m.sentAtMillis DESC, m.id ASC " +
             "LIMIT ? OFFSET ?"
         args += limit.toLong()
@@ -211,5 +211,11 @@ class LocalSearch(
 
     private companion object {
         const val MAX_LOCAL_LIMIT = 100
+        const val MAIL_SUMMARY_PROJECTION =
+            "m.id, m.sourceId, m.sentAtMillis, m.archivedAtMillis, m.subject, " +
+                "m.senderAddress, m.senderName, m.recipientsJson, m.attachmentPresence, " +
+                "m.sizeBytes, m.storagePath, m.completeness, m.bodyState, " +
+                "'' AS searchText, '' AS searchFolded, " +
+                "m.lastAccessMillis, m.openedByUser, m.prefetchedAtMillis"
     }
 }

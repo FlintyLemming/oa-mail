@@ -31,6 +31,15 @@ private data class WalCheckpointResult(
     val checkpointedFrames: Long,
 )
 
+private data class OpenPreCheck(
+    val existsNow: Boolean,
+    val blockSize: Long,
+    val currentMainBytes: Long,
+    val currentShmBytes: Long,
+    val currentWalBytes: Long,
+    val openReserveBytes: Long,
+)
+
 class BudgetedDatabaseWriter internal constructor(
     private val identity: IdentityKey,
     private val cacheFiles: CacheFiles,
@@ -64,12 +73,17 @@ class BudgetedDatabaseWriter internal constructor(
             }
             return writeMutex.withLock {
                 validateBeforeOpen()
-                val (existsNow, currentWalBytes, openReserveBytes) = withContext(Dispatchers.IO) {
+                val preCheck = withContext(Dispatchers.IO) {
                     val exists = cacheFiles.exists(file)
                     val blockSize = cacheFiles.allocationBlockSize()
-                    val currentShmBytes = cacheFiles.measureFileOrZeroIfMissing(cacheFiles.shmFile)
+                    val currentMainBytes = if (exists) {
+                        cacheFiles.measureFileOrZeroIfMissing(cacheFiles.databaseFile, blockSize)
+                    } else {
+                        0L
+                    }
+                    val currentShmBytes = cacheFiles.measureFileOrZeroIfMissing(cacheFiles.shmFile, blockSize)
                     val currentWalBytes = if (exists) {
-                        cacheFiles.measureFileOrZeroIfMissing(cacheFiles.walFile)
+                        cacheFiles.measureFileOrZeroIfMissing(cacheFiles.walFile, blockSize)
                     } else {
                         0L
                     }
@@ -83,9 +97,16 @@ class BudgetedDatabaseWriter internal constructor(
                     } catch (_: ArithmeticException) {
                         throw AppFailureException(AppFailure.Limit, LimitCause.CACHE_BUDGET)
                     }
-                    Triple(exists, currentWalBytes, reserveBytes)
+                    OpenPreCheck(
+                        existsNow = exists,
+                        blockSize = blockSize,
+                        currentMainBytes = currentMainBytes,
+                        currentShmBytes = currentShmBytes,
+                        currentWalBytes = currentWalBytes,
+                        openReserveBytes = reserveBytes,
+                    )
                 }
-                val reservation = reserveOpen(openReserveBytes)
+                val reservation = reserveOpen(preCheck.openReserveBytes)
                 var openedDb: MailCacheDatabase? = null
                 var openFailed = false
                 try {
@@ -95,7 +116,7 @@ class BudgetedDatabaseWriter internal constructor(
                         withContext(Dispatchers.IO) {
                             val sqlDb = result.openHelper.writableDatabase
                             enforceCacheSpillOff(sqlDb)
-                            if (!existsNow || currentWalBytes > 0L) {
+                            if (!preCheck.existsNow || preCheck.currentWalBytes > 0L) {
                                 walCheckpointTruncate(sqlDb)
                             }
                         }
@@ -103,7 +124,7 @@ class BudgetedDatabaseWriter internal constructor(
                     result
                 } catch (error: Throwable) {
                     openFailed = true
-                    if (!existsNow) {
+                    if (!preCheck.existsNow) {
                         cleanupNewDatabaseFiles(file)
                     }
                     if (isSqliteFull(error)) {
@@ -113,15 +134,41 @@ class BudgetedDatabaseWriter internal constructor(
                 } finally {
                     withContext(NonCancellable) {
                         reservation.close()
-                        val usageAfter = if (openFailed) {
-                            runCatching { reconcileAfterDbOp() }.getOrNull()
-                        } else {
-                            reconcileAfterDbOp()
-                        }
                         val dbToUpdate = openedDb
-                        if (dbToUpdate != null && usageAfter != null) {
+                        val cleanUnchangedReopen = !openFailed &&
+                            preCheck.existsNow &&
+                            preCheck.currentWalBytes == 0L &&
                             withContext(Dispatchers.IO) {
-                                updatePostCommitMaxPageCount(dbToUpdate.openHelper.writableDatabase, usageAfter)
+                                val afterMain = cacheFiles.measureFileOrZeroIfMissing(cacheFiles.databaseFile, preCheck.blockSize)
+                                val afterWal = cacheFiles.measureFileOrZeroIfMissing(cacheFiles.walFile, preCheck.blockSize)
+                                val afterShm = cacheFiles.measureFileOrZeroIfMissing(cacheFiles.shmFile, preCheck.blockSize)
+                                afterMain == preCheck.currentMainBytes &&
+                                    afterWal == 0L &&
+                                    afterShm == preCheck.currentShmBytes
+                            }
+                        if (cleanUnchangedReopen) {
+                            if (dbToUpdate != null) {
+                                withContext(Dispatchers.IO) {
+                                    val sqlDb = dbToUpdate.openHelper.writableDatabase
+                                    val pageCount = queryLongPragma(sqlDb, "PRAGMA page_count")
+                                    if (pageCount > 0L) {
+                                        queryLongPragma(
+                                            sqlDb,
+                                            "PRAGMA max_page_count = ${minOf(pageCount, SQLITE_MAX_PAGE_COUNT)}",
+                                        )
+                                    }
+                                }
+                            }
+                        } else {
+                            val usageAfter = if (openFailed) {
+                                runCatching { reconcileAfterDbOp() }.getOrNull()
+                            } else {
+                                reconcileAfterDbOp()
+                            }
+                            if (dbToUpdate != null && usageAfter != null) {
+                                withContext(Dispatchers.IO) {
+                                    updatePostCommitMaxPageCount(dbToUpdate.openHelper.writableDatabase, usageAfter)
+                                }
                             }
                         }
                     }
@@ -157,9 +204,9 @@ class BudgetedDatabaseWriter internal constructor(
                 throw AppFailureException(AppFailure.Storage)
             }
             val blockSize = cacheFiles.allocationBlockSize()
-            val mainPhysical = cacheFiles.measureFileOrZeroIfMissing(cacheFiles.databaseFile)
-            val walPhysical = cacheFiles.measureFileOrZeroIfMissing(cacheFiles.walFile)
-            val shmPhysical = cacheFiles.measureFileOrZeroIfMissing(cacheFiles.shmFile)
+            val mainPhysical = cacheFiles.measureFileOrZeroIfMissing(cacheFiles.databaseFile, blockSize)
+            val walPhysical = cacheFiles.measureFileOrZeroIfMissing(cacheFiles.walFile, blockSize)
+            val shmPhysical = cacheFiles.measureFileOrZeroIfMissing(cacheFiles.shmFile, blockSize)
             val uncheckpointedFrames = if (preCheckpoint.busy != 0L && preCheckpoint.logFrames > 0L) {
                 preCheckpoint.logFrames
             } else {
@@ -241,9 +288,9 @@ class BudgetedDatabaseWriter internal constructor(
                     throw AppFailureException(AppFailure.Storage)
                 }
                 val blockSize = cacheFiles.allocationBlockSize()
-                val mainPhysical = cacheFiles.measureFileOrZeroIfMissing(cacheFiles.databaseFile)
-                val walPhysical = cacheFiles.measureFileOrZeroIfMissing(cacheFiles.walFile)
-                val shmPhysical = cacheFiles.measureFileOrZeroIfMissing(cacheFiles.shmFile)
+                val mainPhysical = cacheFiles.measureFileOrZeroIfMissing(cacheFiles.databaseFile, blockSize)
+                val walPhysical = cacheFiles.measureFileOrZeroIfMissing(cacheFiles.walFile, blockSize)
+                val shmPhysical = cacheFiles.measureFileOrZeroIfMissing(cacheFiles.shmFile, blockSize)
                 val uncheckpointedFrames = if (preCheckpoint.busy != 0L && preCheckpoint.logFrames > 0L) {
                     preCheckpoint.logFrames
                 } else {

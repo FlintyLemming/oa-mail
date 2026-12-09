@@ -80,26 +80,26 @@ class CacheRecovery(
             val attachmentsToClear = LinkedHashSet<String>()
 
             // 4. Verify every READY mail's manifest and required objects (MIME, HTML, TEXT, and all CIDs).
-            for (mail in snapshot.readyMails) {
-                val pin = cacheManager.pin(MailKey(identity, mail.id))
+            for (mailId in snapshot.readyMailIds) {
+                val pin = cacheManager.pin(MailKey(identity, mailId))
                 try {
-                    val manifest = manifestsByMailId[mail.id]
+                    val manifest = manifestsByMailId[mailId]
                     val required = manifest?.let { parseRequiredManifestObjects(it) }
                     if (manifest == null || required == null) {
-                        mailsToDowngrade += mail.id
+                        mailsToDowngrade += mailId
                         continue
                     }
 
-                    val allValid = verifyObjectSet(mail.id, required, objectsById)
+                    val allValid = verifyObjectSet(mailId, required, objectsById)
                     if (!allValid) {
-                        mailsToDowngrade += mail.id
+                        mailsToDowngrade += mailId
                     } else {
-                        validReadyMailIds += mail.id
+                        validReadyMailIds += mailId
                         required.forEach { (id, _) -> validObjectIds += id.value }
 
                         // Optional standalone attachments listed in manifest do NOT invalidate body READY if missing.
                         parseOptionalManifestAttachments(manifest).forEach { attObjId ->
-                            if (verifyAttachmentOnce(mail.id, attObjId)) {
+                            if (verifyAttachmentOnce(mailId, attObjId)) {
                                 validObjectIds += attObjId.value
                             }
                         }
@@ -110,7 +110,7 @@ class CacheRecovery(
             }
 
             // 5. Any mail left in STAGING state did not complete atomic commit and must be downgraded.
-            snapshot.stagingMails.forEach { mail -> mailsToDowngrade += mail.id }
+            snapshot.stagingMailIds.forEach { mailId -> mailsToDowngrade += mailId }
 
             // 6. Reconcile standalone attachment object references (reusing verified attachment results).
             for (attachment in snapshot.allAttachments) {
@@ -183,7 +183,7 @@ class CacheRecovery(
             val snapshot = readSnapshot(db)
             withContext(Dispatchers.IO) {
                 objectStore.verifyAndCacheKek(
-                    requireExisting = snapshot.allObjects.isNotEmpty() || snapshot.readyMails.isNotEmpty(),
+                    requireExisting = snapshot.allObjects.isNotEmpty() || snapshot.readyMailIds.isNotEmpty(),
                 )
             }
 
@@ -203,27 +203,27 @@ class CacheRecovery(
             val mailsToDowngrade = LinkedHashSet<String>()
             val attachmentsToClear = LinkedHashSet<String>()
 
-            for (mail in snapshot.readyMails) {
-                val pin = cacheManager.pin(MailKey(identity, mail.id))
+            for (mailId in snapshot.readyMailIds) {
+                val pin = cacheManager.pin(MailKey(identity, mailId))
                 try {
-                    val manifest = manifestsByMailId[mail.id]
+                    val manifest = manifestsByMailId[mailId]
                     val required = manifest?.let { parseRequiredManifestObjects(it) }
                     if (manifest == null || required == null) {
-                        mailsToDowngrade += mail.id
+                        mailsToDowngrade += mailId
                         continue
                     }
 
                     val allPresent = required.all { (objId, expectedKind) ->
-                        verifySingleObjectFast(mail.id, objId, expectedKind, objectsById, diskObjects)
+                        verifySingleObjectFast(mailId, objId, expectedKind, objectsById, diskObjects)
                     }
                     if (!allPresent) {
-                        mailsToDowngrade += mail.id
+                        mailsToDowngrade += mailId
                     } else {
-                        validReadyMailIds += mail.id
+                        validReadyMailIds += mailId
                         required.forEach { (id, _) -> validObjectIds += id.value }
 
                         parseOptionalManifestAttachments(manifest).forEach { attObjId ->
-                            if (verifyAttachmentFastOnce(mail.id, attObjId)) {
+                            if (verifyAttachmentFastOnce(mailId, attObjId)) {
                                 validObjectIds += attObjId.value
                             }
                         }
@@ -233,7 +233,7 @@ class CacheRecovery(
                 }
             }
 
-            snapshot.stagingMails.forEach { mail -> mailsToDowngrade += mail.id }
+            snapshot.stagingMailIds.forEach { mailId -> mailsToDowngrade += mailId }
 
             for (attachment in snapshot.allAttachments) {
                 val rawObjectId = attachment.objectId ?: continue
@@ -334,23 +334,23 @@ class CacheRecovery(
 
                 // Verify committed READY manifests for unpinned mails only; NEVER sweep objects/ globally
                 // and NEVER bump cacheGeneration.
-                for (mail in snapshot.readyMails) {
+                for (mailId in snapshot.readyMailIds) {
                     currentCoroutineContext().ensureActive()
-                    val mailKey = MailKey(identity, mail.id)
+                    val mailKey = MailKey(identity, mailId)
                     if (cacheManager.isPinned(mailKey)) continue
 
-                    val manifest = manifestsByMailId[mail.id]
+                    val manifest = manifestsByMailId[mailId]
                     val required = manifest?.let { parseRequiredManifestObjects(it) }
                     val allValid = if (manifest == null || required == null) {
                         false
                     } else {
-                        verifyObjectSet(mail.id, required, objectsById)
+                        verifyObjectSet(mailId, required, objectsById)
                     }
 
                     if (!allValid) {
                         val downgraded = try {
                             downgradeCorruptMailIfUnchanged(
-                                mailId = mail.id,
+                                mailId = mailId,
                                 expectedManifest = manifest,
                             )
                         } catch (e: CancellationException) {
@@ -364,7 +364,7 @@ class CacheRecovery(
                             return@withContext
                         }
                         if (downgraded) {
-                            downgradedMailIds += mail.id
+                            downgradedMailIds += mailId
                         }
                     }
                     throttleBatch()
@@ -533,8 +533,8 @@ class CacheRecovery(
     }
 
     private suspend fun readSnapshot(db: MailCacheDatabase): Snapshot = withContext(Dispatchers.IO) {
-        val readyMails = db.mailDao().findByBodyState(CacheBodyState.READY)
-        val stagingMails = db.mailDao().findByBodyState(CacheBodyState.STAGING)
+        val readyMailIds = db.mailDao().findIdsByBodyState(CacheBodyState.READY)
+        val stagingMailIds = db.mailDao().findIdsByBodyState(CacheBodyState.STAGING)
         val allManifests = db.bodyManifestDao().findAll()
         val allObjects = db.cacheObjectDao().findAll()
         val allAttachments = db.attachmentDao().findAll()
@@ -548,12 +548,12 @@ class CacheRecovery(
             emptySet()
         } else {
             attachmentMailIds.chunked(500).flatMapTo(HashSet()) { chunk ->
-                db.mailDao().findByIds(chunk).map { it.id }
+                db.mailDao().findExistingIds(chunk)
             }
         }
         Snapshot(
-            readyMails = readyMails,
-            stagingMails = stagingMails,
+            readyMailIds = readyMailIds,
+            stagingMailIds = stagingMailIds,
             allManifests = allManifests,
             allObjects = allObjects,
             allAttachments = allAttachments,
@@ -907,8 +907,8 @@ class CacheRecovery(
     override fun toString(): String = "CacheRecovery(redacted)"
 
     private data class Snapshot(
-        val readyMails: List<MailEntity>,
-        val stagingMails: List<MailEntity>,
+        val readyMailIds: List<String>,
+        val stagingMailIds: List<String>,
         val allManifests: List<BodyManifestEntity>,
         val allObjects: List<CacheObjectEntity>,
         val allAttachments: List<AttachmentEntity>,

@@ -25,6 +25,7 @@ import moe.flinty.oamail.mail.MailRepository
 import moe.flinty.oamail.mail.MailSummary
 import moe.flinty.oamail.mail.MailWindow
 import moe.flinty.oamail.mail.MergedSourcePager
+import moe.flinty.oamail.mail.PreloadedCachedPage
 import moe.flinty.oamail.mail.SearchQuery
 import moe.flinty.oamail.mail.SearchRepository
 import moe.flinty.oamail.mail.SearchScope
@@ -82,12 +83,43 @@ class MailListViewModel(
     private val recentSyncDurationMillis: Long = DEFAULT_RECENT_SYNC_DURATION_MILLIS,
     private val networkRetryDebounceMillis: Long = DEFAULT_NETWORK_RETRY_DEBOUNCE_MILLIS,
 ) : ViewModel() {
+    private val initialPreloaded: PreloadedCachedPage? =
+        mailRepository.consumePreloadedCachedPage(currentStamp(), ListQuery())
+
+    private val initialHasCachedItems: Boolean =
+        initialPreloaded != null && initialPreloaded.window.items.isNotEmpty()
+
     private val stateFlow = MutableStateFlow(
-        MailListUiState(
-            loading = true,
-            syncStatus = MailSyncStatus.Syncing(SyncTriggerSource.AUTO, lastSyncedAtMillis = null),
-            quickSearch = QuickSearchState(onlineDenied = sharedOnlineDenied.value),
-        ),
+        if (initialHasCachedItems) {
+            val preloaded = initialPreloaded!!
+            MailListUiState(
+                items = preloaded.window.items,
+                previews = emptyMap(),
+                loading = false,
+                loadingMore = false,
+                initialized = true,
+                partialSources = emptySet(),
+                orderingComplete = preloaded.window.orderingComplete,
+                endReached = preloaded.window.endReached,
+                error = null,
+                offline = false,
+                query = preloaded.query,
+                syncStatus = MailSyncStatus.Syncing(
+                    SyncTriggerSource.AUTO,
+                    lastSyncedAtMillis = preloaded.lastSyncedAtMillis,
+                ),
+                quickSearch = QuickSearchState(onlineDenied = sharedOnlineDenied.value),
+            )
+        } else {
+            MailListUiState(
+                loading = true,
+                syncStatus = MailSyncStatus.Syncing(
+                    SyncTriggerSource.AUTO,
+                    lastSyncedAtMillis = initialPreloaded?.lastSyncedAtMillis,
+                ),
+                quickSearch = QuickSearchState(onlineDenied = sharedOnlineDenied.value),
+            )
+        },
     )
     val state: StateFlow<MailListUiState> = stateFlow.asStateFlow()
 
@@ -105,11 +137,13 @@ class MailListViewModel(
     private var networkRetryJob: Job? = null
     private var quickSearchJob: Job? = null
 
-    private var displayedQuery: ListQuery? = null
+    private var displayedQuery: ListQuery? =
+        if (initialHasCachedItems) initialPreloaded!!.query else null
     private var displayedFlow: Flow<MailWindow>? = null
-    private var usingCachedPaging: Boolean = false
-    private var cachedOffset: Int = 0
-    private var lastKnownSyncedAtMillis: Long? = null
+    private var usingCachedPaging: Boolean = initialHasCachedItems
+    private var cachedOffset: Int =
+        if (initialHasCachedItems) initialPreloaded!!.window.items.size else 0
+    private var lastKnownSyncedAtMillis: Long? = initialPreloaded?.lastSyncedAtMillis
     private var previewsWanted: Boolean = false
     private var browseQueryDirty: Boolean = false
     private var quickSearchLastQuery: SearchQuery? = null
@@ -118,7 +152,11 @@ class MailListViewModel(
         observeSharedOnlineDenied()
         observeNetworkRecovery()
         observeSessionRotation()
-        startQueryLoad(stateFlow.value.query, readPersistedSyncTime = true)
+        if (initialPreloaded != null) {
+            launchSync(stateFlow.value.query, SyncTriggerSource.AUTO)
+        } else {
+            startQueryLoad(stateFlow.value.query, readPersistedSyncTime = true)
+        }
     }
 
     /** Pull-to-refresh / manual sync: refresh the current list first, then ask for a deduplicated prefetch. */

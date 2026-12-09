@@ -405,7 +405,7 @@ class DefaultConnectionRepository internal constructor(
                     pointer?.saved?.let { lifecycle.stop(it.identity) }
                     disk?.saved?.let { lifecycle.stop(it.identity) }
                 }
-                collect(disk)
+                collect(disk, initialInventory = inventory)
                 if (!unchanged) publish(disk)
             }
             diskValue()
@@ -452,13 +452,15 @@ class DefaultConnectionRepository internal constructor(
         saved.certificateRecord?.let { name -> records.open(name).fill(0) }
     }
 
-    private fun collect(active: ConnectionPointer?) {
-        val inventory = records.inventory()
+    private fun collect(active: ConnectionPointer?, initialInventory: List<VaultRecord>? = null) {
+        val inventory = initialInventory ?: records.inventory()
         if (inventory.any { it.name == CONNECTION_JOURNAL && it.committed }) corrupt()
         val keep = active?.saved?.let { setOfNotNull(it.credentialRecord, it.certificateRecord) }.orEmpty()
         val orphans = inventory.filter { OWNED_RECORD.matches(it.name) && it.name !in keep }
+        val hasJournal = inventory.any { it.name == CONNECTION_JOURNAL }
+        if (!hasJournal && orphans.isEmpty()) return
         orphans.filter { it.committed }.forEach { records.open(it.name).fill(0) }
-        if (inventory.any { it.name == CONNECTION_JOURNAL }) records.remove(CONNECTION_JOURNAL)
+        if (hasJournal) records.remove(CONNECTION_JOURNAL)
         orphans.forEach { records.remove(it.name) }
     }
 
