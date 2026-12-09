@@ -3,10 +3,15 @@ package moe.flinty.oamail.mail
 import java.time.Instant
 import java.util.PriorityQueue
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
 import moe.flinty.oamail.connection.StaleSessionException
 
 data class MergedCandidateBatch(
@@ -26,10 +31,12 @@ data class MergedCandidateBatch(
 class MergedSourcePager(
     sources: List<String>,
     private val pageSize: Int = DEFAULT_PAGE_SIZE,
+    private val maxConcurrentRefresh: Int = DEFAULT_REFRESH_CONCURRENCY,
     private val loadPage: suspend (String, Int, Int) -> ArchivePage,
 ) {
     init {
         require(pageSize in 1..MAX_PAGE_SIZE) { "pageSize must be in 1..$MAX_PAGE_SIZE" }
+        require(maxConcurrentRefresh >= 1) { "maxConcurrentRefresh must be at least 1" }
     }
 
     private val sourceOrder: List<String> = sources.distinct()
@@ -120,19 +127,20 @@ class MergedSourcePager(
             }
 
             val staged = sourceOrder.map { SourceCursor(it) }
-            var firstFailure: Throwable? = null
-            var succeededCount = 0
-
-            for (cursor in staged) {
-                currentCoroutineContext().ensureActive()
-                val failure = loadNextPageInto(cursor)
-                if (failure == null) {
-                    succeededCount++
-                } else if (firstFailure == null) {
-                    firstFailure = failure
-                }
+            val semaphore = Semaphore(maxConcurrentRefresh)
+            val failures = coroutineScope {
+                staged.map { cursor ->
+                    async {
+                        semaphore.withPermit {
+                            currentCoroutineContext().ensureActive()
+                            loadNextPageInto(cursor)
+                        }
+                    }
+                }.awaitAll()
             }
 
+            val succeededCount = failures.count { it == null }
+            val firstFailure = failures.firstOrNull { it != null }
             if (succeededCount == 0 && firstFailure != null) {
                 throw firstFailure
             }
@@ -430,5 +438,6 @@ class MergedSourcePager(
         const val DEFAULT_PAGE_SIZE: Int = 50
         const val MAX_PAGE_SIZE: Int = 100
         const val MAX_RETAINED_ROWS: Int = 500
+        const val DEFAULT_REFRESH_CONCURRENCY: Int = 4
     }
 }

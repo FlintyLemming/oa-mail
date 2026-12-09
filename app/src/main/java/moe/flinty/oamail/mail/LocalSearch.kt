@@ -135,39 +135,76 @@ class LocalSearch(
         query: ListQuery,
         limit: Int,
         offset: Int,
+    ): List<MailSummary> = listCachedInternal(
+        database = database,
+        query = query,
+        limit = limit,
+        offset = offset,
+        readyOnly = true,
+    )
+
+    suspend fun listAllCached(
+        database: MailCacheDatabase,
+        query: ListQuery,
+        limit: Int,
+        offset: Int,
+    ): List<MailSummary> = listCachedInternal(
+        database = database,
+        query = query,
+        limit = limit,
+        offset = offset,
+        readyOnly = false,
+    )
+
+    suspend fun lastSyncedAtMillis(database: MailCacheDatabase): Long? =
+        withContext(Dispatchers.IO) {
+            database.sourceDao().maxUpdatedAtMillis()
+        }
+
+    private suspend fun listCachedInternal(
+        database: MailCacheDatabase,
+        query: ListQuery,
+        limit: Int,
+        offset: Int,
+        readyOnly: Boolean,
     ): List<MailSummary> {
         require(limit >= 0) { "limit must be non-negative" }
         require(offset >= 0) { "offset must be non-negative" }
         if (limit == 0) return emptyList()
 
-        val sql = StringBuilder("SELECT m.* FROM mail m WHERE m.bodyState = ?")
+        val whereClauses = ArrayList<String>()
         val args = ArrayList<Any>()
-        args += CacheBodyState.READY.name
+        if (readyOnly) {
+            whereClauses += "m.bodyState = ?"
+            args += CacheBodyState.READY.name
+        }
 
         if (query.sourceIds.isNotEmpty()) {
             val sortedSources = query.sourceIds.map { it.trim() }.sorted()
             val placeholders = sortedSources.joinToString(",") { "?" }
-            sql.append(" AND (m.sourceId IN (").append(placeholders)
-                .append(") OR EXISTS (SELECT 1 FROM mail_source ms WHERE ms.mailId = m.id AND ms.sourceId IN (")
-                .append(placeholders).append(")))")
+            whereClauses += "(m.sourceId IN ($placeholders) OR EXISTS (" +
+                "SELECT 1 FROM mail_source ms WHERE ms.mailId = m.id AND ms.sourceId IN ($placeholders)))"
             args.addAll(sortedSources)
             args.addAll(sortedSources)
         }
 
         if (!query.mailbox.isNullOrBlank()) {
             val foldedMailbox = foldSearchText(normalizeSenderAddress(query.mailbox.trim()))
-            sql.append(" AND (LOWER(m.senderAddress) = ? OR instr(LOWER(m.recipientsJson), ?) > 0)")
+            whereClauses += "(LOWER(m.senderAddress) = ? OR instr(LOWER(m.recipientsJson), ?) > 0)"
             args += foldedMailbox
             args += "\"$foldedMailbox\""
         }
 
-        sql.append(" ORDER BY CASE WHEN m.sentAtMillis IS NULL THEN 1 ELSE 0 END ASC, m.sentAtMillis DESC, m.id ASC LIMIT ? OFFSET ?")
+        val whereSql = if (whereClauses.isEmpty()) "" else " WHERE " + whereClauses.joinToString(" AND ")
+        val sql = "SELECT m.* FROM mail m$whereSql " +
+            "ORDER BY CASE WHEN m.sentAtMillis IS NULL THEN 1 ELSE 0 END ASC, m.sentAtMillis DESC, m.id ASC " +
+            "LIMIT ? OFFSET ?"
         args += limit.toLong()
         args += offset.toLong()
 
         return withContext(Dispatchers.IO) {
             database.mailDao()
-                .searchRaw(SimpleSQLiteQuery(sql.toString(), args.toTypedArray()))
+                .searchRaw(SimpleSQLiteQuery(sql, args.toTypedArray()))
                 .map { it.toMailSummary(identity) }
         }
     }

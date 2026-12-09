@@ -5,6 +5,7 @@ import com.squareup.moshi.JsonWriter
 import java.io.IOException
 import java.io.InputStream
 import java.time.Instant
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
@@ -76,6 +77,18 @@ interface MailRepository {
     suspend fun refresh()
     suspend fun retryFailed()
     suspend fun fetchMime(key: MailKey, priority: FetchPriority): FetchedMime
+    suspend fun readAllCachedPage(
+        query: ListQuery,
+        limit: Int = MergedSourcePager.DEFAULT_PAGE_SIZE,
+        offset: Int = 0,
+    ): MailWindow = MailWindow(
+        items = emptyList(),
+        failedSources = emptySet(),
+        endReached = true,
+        orderingComplete = true,
+    )
+
+    suspend fun lastSyncedAtMillis(): Long? = null
 }
 
 class DefaultMailRepository(
@@ -95,6 +108,17 @@ class DefaultMailRepository(
     private val prefetchMaxMimeBytes: suspend () -> Long = { DEFAULT_PREFETCH_MAX_MIME_BYTES },
     private val prefetchMaxMimeBytesFor: (suspend (IdentityKey) -> Long)? = null,
     private val pageSize: Int = MergedSourcePager.DEFAULT_PAGE_SIZE,
+    private val readAllCachedWindow: suspend (SessionStamp, ListQuery, Int, Int) -> List<MailSummary> = { _, _, _, _ ->
+        emptyList()
+    },
+    private val readLastSyncedAtMillis: suspend (SessionStamp) -> Long? = { null },
+    private val persistBatchedMetadata: suspend (SessionStamp, List<Pair<String?, List<MailSummary>>>) -> Unit = { stamp, batches ->
+        val combined = batches.flatMap { it.second }
+        if (combined.isNotEmpty()) {
+            val singleSource = batches.map { it.first }.distinct().singleOrNull()
+            persistMetadata(stamp, singleSource, combined)
+        }
+    },
 ) : MailRepository {
     constructor(
         api: OpenArchiverApi,
@@ -120,6 +144,22 @@ class DefaultMailRepository(
             } ?: emptyList()
         },
         pageSize = pageSize,
+        readAllCachedWindow = { stamp, query, limit, offset ->
+            val manager = cacheManagerFor(stamp.identity)
+            manager.readExistingCache(stamp) { db ->
+                LocalSearch(stamp.identity).listAllCached(db, query, limit, offset)
+            } ?: emptyList()
+        },
+        readLastSyncedAtMillis = { stamp ->
+            val manager = cacheManagerFor(stamp.identity)
+            manager.readExistingCache(stamp) { db ->
+                LocalSearch(stamp.identity).lastSyncedAtMillis(db)
+            }
+        },
+        persistBatchedMetadata = { stamp, sourceBatches ->
+            val manager = cacheManagerFor(stamp.identity)
+            persistMultiSourceSummariesBestEffort(manager, stamp, sourceBatches, clockMillis())
+        },
     )
 
     constructor(
@@ -178,6 +218,22 @@ class DefaultMailRepository(
             }
         },
         pageSize = pageSize,
+        readAllCachedWindow = { stamp, query, limit, offset ->
+            val handle = storageHandleFor(stamp.identity)
+            handle.cacheManager.readExistingCache(stamp) { db ->
+                LocalSearch(stamp.identity).listAllCached(db, query, limit, offset)
+            } ?: emptyList()
+        },
+        readLastSyncedAtMillis = { stamp ->
+            val handle = storageHandleFor(stamp.identity)
+            handle.cacheManager.readExistingCache(stamp) { db ->
+                LocalSearch(stamp.identity).lastSyncedAtMillis(db)
+            }
+        },
+        persistBatchedMetadata = { stamp, sourceBatches ->
+            val handle = storageHandleFor(stamp.identity)
+            persistMultiSourceSummariesBestEffort(handle.cacheManager, stamp, sourceBatches, clockMillis())
+        },
     )
 
     private class QuerySession(
@@ -244,6 +300,39 @@ class DefaultMailRepository(
             val pager = session.pager ?: return@withLock
             session.flow.value = pager.retryFailed()
         }
+    }
+
+    override suspend fun readAllCachedPage(
+        query: ListQuery,
+        limit: Int,
+        offset: Int,
+    ): MailWindow {
+        require(limit >= 0) { "limit must be non-negative" }
+        require(offset >= 0) { "offset must be non-negative" }
+        val stamp = currentStamp()
+        if (limit == 0) {
+            return MailWindow(
+                items = emptyList(),
+                failedSources = emptySet(),
+                endReached = true,
+                orderingComplete = true,
+            )
+        }
+        val fetchLimit = if (limit == Int.MAX_VALUE) Int.MAX_VALUE else limit + 1
+        val fetched = readAllCachedWindow(stamp, query, fetchLimit, offset)
+        val hasMore = limit < Int.MAX_VALUE && fetched.size > limit
+        val items = if (hasMore) fetched.take(limit) else fetched
+        return MailWindow(
+            items = items,
+            failedSources = emptySet(),
+            endReached = !hasMore,
+            orderingComplete = true,
+        )
+    }
+
+    override suspend fun lastSyncedAtMillis(): Long? {
+        val stamp = currentStamp()
+        return readLastSyncedAtMillis(stamp)
     }
 
     override suspend fun fetchMime(key: MailKey, priority: FetchPriority): FetchedMime {
@@ -328,8 +417,48 @@ class DefaultMailRepository(
     private suspend fun refreshMergedSources(session: QuerySession, stamp: SessionStamp) {
         // Resolve sources first; failure leaves previous pager and window untouched.
         val resolvedSources = resolveSourceIds(stamp, session.query)
-        val freshPager = buildPager(stamp.identity, resolvedSources)
-        freshPager.refresh()
+        val pendingRefreshLock = Any()
+        val pendingRefreshPages = LinkedHashMap<String, List<MailSummary>>()
+        val bufferingRefresh = AtomicBoolean(true)
+        val freshPager = buildPager(
+            expectedIdentity = stamp.identity,
+            sourceIds = resolvedSources,
+            onPageLoaded = { activeStamp, sourceId, items ->
+                val buffered = if (bufferingRefresh.get()) {
+                    synchronized(pendingRefreshLock) {
+                        if (bufferingRefresh.get()) {
+                            if (items.isNotEmpty()) {
+                                pendingRefreshPages[sourceId] = items
+                            }
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                } else {
+                    false
+                }
+                if (!buffered) {
+                    persistMetadata(activeStamp, sourceId, items)
+                }
+            },
+        )
+        try {
+            freshPager.refresh()
+        } finally {
+            synchronized(pendingRefreshLock) {
+                bufferingRefresh.set(false)
+            }
+        }
+        val collected = synchronized(pendingRefreshLock) {
+            resolvedSources.distinct().mapNotNull { sourceId ->
+                pendingRefreshPages[sourceId]?.takeIf { it.isNotEmpty() }?.let { sourceId to it }
+            }.also { pendingRefreshPages.clear() }
+        }
+        if (collected.isNotEmpty()) {
+            val persistStamp = requireMatchingCurrentStamp(stamp.identity)
+            persistBatchedMetadata(persistStamp, collected)
+        }
         val refreshedWindow = freshPager.next(pageSize)
         session.pager = freshPager
         session.flow.value = refreshedWindow
@@ -349,11 +478,17 @@ class DefaultMailRepository(
         return sources.map { it.id }
     }
 
-    private fun buildPager(expectedIdentity: IdentityKey, sourceIds: List<String>): MergedSourcePager =
+    private fun buildPager(
+        expectedIdentity: IdentityKey,
+        sourceIds: List<String>,
+        onPageLoaded: suspend (SessionStamp, String, List<MailSummary>) -> Unit = { activeStamp, sourceId, items ->
+            persistMetadata(activeStamp, sourceId, items)
+        },
+    ): MergedSourcePager =
         MergedSourcePager(sourceIds, pageSize = pageSize) { sourceId, page, limit ->
             val activeStamp = requireMatchingCurrentStamp(expectedIdentity)
             val result = api.page(activeStamp, sourceId, page, limit)
-            persistMetadata(activeStamp, sourceId, result.items)
+            onPageLoaded(activeStamp, sourceId, result.items)
             result
         }
 
@@ -776,23 +911,51 @@ internal suspend fun persistMailSummariesBestEffort(
     nowMillis: Long,
 ) {
     if (items.isEmpty()) return
+    persistMultiSourceSummariesBestEffort(
+        cacheManager = cacheManager,
+        stamp = stamp,
+        sourceBatches = listOf(queriedSourceId to items),
+        nowMillis = nowMillis,
+    )
+}
+
+internal suspend fun persistMultiSourceSummariesBestEffort(
+    cacheManager: CacheManager,
+    stamp: SessionStamp,
+    sourceBatches: List<Pair<String?, List<MailSummary>>>,
+    nowMillis: Long,
+) {
+    val deduped = LinkedHashMap<String, MailSummary>()
+    val sourcesByMailId = LinkedHashMap<String, LinkedHashSet<String>>()
+    for ((queriedSourceId, items) in sourceBatches) {
+        for (item in items) {
+            val mailId = item.key.id
+            val prev = deduped[mailId]
+            deduped[mailId] = if (prev == null) item else mergeMetadata(prev, item)
+            val links = sourcesByMailId.getOrPut(mailId) { LinkedHashSet() }
+            links += item.sourceId
+            if (queriedSourceId != null) {
+                links += queriedSourceId
+            }
+        }
+    }
+    if (deduped.isEmpty()) return
     try {
         val ticket = cacheManager.ticket(stamp, FetchPriority.FOREGROUND)
-        // Deduplicate within the incoming payload by server ID before chunked persistence.
-        val deduped = LinkedHashMap<String, MailSummary>()
-        for (item in items) {
-            val prev = deduped[item.key.id]
-            deduped[item.key.id] = if (prev == null) item else mergeMetadata(prev, item)
-        }
         val batches = deduped.values.toList().chunked(BudgetedDatabaseWriter.MAX_METADATA_BATCH_ROWS)
         for (batch in batches) {
             val ids = batch.map { it.key.id }
             val extraReadyPages = estimateReadySearchGrowthPages(cacheManager, stamp, ids)
-            val growthPages = maxOf(4, batch.size * 2) + extraReadyPages
+            val totalLinks = batch.sumOf { summary ->
+                maxOf(1, sourcesByMailId[summary.key.id]?.size ?: 1)
+            }
+            val extraLinks = maxOf(0, totalLinks - batch.size * 2)
+            val extraLinkPages = (extraLinks + 15) / 16
+            val growthPages = maxOf(4, batch.size * 2) + extraReadyPages + extraLinkPages
             cacheManager.writeMetadata(ticket, growthPages = growthPages) { db ->
                 val existingById = db.mailDao().findByIds(ids).associateBy { it.id }
                 val entities = ArrayList<MailEntity>(batch.size)
-                val sourceLinks = ArrayList<MailSourceEntity>(batch.size * 2)
+                val sourceLinks = ArrayList<MailSourceEntity>(maxOf(batch.size * 2, totalLinks))
                 for (summary in batch) {
                     val existing = existingById[summary.key.id]
                     val merged = if (existing != null) {
@@ -809,9 +972,11 @@ internal suspend fun persistMailSummariesBestEffort(
                     )
                     validateMailRowBounds(entity)
                     entities += entity
-                    sourceLinks += MailSourceEntity(mailId = merged.key.id, sourceId = merged.sourceId)
-                    if (queriedSourceId != null && queriedSourceId != merged.sourceId) {
-                        sourceLinks += MailSourceEntity(mailId = merged.key.id, sourceId = queriedSourceId)
+                    val linkedSources = LinkedHashSet<String>()
+                    linkedSources += merged.sourceId
+                    sourcesByMailId[merged.key.id]?.let { linkedSources.addAll(it) }
+                    for (sourceId in linkedSources) {
+                        sourceLinks += MailSourceEntity(mailId = merged.key.id, sourceId = sourceId)
                     }
                 }
                 db.mailDao().upsertAll(entities)

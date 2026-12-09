@@ -84,6 +84,9 @@ interface SourceDao {
     @Query("SELECT * FROM source ORDER BY name ASC, id ASC")
     suspend fun getAll(): List<SourceEntity>
 
+    @Query("SELECT MAX(updatedAtMillis) FROM source")
+    suspend fun maxUpdatedAtMillis(): Long?
+
     @Query("DELETE FROM source")
     suspend fun deleteAll()
 }

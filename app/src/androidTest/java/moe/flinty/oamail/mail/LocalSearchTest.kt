@@ -17,6 +17,7 @@ import moe.flinty.oamail.cache.DatabaseFactory
 import moe.flinty.oamail.cache.DefaultCacheManager
 import moe.flinty.oamail.cache.MailEntity
 import moe.flinty.oamail.cache.MailSourceEntity
+import moe.flinty.oamail.cache.SourceEntity
 import moe.flinty.oamail.connection.CredentialVault
 import moe.flinty.oamail.connection.SessionRuntime
 import moe.flinty.oamail.core.AttachmentPresence
@@ -27,7 +28,9 @@ import moe.flinty.oamail.core.SessionStamp
 import moe.flinty.oamail.state.UserStateDatabase
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -387,6 +390,178 @@ class LocalSearchTest {
         val cachedFlow = mailRepo.list(ListQuery(cachedOnly = true))
         mailRepo.loadNext()
         assertEquals(listOf("m-ready"), cachedFlow.first().items.map { it.key.id })
+    }
+
+    @Test
+    fun listAllCachedIncludesMetadataOnlyWhileCachedOnlyRemainsReadyOnly() = runBlocking<Unit> {
+        val localSearch = LocalSearch(identity)
+        val noNetworkApi = object : OpenArchiverApi {
+            override suspend fun sources(stamp: SessionStamp) = error("no network")
+            override suspend fun page(stamp: SessionStamp, sourceId: String, page: Int, limit: Int) = error("no network")
+            override suspend fun search(stamp: SessionStamp, query: SearchQuery) = error("no network")
+            override suspend fun facets(stamp: SessionStamp, field: String, query: String) = error("no network")
+        }
+        val mailRepo = DefaultMailRepository(
+            api = noNetworkApi,
+            currentStamp = { stamp },
+            cacheManagerFor = { cacheManager },
+        )
+
+        // Before mail_cache.db even exists, readAllCachedPage returns empty and lastSyncedAtMillis is null.
+        assertNull(mailRepo.lastSyncedAtMillis())
+        val emptyPage = mailRepo.readAllCachedPage(ListQuery(), limit = 20, offset = 0)
+        assertTrue(emptyPage.items.isEmpty())
+        assertTrue(emptyPage.endReached)
+
+        insertMails(
+            entity(
+                id = "m-meta-newest",
+                sourceId = sourceB,
+                subject = "Meta Newest",
+                senderAddress = "bob@example.test",
+                recipients = listOf("reader@example.test"),
+                sentAt = Instant.parse("2026-12-08T14:00:00Z"),
+                bodyState = CacheBodyState.METADATA_ONLY,
+            ),
+            entity(
+                id = "m-ready-mid",
+                sourceId = sourceA,
+                extraSources = listOf(sourceB),
+                subject = "Ready Mid",
+                senderAddress = "alice@example.test",
+                recipients = listOf("notreader@example.test"),
+                sentAt = Instant.parse("2026-12-08T13:00:00Z"),
+                bodyState = CacheBodyState.READY,
+            ),
+            entity(
+                id = "m-meta-old",
+                sourceId = sourceA,
+                subject = "Meta Old",
+                senderAddress = "reader@example.test",
+                recipients = listOf("other@example.test"),
+                sentAt = Instant.parse("2026-12-08T12:00:00Z"),
+                bodyState = CacheBodyState.METADATA_ONLY,
+            ),
+            entity(
+                id = "m-ready-null-date",
+                sourceId = sourceA,
+                subject = "Ready Null Date",
+                senderAddress = "other@example.test",
+                recipients = listOf("notreader@example.test"),
+                sentAt = null,
+                bodyState = CacheBodyState.READY,
+            ),
+        )
+
+        // Empty source table yields null lastSyncedAtMillis.
+        cacheManager.readExistingCache(stamp) { db ->
+            assertNull(localSearch.lastSyncedAtMillis(db))
+        }
+        assertNull(mailRepo.lastSyncedAtMillis())
+
+        // Insert sources with updatedAtMillis and verify MAX(updatedAtMillis).
+        val ticket = cacheManager.ticket(stamp, FetchPriority.FOREGROUND)
+        cacheManager.writeMetadata(ticket, growthPages = 4) { db ->
+            db.sourceDao().upsertAll(
+                listOf(
+                    SourceEntity(id = sourceA, name = "Source A", updatedAtMillis = 1_700_000_001_000L),
+                    SourceEntity(id = sourceB, name = "Source B", updatedAtMillis = 1_700_000_005_000L),
+                ),
+            )
+        }
+
+        cacheManager.readExistingCache(stamp) { db ->
+            assertEquals(1_700_000_005_000L, localSearch.lastSyncedAtMillis(db))
+
+            // listAllCached returns READY + METADATA_ONLY newest-first with NULLS LAST.
+            val all = localSearch.listAllCached(db, ListQuery(), limit = 20, offset = 0)
+            assertEquals(
+                listOf("m-meta-newest", "m-ready-mid", "m-meta-old", "m-ready-null-date"),
+                all.map { it.key.id },
+            )
+
+            // listAllCached honors sourceIds filter (including mail_source join).
+            val bySourceB = localSearch.listAllCached(
+                db,
+                ListQuery(sourceIds = setOf(sourceB)),
+                limit = 20,
+                offset = 0,
+            )
+            assertEquals(listOf("m-meta-newest", "m-ready-mid"), bySourceB.map { it.key.id })
+
+            // listAllCached honors exact mailbox filter across sender and recipients.
+            val byMailbox = localSearch.listAllCached(
+                db,
+                ListQuery(mailbox = "reader@example.test"),
+                limit = 20,
+                offset = 0,
+            )
+            assertEquals(listOf("m-meta-newest", "m-meta-old"), byMailbox.map { it.key.id })
+
+            // listCached remains strictly READY-only.
+            val readyOnly = localSearch.listCached(db, ListQuery(), limit = 20, offset = 0)
+            assertEquals(listOf("m-ready-mid", "m-ready-null-date"), readyOnly.map { it.key.id })
+        }
+
+        assertEquals(1_700_000_005_000L, mailRepo.lastSyncedAtMillis())
+
+        // MailRepository.readAllCachedPage paginates READY + METADATA_ONLY.
+        val page1 = mailRepo.readAllCachedPage(ListQuery(), limit = 2, offset = 0)
+        assertEquals(listOf("m-meta-newest", "m-ready-mid"), page1.items.map { it.key.id })
+        assertFalse(page1.endReached)
+        val page2 = mailRepo.readAllCachedPage(ListQuery(), limit = 2, offset = 2)
+        assertEquals(listOf("m-meta-old", "m-ready-null-date"), page2.items.map { it.key.id })
+        assertTrue(page2.endReached)
+
+        // MailRepository.list(ListQuery(cachedOnly = true)) remains strictly READY-only.
+        val cachedOnlyFlow = mailRepo.list(ListQuery(cachedOnly = true))
+        mailRepo.loadNext()
+        assertEquals(listOf("m-ready-mid", "m-ready-null-date"), cachedOnlyFlow.first().items.map { it.key.id })
+
+        // Batched multi-source refresh persists per-source MailSourceEntity links and updates lastSyncedAtMillis.
+        val multiSourceApi = object : OpenArchiverApi {
+            override suspend fun sources(stamp: SessionStamp): List<SourceSummary> = listOf(
+                SourceSummary(sourceA, "Source A"),
+                SourceSummary(sourceB, "Source B"),
+            )
+
+            override suspend fun page(stamp: SessionStamp, sourceId: String, page: Int, limit: Int): ArchivePage =
+                if (page == 1) {
+                    val shared = MailSummary(
+                        key = MailKey(identity, "m-shared"),
+                        sourceId = sourceA,
+                        subject = "Shared Across Sources",
+                        senderAddress = "shared@example.test",
+                        senderName = "Shared",
+                        recipients = listOf("reader@example.test"),
+                        sentAt = Instant.parse("2026-12-08T15:00:00Z"),
+                        archivedAt = Instant.parse("2026-12-08T15:01:00Z"),
+                        sizeBytes = 512L,
+                        storagePath = "2026/m-shared.eml",
+                        attachments = AttachmentPresence.NO,
+                        completeness = MetadataCompleteness.LIST,
+                    )
+                    ArchivePage(listOf(shared), total = 1L, page = 1, limit = limit)
+                } else {
+                    ArchivePage(emptyList(), total = 1L, page = page, limit = limit)
+                }
+
+            override suspend fun search(stamp: SessionStamp, query: SearchQuery) = error("unused")
+            override suspend fun facets(stamp: SessionStamp, field: String, query: String) = emptyList<String>()
+        }
+        val syncRepo = DefaultMailRepository(
+            api = multiSourceApi,
+            currentStamp = { stamp },
+            cacheManagerFor = { cacheManager },
+            clockMillis = { 1_700_000_009_000L },
+        )
+        syncRepo.list(ListQuery())
+        syncRepo.refresh()
+        assertEquals(1_700_000_009_000L, syncRepo.lastSyncedAtMillis())
+        cacheManager.readExistingCache(stamp) { db ->
+            val linkedSources = db.mailSourceDao().findSourcesForMail("m-shared")
+            assertEquals(listOf(sourceA, sourceB).sorted(), linkedSources)
+        }
     }
 
     private suspend fun insertMails(vararg entries: Pair<MailEntity, List<MailSourceEntity>>) {
