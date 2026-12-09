@@ -1,0 +1,981 @@
+package moe.flinty.oamail.ui
+
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.ViewModelStore
+import java.time.Instant
+import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.test.setMain
+import kotlinx.coroutines.withContext
+import moe.flinty.oamail.core.AppFailure
+import moe.flinty.oamail.core.AppFailureException
+import moe.flinty.oamail.core.AttachmentPresence
+import moe.flinty.oamail.core.FetchPriority
+import moe.flinty.oamail.core.IdentityKey
+import moe.flinty.oamail.core.MailKey
+import moe.flinty.oamail.core.ReadStatus
+import moe.flinty.oamail.core.SessionStamp
+import moe.flinty.oamail.mail.FetchedMime
+import moe.flinty.oamail.mail.ListQuery
+import moe.flinty.oamail.mail.MailRepository
+import moe.flinty.oamail.mail.MailSummary
+import moe.flinty.oamail.mail.MailWindow
+import moe.flinty.oamail.mail.MetadataCompleteness
+import moe.flinty.oamail.mail.SearchPage
+import moe.flinty.oamail.mail.SearchQuery
+import moe.flinty.oamail.mail.SearchRepository
+import moe.flinty.oamail.mail.SearchResult
+import moe.flinty.oamail.mail.SearchScope
+import moe.flinty.oamail.mail.SourceSummary
+import moe.flinty.oamail.prefetch.NetworkEligibilityProvider
+import moe.flinty.oamail.prefetch.NetworkSnapshot
+import moe.flinty.oamail.prefetch.PrefetchScheduler
+import moe.flinty.oamail.prefetch.TriggerReason
+import moe.flinty.oamail.state.ReadFacts
+import moe.flinty.oamail.state.ReadStateStore
+import moe.flinty.oamail.state.SettingsSnapshot
+import moe.flinty.oamail.state.UndoReadToken
+import moe.flinty.oamail.ui.mail.MailListViewModel
+import moe.flinty.oamail.ui.mail.MailSearchViewModel
+import moe.flinty.oamail.ui.mail.MailSyncStatus
+import moe.flinty.oamail.ui.mail.QuickSearchFallbackReason
+import moe.flinty.oamail.ui.mail.SearchForm
+import moe.flinty.oamail.ui.mail.SyncTriggerSource
+import moe.flinty.oamail.ui.mail.isEligibleForNetworkAutoRetry
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+
+@OptIn(ExperimentalCoroutinesApi::class)
+class MailListViewModelTest {
+    private val testDispatcher = StandardTestDispatcher()
+    private val viewModelStore = ViewModelStore()
+    private val identity = IdentityKey("https://archive.example/api/v1/", "user-1")
+    private var vmCounter = 0
+
+    @Before
+    fun setUp() {
+        Dispatchers.setMain(testDispatcher)
+    }
+
+    @After
+    fun tearDown() {
+        viewModelStore.clear()
+        Dispatchers.resetMain()
+    }
+
+    private fun createMailListVm(
+        mailRepository: FakeUnitMailRepository,
+        readStateStore: ReadStateStore = NoOpReadStateStore(),
+        prefetchScheduler: RecordingPrefetchScheduler = RecordingPrefetchScheduler(),
+        stampProvider: () -> SessionStamp? = { SessionStamp(identity, 1L) },
+        loadPreviews: suspend (List<String>) -> Map<String, String> = { emptyMap() },
+        searchRepository: SearchRepository? = null,
+        networkEligibilityProvider: NetworkEligibilityProvider? = null,
+        sessionFlow: MutableStateFlow<SessionStamp?>? = null,
+        sharedOnlineDenied: MutableStateFlow<Boolean> = MutableStateFlow(false),
+        clockMillis: () -> Long = { 1_700_000_100_000L },
+        recentSyncDurationMillis: Long = 2_500L,
+        networkRetryDebounceMillis: Long = 800L,
+    ): MailListViewModel {
+        val factory = object : ViewModelProvider.Factory {
+            @Suppress("UNCHECKED_CAST")
+            override fun <T : ViewModel> create(modelClass: Class<T>): T = MailListViewModel(
+                mailRepository = mailRepository,
+                readStateStore = readStateStore,
+                prefetchScheduler = prefetchScheduler,
+                currentStamp = stampProvider,
+                loadPreviews = loadPreviews,
+                searchRepository = searchRepository,
+                networkEligibilityProvider = networkEligibilityProvider,
+                sessionFlow = sessionFlow,
+                sharedOnlineDenied = sharedOnlineDenied,
+                clockMillis = clockMillis,
+                recentSyncDurationMillis = recentSyncDurationMillis,
+                networkRetryDebounceMillis = networkRetryDebounceMillis,
+            ) as T
+        }
+        return ViewModelProvider.create(viewModelStore, factory)["mail-list-${++vmCounter}", MailListViewModel::class.java]
+    }
+
+    private fun createSearchVm(
+        searchRepository: SearchRepository,
+        readStateStore: ReadStateStore? = NoOpReadStateStore(),
+        loadSources: suspend () -> List<SourceSummary> = { emptyList() },
+        initialForm: SearchForm = SearchForm(),
+        sharedOnlineDenied: MutableStateFlow<Boolean>? = null,
+    ): MailSearchViewModel {
+        val factory = object : ViewModelProvider.Factory {
+            @Suppress("UNCHECKED_CAST")
+            override fun <T : ViewModel> create(modelClass: Class<T>): T = MailSearchViewModel(
+                searchRepository = searchRepository,
+                readStateStore = readStateStore,
+                loadSources = loadSources,
+                initialForm = initialForm,
+                sharedOnlineDenied = sharedOnlineDenied,
+            ) as T
+        }
+        return ViewModelProvider.create(viewModelStore, factory)["mail-search-${++vmCounter}", MailSearchViewModel::class.java]
+    }
+
+    private fun mail(
+        id: String,
+        sourceId: String = "11111111-2222-3333-4444-555555555555",
+        subject: String = "Subject $id",
+        sentSeconds: Long = 1_700_000_000L,
+    ): MailSummary = MailSummary(
+        key = MailKey(identity, id),
+        sourceId = sourceId,
+        subject = subject,
+        senderAddress = "alice@mail.example",
+        senderName = "Alice",
+        recipients = listOf("me@mail.example"),
+        sentAt = Instant.ofEpochSecond(sentSeconds),
+        archivedAt = Instant.ofEpochSecond(sentSeconds),
+        sizeBytes = 1_024L,
+        storagePath = null,
+        attachments = AttachmentPresence.NO,
+        completeness = MetadataCompleteness.LIST,
+    )
+
+    @Test
+    fun coldStartRendersAllCachedRowsImmediatelyBeforeSlowRemoteSyncAndDecaysRecentBadgeAfter2500ms() = runTest(testDispatcher) {
+        val gate = CompletableDeferred<Unit>()
+        val cached = listOf(mail("cached-ready", sentSeconds = 200), mail("cached-meta", sentSeconds = 100))
+        val remote = listOf(mail("remote-new", sentSeconds = 300), mail("cached-ready", sentSeconds = 200))
+        val persistedSyncAt = 1_700_000_005_000L
+        var nowMillis = 1_700_000_100_000L
+
+        val repo = FakeUnitMailRepository(
+            cachedItems = cached,
+            onlineItems = remote,
+            persistedLastSyncedAtMillis = persistedSyncAt,
+            refreshGate = gate,
+        )
+        val prefetch = RecordingPrefetchScheduler()
+
+        val vm = createMailListVm(
+            mailRepository = repo,
+            prefetchScheduler = prefetch,
+            clockMillis = { nowMillis },
+        )
+
+        // Advance current work without completing remote sync gate.
+        runCurrent()
+
+        val duringSync = vm.state.value
+        assertTrue("Cached rows must mark list initialized immediately", duringSync.initialized)
+        assertEquals(listOf("cached-ready", "cached-meta"), duringSync.items.map { it.key.id })
+        assertEquals(
+            MailSyncStatus.Syncing(SyncTriggerSource.AUTO, lastSyncedAtMillis = persistedSyncAt),
+            duringSync.syncStatus,
+        )
+        assertFalse("Silent cold-start sync with cached rows must not spin pull-to-refresh", duringSync.loading)
+
+        // Complete remote sync and verify Synced(recent = true).
+        gate.complete(Unit)
+        runCurrent()
+
+        val afterSync = vm.state.value
+        assertEquals(listOf("remote-new", "cached-ready"), afterSync.items.map { it.key.id })
+        assertEquals(
+            MailSyncStatus.Synced(syncedAtMillis = nowMillis, recent = true),
+            afterSync.syncStatus,
+        )
+        assertTrue("Auto cold-start sync must not trigger manual prefetch", prefetch.triggers.isEmpty())
+
+        // Still recent just before 2,500ms.
+        advanceTimeBy(2_499L)
+        runCurrent()
+        assertEquals(
+            MailSyncStatus.Synced(syncedAtMillis = nowMillis, recent = true),
+            vm.state.value.syncStatus,
+        )
+
+        // Decays to recent = false at 2,500ms.
+        advanceTimeBy(1L)
+        runCurrent()
+        assertEquals(
+            MailSyncStatus.Synced(syncedAtMillis = nowMillis, recent = false),
+            vm.state.value.syncStatus,
+        )
+    }
+
+    @Test
+    fun emptyCacheFirstConnectStaysUninitializedUntilSyncCompletesOrFails() = runTest(testDispatcher) {
+        val gate = CompletableDeferred<Unit>()
+        val repo = FakeUnitMailRepository(
+            cachedItems = emptyList(),
+            onlineItems = listOf(mail("first-remote")),
+            persistedLastSyncedAtMillis = null,
+            refreshGate = gate,
+        )
+        val vm = createMailListVm(mailRepository = repo)
+        runCurrent()
+
+        assertFalse("Empty cache must stay uninitialized while first sync is in flight", vm.state.value.initialized)
+        assertTrue(vm.state.value.items.isEmpty())
+        assertTrue(vm.state.value.loading)
+
+        gate.complete(Unit)
+        runCurrent()
+
+        assertTrue(vm.state.value.initialized)
+        assertFalse(vm.state.value.loading)
+        assertEquals(listOf("first-remote"), vm.state.value.items.map { it.key.id })
+        assertTrue(vm.state.value.syncStatus is MailSyncStatus.Synced)
+
+        // Empty cache + immediate failure settles initialized = true with Offline status.
+        val failingRepo = FakeUnitMailRepository(
+            cachedItems = emptyList(),
+            refreshFailure = AppFailure.Network,
+        )
+        val failingVm = createMailListVm(mailRepository = failingRepo)
+        runCurrent()
+
+        assertTrue(failingVm.state.value.initialized)
+        assertFalse(failingVm.state.value.loading)
+        assertTrue(failingVm.state.value.items.isEmpty())
+        assertTrue(failingVm.state.value.offline)
+        assertEquals(MailSyncStatus.Offline(lastSyncedAtMillis = null), failingVm.state.value.syncStatus)
+    }
+
+    @Test
+    fun offlineColdStartShowsAllCachedRowsAndPaginatesWithoutClearing() = runTest(testDispatcher) {
+        val cached = (1..65).map { idx -> mail("c-$idx", sentSeconds = 1_700_000_000L - idx) }
+        val lastSync = 1_700_000_005_000L
+        val repo = FakeUnitMailRepository(
+            cachedItems = cached,
+            persistedLastSyncedAtMillis = lastSync,
+            refreshFailure = AppFailure.Network,
+        )
+        val vm = createMailListVm(mailRepository = repo)
+        runCurrent()
+
+        val afterInit = vm.state.value
+        assertTrue(afterInit.initialized)
+        assertTrue(afterInit.offline)
+        assertEquals(50, afterInit.items.size)
+        assertFalse(afterInit.endReached)
+        assertEquals(MailSyncStatus.Offline(lastSyncedAtMillis = lastSync), afterInit.syncStatus)
+        assertEquals(listOf(0 to 50), repo.readAllCachedCalls)
+
+        // Paginate offline: must read page 2 from readAllCachedPage(offset = 50), NEVER online loadNext().
+        vm.loadNext()
+        runCurrent()
+
+        val afterPage2 = vm.state.value
+        assertEquals(65, afterPage2.items.size)
+        assertTrue(afterPage2.endReached)
+        assertEquals(listOf(0 to 50, 50 to 50), repo.readAllCachedCalls)
+        assertEquals(0, repo.loadNextCalls.get())
+    }
+
+    @Test
+    fun allNonNetworkErrorsPreserveCachedListAndMapToExpectedSyncStatus() = runTest(testDispatcher) {
+        val cached = listOf(mail("cached-1"), mail("cached-2"))
+        val lastSync = 1_700_000_001_000L
+        val failures = listOf(
+            AppFailure.Server to true,
+            AppFailure.Gateway to true,
+            AppFailure.RateLimited(null) to true,
+            AppFailure.ServerTls to false,
+            AppFailure.ClientTlsUncertain to false,
+            AppFailure.Authentication to false,
+            AppFailure.CapabilityDenied to false,
+        )
+
+        for ((failure, expectedRetryEligible) in failures) {
+            val repo = FakeUnitMailRepository(
+                cachedItems = cached,
+                persistedLastSyncedAtMillis = lastSync,
+                refreshFailure = failure,
+            )
+            val vm = createMailListVm(mailRepository = repo)
+            runCurrent()
+
+            val state = vm.state.value
+            assertEquals("Cached items must never be cleared on $failure", listOf("cached-1", "cached-2"), state.items.map { it.key.id })
+            assertTrue(state.initialized)
+            assertFalse(state.loading)
+
+            val status = state.syncStatus
+            assertEquals("lastSyncedAtMillis must be preserved on $failure", lastSync, status.lastSyncedAtMillis)
+            if (failure == AppFailure.Authentication) {
+                assertEquals(MailSyncStatus.AuthRequired(lastSync), status)
+            } else {
+                assertTrue("Expected MailSyncStatus.Error for $failure, was $status", status is MailSyncStatus.Error)
+                assertEquals(failure, (status as MailSyncStatus.Error).error.failure)
+            }
+            assertEquals(
+                "Auto-retry eligibility mismatch for $failure",
+                expectedRetryEligible,
+                status.isEligibleForNetworkAutoRetry(),
+            )
+        }
+
+        // Verify non-retryable helper statuses explicitly.
+        assertFalse(MailSyncStatus.Syncing(SyncTriggerSource.AUTO, null).isEligibleForNetworkAutoRetry())
+        assertFalse(MailSyncStatus.Synced(1L, recent = false).isEligibleForNetworkAutoRetry())
+        assertFalse(MailSyncStatus.Error(AppFailureException(AppFailure.Redirect).toUiError(), null).isEligibleForNetworkAutoRetry())
+        assertFalse(MailSyncStatus.Error(AppFailureException(AppFailure.KeyUnavailable).toUiError(), null).isEligibleForNetworkAutoRetry())
+        assertTrue(MailSyncStatus.Offline(null).isEligibleForNetworkAutoRetry())
+        assertTrue(MailSyncStatus.PartialFailure(1, null).isEligibleForNetworkAutoRetry())
+    }
+
+    @Test
+    fun partialFailureRetryUsesRetryFailedNotFullRefreshAndAutoRecoversOnConnectedEdge() = runTest(testDispatcher) {
+        val persistedSync = 1_700_000_000_000L
+        var nowMillis = 1_700_000_050_000L
+        val network = FakeUnitNetworkProvider(
+            NetworkSnapshot(connected = false, validated = false, wifi = false, metered = true),
+        )
+        val repo = FakeUnitMailRepository(
+            onlineItems = listOf(mail("m1")),
+            failedSources = setOf("src-2"),
+            persistedLastSyncedAtMillis = persistedSync,
+        )
+        val prefetch = RecordingPrefetchScheduler()
+
+        val vm = createMailListVm(
+            mailRepository = repo,
+            prefetchScheduler = prefetch,
+            networkEligibilityProvider = network,
+            clockMillis = { nowMillis },
+        )
+        runCurrent()
+
+        assertEquals(1, repo.refreshCalls.get())
+        assertEquals(0, repo.retryFailedCalls.get())
+        assertEquals(
+            MailSyncStatus.PartialFailure(failedCount = 1, lastSyncedAtMillis = persistedSync),
+            vm.state.value.syncStatus,
+        )
+        assertEquals(setOf("src-2"), vm.state.value.partialSources)
+
+        // Manual retryFailedSources must invoke retryFailed(), NOT refresh().
+        repo.failedSources = emptySet()
+        repo.onlineItems = listOf(mail("m1"), mail("m2"))
+        vm.retryFailedSources()
+        runCurrent()
+
+        assertEquals(1, repo.refreshCalls.get())
+        assertEquals(1, repo.retryFailedCalls.get())
+        assertEquals(MailSyncStatus.Synced(nowMillis, recent = true), vm.state.value.syncStatus)
+        assertEquals(listOf("m1", "m2"), vm.state.value.items.map { it.key.id })
+        assertTrue(prefetch.triggers.isEmpty())
+
+        // Re-enter PartialFailure via refresh, then verify network connected rising edge uses retryFailed().
+        repo.failedSources = setOf("src-2")
+        vm.refresh()
+        runCurrent()
+        assertEquals(2, repo.refreshCalls.get())
+        assertTrue(vm.state.value.syncStatus is MailSyncStatus.PartialFailure)
+        assertEquals(listOf(TriggerReason.MANUAL_REFRESH), prefetch.triggers)
+
+        repo.failedSources = emptySet()
+        nowMillis += 10_000L
+        network.state.value = NetworkSnapshot(connected = true, validated = false, wifi = true, metered = false)
+        advanceTimeBy(800L)
+        runCurrent()
+
+        assertEquals("Network recovery from PartialFailure must NOT call full refresh()", 2, repo.refreshCalls.get())
+        assertEquals("Network recovery from PartialFailure must call retryFailed()", 2, repo.retryFailedCalls.get())
+        assertEquals(MailSyncStatus.Synced(nowMillis, recent = true), vm.state.value.syncStatus)
+        assertEquals(
+            "Network recovery must never trigger PrefetchScheduler",
+            listOf(TriggerReason.MANUAL_REFRESH),
+            prefetch.triggers,
+        )
+    }
+
+    @Test
+    fun authRequiredNeverAutoRetriesOnNetworkRecoveryButRecoversOnSessionEpochRotation() = runTest(testDispatcher) {
+        val cached = listOf(mail("cached-1"))
+        val network = FakeUnitNetworkProvider(
+            NetworkSnapshot(connected = false, validated = false, wifi = false, metered = true),
+        )
+        val sessionFlow = MutableStateFlow<SessionStamp?>(SessionStamp(identity, epoch = 1L))
+        val sharedOnlineDenied = MutableStateFlow(true)
+        var nowMillis = 1_700_000_200_000L
+        val repo = FakeUnitMailRepository(
+            cachedItems = cached,
+            onlineItems = listOf(mail("fresh-after-rotation")),
+            persistedLastSyncedAtMillis = 1_700_000_000_000L,
+            refreshFailure = AppFailure.Authentication,
+        )
+        val prefetch = RecordingPrefetchScheduler()
+
+        val vm = createMailListVm(
+            mailRepository = repo,
+            prefetchScheduler = prefetch,
+            networkEligibilityProvider = network,
+            sessionFlow = sessionFlow,
+            sharedOnlineDenied = sharedOnlineDenied,
+            clockMillis = { nowMillis },
+        )
+        runCurrent()
+
+        assertEquals(MailSyncStatus.AuthRequired(1_700_000_000_000L), vm.state.value.syncStatus)
+        assertEquals(listOf("cached-1"), vm.state.value.items.map { it.key.id })
+        assertTrue(vm.state.value.quickSearch.onlineDenied)
+        assertEquals(1, repo.refreshCalls.get())
+
+        // Network recovery must NEVER auto-retry AuthRequired.
+        network.state.value = NetworkSnapshot(connected = true, validated = true, wifi = true, metered = false)
+        advanceTimeBy(5_000L)
+        runCurrent()
+        assertEquals("AuthRequired must never auto-retry on network recovery", 1, repo.refreshCalls.get())
+        assertTrue(vm.state.value.syncStatus is MailSyncStatus.AuthRequired)
+
+        // Same-identity token rotation increments SessionStamp.epoch -> resets onlineDenied and auto-recovers.
+        repo.refreshFailure = null
+        sessionFlow.value = SessionStamp(identity, epoch = 2L)
+        runCurrent()
+
+        assertFalse("Epoch rotation must clear sharedOnlineDenied", sharedOnlineDenied.value)
+        assertFalse(vm.state.value.quickSearch.onlineDenied)
+        assertEquals(2, repo.refreshCalls.get())
+        assertEquals(MailSyncStatus.Synced(nowMillis, recent = true), vm.state.value.syncStatus)
+        assertEquals(listOf("fresh-after-rotation"), vm.state.value.items.map { it.key.id })
+        assertTrue("Epoch recovery must stay silent without manual prefetch", prefetch.triggers.isEmpty())
+    }
+
+    @Test
+    fun networkRecoveryUsesConnectedNotValidatedAndDebounces() = runTest(testDispatcher) {
+        val network = FakeUnitNetworkProvider(
+            NetworkSnapshot(connected = true, validated = true, wifi = true, metered = false),
+        )
+        val repo = FakeUnitMailRepository(
+            cachedItems = listOf(mail("cached-1")),
+            onlineItems = listOf(mail("online-1")),
+            refreshFailure = AppFailure.Network,
+        )
+        val prefetch = RecordingPrefetchScheduler()
+
+        val vm = createMailListVm(
+            mailRepository = repo,
+            prefetchScheduler = prefetch,
+            networkEligibilityProvider = network,
+        )
+        runCurrent()
+        advanceTimeBy(2_000L)
+        runCurrent()
+
+        // Initial connected = true emission must NOT cause a second sync.
+        assertEquals(1, repo.refreshCalls.get())
+        assertTrue(vm.state.value.syncStatus is MailSyncStatus.Offline)
+
+        // Drop to disconnected, then bounce connected = true (validated = false) for < 800ms -> cancelled!
+        network.state.value = NetworkSnapshot(connected = false, validated = false, wifi = false, metered = true)
+        runCurrent()
+        network.state.value = NetworkSnapshot(connected = true, validated = false, wifi = true, metered = false)
+        advanceTimeBy(400L)
+        runCurrent()
+        assertEquals("Must debounce for full 800ms", 1, repo.refreshCalls.get())
+
+        network.state.value = NetworkSnapshot(connected = false, validated = false, wifi = false, metered = true)
+        advanceTimeBy(2_000L)
+        runCurrent()
+        assertEquals("Disconnect during debounce window must cancel retry", 1, repo.refreshCalls.get())
+
+        // Stable connected = true with validated = false triggers after 800ms.
+        repo.refreshFailure = null
+        network.state.value = NetworkSnapshot(connected = true, validated = false, wifi = true, metered = false)
+        advanceTimeBy(799L)
+        runCurrent()
+        assertEquals(1, repo.refreshCalls.get())
+
+        advanceTimeBy(1L)
+        runCurrent()
+        assertEquals(2, repo.refreshCalls.get())
+        assertTrue(vm.state.value.syncStatus is MailSyncStatus.Synced)
+        assertEquals(listOf("online-1"), vm.state.value.items.map { it.key.id })
+        assertTrue(prefetch.triggers.isEmpty())
+    }
+
+    @Test
+    fun inlineQuickSearchNeverSearchesWhileTypingAndExplicitlyLabelsLocalFallback() = runTest(testDispatcher) {
+        val searchRepo = FakeUnitSearchRepository(
+            onlineItems = listOf(mail("online-hit")),
+            localItems = listOf(mail("local-hit")),
+        )
+        val sharedOnlineDenied = MutableStateFlow(false)
+        val repo = FakeUnitMailRepository(
+            onlineItems = listOf(mail("inbox-1")),
+        )
+        val vm = createMailListVm(
+            mailRepository = repo,
+            searchRepository = searchRepo,
+            sharedOnlineDenied = sharedOnlineDenied,
+        )
+        runCurrent()
+
+        // Typing must NEVER fire search requests.
+        vm.updateQuickSearchInput("inv")
+        vm.updateQuickSearchInput("invoice")
+        runCurrent()
+        assertEquals(0, searchRepo.calls.size)
+        assertFalse(vm.state.value.quickSearch.active)
+
+        // Blank submit fires 0 requests.
+        vm.updateQuickSearchInput("   ")
+        vm.submitQuickSearch()
+        runCurrent()
+        assertEquals(0, searchRepo.calls.size)
+        assertFalse(vm.state.value.quickSearch.active)
+
+        // Online submit succeeds with explicit ONLINE scope.
+        vm.updateQuickSearchInput("  invoice  ")
+        vm.submitQuickSearch()
+        runCurrent()
+        assertEquals(1, searchRepo.calls.size)
+        assertEquals("invoice", searchRepo.calls.last().first.keywords)
+        assertEquals(SearchScope.ONLINE, searchRepo.calls.last().second)
+        assertTrue(vm.state.value.quickSearch.active)
+        assertEquals(SearchScope.ONLINE, vm.state.value.quickSearch.scope)
+        assertNull(vm.state.value.quickSearch.fallbackReason)
+        assertEquals(listOf("online-hit"), vm.state.value.quickSearch.results.map { it.key.id })
+
+        // 5xx failure must NOT silently fall back to local cache.
+        searchRepo.onlineFailure = AppFailure.Server
+        vm.retryQuickSearch()
+        runCurrent()
+        assertEquals(SearchScope.ONLINE, vm.state.value.quickSearch.scope)
+        assertNull(vm.state.value.quickSearch.fallbackReason)
+        assertEquals(AppFailure.Server, vm.state.value.quickSearch.error?.failure)
+        assertTrue(searchRepo.calls.none { it.second == SearchScope.LOCAL_CACHE })
+
+        // 401 failure must NOT silently fall back to local cache.
+        searchRepo.onlineFailure = AppFailure.Authentication
+        vm.retryQuickSearch()
+        runCurrent()
+        assertEquals(SearchScope.ONLINE, vm.state.value.quickSearch.scope)
+        assertEquals(AppFailure.Authentication, vm.state.value.quickSearch.error?.failure)
+        assertTrue(searchRepo.calls.none { it.second == SearchScope.LOCAL_CACHE })
+
+        // User-selected switch to local cache sets USER_SELECTED.
+        vm.switchQuickSearchScope(SearchScope.LOCAL_CACHE)
+        runCurrent()
+        assertEquals(SearchScope.LOCAL_CACHE, vm.state.value.quickSearch.scope)
+        assertEquals(QuickSearchFallbackReason.USER_SELECTED, vm.state.value.quickSearch.fallbackReason)
+        assertEquals(listOf("local-hit"), vm.state.value.quickSearch.results.map { it.key.id })
+
+        // Online Network failure auto-falls back with explicit OFFLINE reason.
+        searchRepo.onlineFailure = AppFailure.Network
+        vm.submitQuickSearch()
+        runCurrent()
+        assertEquals(SearchScope.LOCAL_CACHE, vm.state.value.quickSearch.scope)
+        assertEquals(QuickSearchFallbackReason.OFFLINE, vm.state.value.quickSearch.fallbackReason)
+        assertEquals(listOf("local-hit"), vm.state.value.quickSearch.results.map { it.key.id })
+        assertNull(vm.state.value.quickSearch.error)
+
+        // Online 403 CapabilityDenied sets sharedOnlineDenied and auto-falls back with ONLINE_DENIED.
+        searchRepo.onlineFailure = AppFailure.CapabilityDenied
+        vm.submitQuickSearch()
+        runCurrent()
+        assertTrue(sharedOnlineDenied.value)
+        assertTrue(vm.state.value.quickSearch.onlineDenied)
+        assertEquals(SearchScope.LOCAL_CACHE, vm.state.value.quickSearch.scope)
+        assertEquals(QuickSearchFallbackReason.ONLINE_DENIED, vm.state.value.quickSearch.fallbackReason)
+
+        // Subsequent submit while onlineDenied goes directly to LOCAL_CACHE without hitting ONLINE.
+        val callsBeforeDeniedSubmit = searchRepo.calls.size
+        vm.updateQuickSearchInput("second")
+        vm.submitQuickSearch()
+        runCurrent()
+        val newCalls = searchRepo.calls.drop(callsBeforeDeniedSubmit)
+        assertEquals(1, newCalls.size)
+        assertEquals(SearchScope.LOCAL_CACHE, newCalls.single().second)
+        assertEquals(QuickSearchFallbackReason.ONLINE_DENIED, vm.state.value.quickSearch.fallbackReason)
+
+        // Blank submit while active exits search cleanly.
+        vm.updateQuickSearchInput("   ")
+        vm.submitQuickSearch()
+        runCurrent()
+        assertFalse(vm.state.value.quickSearch.active)
+
+        // Offline syncStatus submits straight to LOCAL_CACHE without attempting ONLINE.
+        sharedOnlineDenied.value = false
+        repo.refreshFailure = AppFailure.Network
+        vm.refresh()
+        runCurrent()
+        assertTrue(vm.state.value.syncStatus is MailSyncStatus.Offline)
+        val callsBeforeOfflineSubmit = searchRepo.calls.size
+        vm.updateQuickSearchInput("offline-q")
+        vm.submitQuickSearch()
+        runCurrent()
+        val offlineCalls = searchRepo.calls.drop(callsBeforeOfflineSubmit)
+        assertEquals(1, offlineCalls.size)
+        assertEquals(SearchScope.LOCAL_CACHE, offlineCalls.single().second)
+        assertEquals(QuickSearchFallbackReason.OFFLINE, vm.state.value.quickSearch.fallbackReason)
+    }
+
+    @Test
+    fun clearOrExitCancelsInFlightQuickSearchWithoutResurrectingResults() = runTest(testDispatcher) {
+        val searchGate = CompletableDeferred<Unit>()
+        val searchRepo = FakeUnitSearchRepository(
+            onlineItems = listOf(mail("late-hit")),
+            gate = searchGate,
+            ignoreCancellationOnGate = true,
+        )
+        val repo = FakeUnitMailRepository(onlineItems = listOf(mail("inbox-1")))
+        val vm = createMailListVm(mailRepository = repo, searchRepository = searchRepo)
+        runCurrent()
+
+        vm.updateQuickSearchInput("slow-query")
+        vm.submitQuickSearch()
+        runCurrent()
+        assertTrue(vm.state.value.quickSearch.active)
+        assertTrue(vm.state.value.quickSearch.loading)
+
+        // Exit quick search while remote call is suspended.
+        vm.exitQuickSearch()
+        runCurrent()
+        assertFalse(vm.state.value.quickSearch.active)
+        assertEquals("", vm.state.value.quickSearch.inputText)
+        assertTrue(vm.state.value.quickSearch.results.isEmpty())
+
+        // Even if the in-flight response finishes late, it must NEVER resurrect quick search results.
+        searchGate.complete(Unit)
+        runCurrent()
+        assertFalse(vm.state.value.quickSearch.active)
+        assertTrue(vm.state.value.quickSearch.results.isEmpty())
+        assertFalse(vm.state.value.quickSearch.loading)
+        assertEquals(listOf("inbox-1"), vm.state.value.items.map { it.key.id })
+    }
+
+    @Test
+    fun filterChangeDuringQuickSearchRequeriesInCurrentScopeWithoutEscalatingLocalToOnline() = runTest(testDispatcher) {
+        val searchRepo = FakeUnitSearchRepository(
+            onlineItems = listOf(mail("online-hit")),
+            localItems = listOf(mail("local-filtered-hit")),
+        )
+        val repo = FakeUnitMailRepository(
+            onlineItems = listOf(mail("inbox-all")),
+            cachedItems = listOf(mail("cached-filtered", sourceId = "22222222-2222-3333-4444-555555555555")),
+        )
+        val vm = createMailListVm(mailRepository = repo, searchRepository = searchRepo)
+        runCurrent()
+        val refreshCountBeforeSearch = repo.refreshCalls.get()
+
+        vm.updateQuickSearchInput("report")
+        vm.submitQuickSearch()
+        runCurrent()
+        vm.switchQuickSearchScope(SearchScope.LOCAL_CACHE)
+        runCurrent()
+        assertEquals(SearchScope.LOCAL_CACHE, vm.state.value.quickSearch.scope)
+
+        val callsBeforeFilter = searchRepo.calls.size
+        val filteredQuery = ListQuery(
+            sourceIds = setOf("22222222-2222-3333-4444-555555555555"),
+            mailbox = "Alice@Mail.Example",
+        )
+        vm.setQuery(filteredQuery)
+        runCurrent()
+
+        val filterCalls = searchRepo.calls.drop(callsBeforeFilter)
+        assertEquals(1, filterCalls.size)
+        assertEquals(SearchScope.LOCAL_CACHE, filterCalls.single().second)
+        assertEquals(setOf("22222222-2222-3333-4444-555555555555"), filterCalls.single().first.sources)
+        assertEquals(setOf("Alice@mail.example"), filterCalls.single().first.mailboxes)
+        assertEquals(SearchScope.LOCAL_CACHE, vm.state.value.quickSearch.scope)
+        assertEquals(QuickSearchFallbackReason.USER_SELECTED, vm.state.value.quickSearch.fallbackReason)
+        assertEquals(
+            "Changing filter during quick search must not refresh inbox immediately",
+            refreshCountBeforeSearch,
+            repo.refreshCalls.get(),
+        )
+
+        // Exiting quick search must refresh the dirty browse list for the updated filter query.
+        vm.exitQuickSearch()
+        runCurrent()
+        assertFalse(vm.state.value.quickSearch.active)
+        assertEquals(filteredQuery, vm.state.value.query)
+        assertEquals(refreshCountBeforeSearch + 1, repo.refreshCalls.get())
+        assertEquals(filteredQuery, repo.lastListedQuery)
+    }
+
+    @Test
+    fun refreshQuickSearchDoesNotTriggerPrefetchScheduler() = runTest(testDispatcher) {
+        val searchRepo = FakeUnitSearchRepository(
+            onlineItems = listOf(mail("online-hit-1")),
+            localItems = listOf(mail("local-hit-1")),
+        )
+        val repo = FakeUnitMailRepository(onlineItems = listOf(mail("inbox-1")))
+        val prefetch = RecordingPrefetchScheduler()
+        val vm = createMailListVm(
+            mailRepository = repo,
+            prefetchScheduler = prefetch,
+            searchRepository = searchRepo,
+        )
+        runCurrent()
+
+        vm.updateQuickSearchInput("invoice")
+        vm.submitQuickSearch()
+        runCurrent()
+        val refreshBefore = repo.refreshCalls.get()
+        val searchCallsBefore = searchRepo.calls.size
+
+        searchRepo.onlineItems = listOf(mail("online-hit-2"))
+        vm.refreshQuickSearch()
+        runCurrent()
+
+        assertEquals(searchCallsBefore + 1, searchRepo.calls.size)
+        assertEquals(listOf("online-hit-2"), vm.state.value.quickSearch.results.map { it.key.id })
+        assertEquals("refreshQuickSearch must not refresh inbox", refreshBefore, repo.refreshCalls.get())
+        assertTrue("refreshQuickSearch must never trigger PrefetchScheduler", prefetch.triggers.isEmpty())
+    }
+
+    @Test
+    fun mailSearchViewModelConsumesInitialFormAndSharesOnlineDeniedState() = runTest(testDispatcher) {
+        val searchRepo = FakeUnitSearchRepository(onlineFailure = AppFailure.CapabilityDenied)
+        val sharedDenied = MutableStateFlow(false)
+        val prefill = SearchForm(
+            keywords = "quarterly",
+            sources = setOf("11111111-2222-3333-4444-555555555555"),
+            mailbox = "me@mail.example",
+        )
+
+        val vm1 = createSearchVm(
+            searchRepository = searchRepo,
+            initialForm = prefill,
+            sharedOnlineDenied = sharedDenied,
+        )
+        runCurrent()
+
+        assertEquals(prefill, vm1.state.value.query)
+        assertFalse(vm1.state.value.onlineDenied)
+        assertEquals(0, searchRepo.calls.size)
+
+        vm1.search()
+        runCurrent()
+
+        assertTrue(vm1.state.value.onlineDenied)
+        assertTrue("403 in MailSearchViewModel must update sharedOnlineDenied", sharedDenied.value)
+
+        // A second MailSearchViewModel sees shared onlineDenied immediately.
+        val vm2 = createSearchVm(
+            searchRepository = searchRepo,
+            sharedOnlineDenied = sharedDenied,
+        )
+        runCurrent()
+        assertTrue(vm2.state.value.onlineDenied)
+
+        // Resetting sharedOnlineDenied (e.g. token rotation) propagates back to active search ViewModels.
+        sharedDenied.value = false
+        runCurrent()
+        assertFalse(vm1.state.value.onlineDenied)
+        assertFalse(vm2.state.value.onlineDenied)
+    }
+
+    @Test
+    fun loadMoreErrorDoesNotOverwriteSyncStatusAndDismissClearsIt() = runTest(testDispatcher) {
+        val repo = FakeUnitMailRepository(
+            onlineItems = listOf(mail("m1"), mail("m2")),
+            endReached = false,
+            loadNextFailure = AppFailure.Network,
+        )
+        val vm = createMailListVm(mailRepository = repo)
+        runCurrent()
+
+        assertTrue(vm.state.value.syncStatus is MailSyncStatus.Synced)
+        assertNull(vm.state.value.loadMoreError)
+
+        vm.loadNext()
+        runCurrent()
+
+        assertEquals(AppFailure.Network, vm.state.value.loadMoreError?.failure)
+        assertTrue("Pagination error must not clobber top-level syncStatus", vm.state.value.syncStatus is MailSyncStatus.Synced)
+        assertEquals(listOf("m1", "m2"), vm.state.value.items.map { it.key.id })
+
+        vm.dismissLoadMoreError()
+        assertNull(vm.state.value.loadMoreError)
+    }
+
+    @Test
+    fun loadMoreQuickSearchPaginatesAndDeduplicates() = runTest(testDispatcher) {
+        val page1 = (1..50).map { mail("q-$it") }
+        val page2 = listOf(mail("q-50"), mail("q-51"), mail("q-52"))
+        val searchRepo = FakeUnitSearchRepository(
+            onlinePages = mapOf(1 to page1, 2 to page2),
+            estimatedTotal = 52L,
+        )
+        val repo = FakeUnitMailRepository(onlineItems = listOf(mail("inbox-1")))
+        val vm = createMailListVm(mailRepository = repo, searchRepository = searchRepo)
+        runCurrent()
+
+        vm.updateQuickSearchInput("invoice")
+        vm.submitQuickSearch()
+        runCurrent()
+
+        assertEquals(50, vm.state.value.quickSearch.results.size)
+        assertFalse(vm.state.value.quickSearch.endReached)
+
+        vm.loadMoreQuickSearch()
+        runCurrent()
+
+        assertEquals(52, vm.state.value.quickSearch.results.size)
+        assertTrue(vm.state.value.quickSearch.endReached)
+        assertEquals(listOf(1, 2), searchRepo.calls.map { it.first.page })
+    }
+
+    private class FakeUnitMailRepository(
+        var onlineItems: List<MailSummary> = emptyList(),
+        var cachedItems: List<MailSummary> = emptyList(),
+        var failedSources: Set<String> = emptySet(),
+        var persistedLastSyncedAtMillis: Long? = null,
+        var refreshFailure: AppFailure? = null,
+        var loadNextFailure: AppFailure? = null,
+        var endReached: Boolean = true,
+        var refreshGate: CompletableDeferred<Unit>? = null,
+    ) : MailRepository {
+        val refreshCalls = AtomicInteger()
+        val retryFailedCalls = AtomicInteger()
+        val loadNextCalls = AtomicInteger()
+        val readAllCachedCalls = mutableListOf<Pair<Int, Int>>()
+        var lastListedQuery: ListQuery? = null
+        private val flows = mutableMapOf<ListQuery, MutableStateFlow<MailWindow>>()
+        private var activeQuery = ListQuery()
+
+        override fun list(query: ListQuery): Flow<MailWindow> {
+            activeQuery = query
+            lastListedQuery = query
+            return flows.getOrPut(query) {
+                MutableStateFlow(MailWindow(emptyList(), emptySet(), endReached = false, orderingComplete = true))
+            }
+        }
+
+        override suspend fun loadNext() {
+            loadNextCalls.incrementAndGet()
+            loadNextFailure?.let { throw AppFailureException(it) }
+        }
+
+        override suspend fun refresh() {
+            refreshCalls.incrementAndGet()
+            refreshGate?.await()
+            refreshFailure?.let { throw AppFailureException(it) }
+            val query = activeQuery
+            flows.getOrPut(query) {
+                MutableStateFlow(MailWindow(emptyList(), emptySet(), endReached = false, orderingComplete = true))
+            }.value = MailWindow(
+                items = onlineItems,
+                failedSources = failedSources,
+                endReached = endReached,
+                orderingComplete = failedSources.isEmpty(),
+            )
+        }
+
+        override suspend fun retryFailed() {
+            retryFailedCalls.incrementAndGet()
+            refreshFailure?.let { throw AppFailureException(it) }
+            val query = activeQuery
+            flows.getOrPut(query) {
+                MutableStateFlow(MailWindow(emptyList(), emptySet(), endReached = false, orderingComplete = true))
+            }.value = MailWindow(
+                items = onlineItems,
+                failedSources = failedSources,
+                endReached = endReached,
+                orderingComplete = failedSources.isEmpty(),
+            )
+        }
+
+        override suspend fun readAllCachedPage(query: ListQuery, limit: Int, offset: Int): MailWindow {
+            readAllCachedCalls += offset to limit
+            val filtered = cachedItems.filter { mail ->
+                query.sourceIds.isEmpty() || mail.sourceId in query.sourceIds
+            }
+            val page = filtered.drop(offset).take(limit)
+            return MailWindow(
+                items = page,
+                failedSources = emptySet(),
+                endReached = offset + page.size >= filtered.size,
+                orderingComplete = true,
+            )
+        }
+
+        override suspend fun lastSyncedAtMillis(): Long? = persistedLastSyncedAtMillis
+
+        override suspend fun fetchMime(key: MailKey, priority: FetchPriority): FetchedMime =
+            throw AppFailureException(AppFailure.Network)
+    }
+
+    private class FakeUnitSearchRepository(
+        var onlineItems: List<MailSummary> = emptyList(),
+        var localItems: List<MailSummary> = emptyList(),
+        var onlinePages: Map<Int, List<MailSummary>>? = null,
+        var estimatedTotal: Long? = null,
+        var onlineFailure: AppFailure? = null,
+        var gate: CompletableDeferred<Unit>? = null,
+        var ignoreCancellationOnGate: Boolean = false,
+    ) : SearchRepository {
+        val calls = mutableListOf<Pair<SearchQuery, SearchScope>>()
+
+        override suspend fun search(query: SearchQuery, scope: SearchScope): SearchResult {
+            calls += query to scope
+            if (gate != null) {
+                if (ignoreCancellationOnGate) {
+                    withContext(NonCancellable) { gate!!.await() }
+                } else {
+                    gate!!.await()
+                }
+            }
+            if (scope == SearchScope.ONLINE) {
+                onlineFailure?.let { throw AppFailureException(it) }
+            }
+            val items = if (scope == SearchScope.ONLINE) {
+                onlinePages?.get(query.page) ?: onlineItems
+            } else {
+                localItems
+            }
+            val total = estimatedTotal ?: items.size.toLong()
+            return SearchResult(
+                page = SearchPage(items = items, estimatedTotal = total, page = query.page, limit = query.limit),
+                scope = scope,
+            )
+        }
+
+        override suspend fun facets(field: String, query: String): List<String> = emptyList()
+    }
+
+    private class FakeUnitNetworkProvider(initial: NetworkSnapshot) : NetworkEligibilityProvider {
+        val state = MutableStateFlow(initial)
+        override fun currentSnapshot(): NetworkSnapshot = state.value
+        override fun observe(): Flow<NetworkSnapshot> = state
+    }
+
+    private class RecordingPrefetchScheduler : PrefetchScheduler {
+        val triggers = mutableListOf<TriggerReason>()
+        override suspend fun reconcile(stamp: SessionStamp, settings: SettingsSnapshot) = Unit
+        override suspend fun trigger(stamp: SessionStamp, reason: TriggerReason) {
+            triggers += reason
+        }
+        override suspend fun cancel(identity: IdentityKey) = Unit
+    }
+
+    private class NoOpReadStateStore : ReadStateStore {
+        override suspend fun markSwipe(key: MailKey, facts: ReadFacts): UndoReadToken? = null
+        override suspend fun toggleSwipe(key: MailKey, facts: ReadFacts): UndoReadToken? = null
+        override suspend fun markOpened(key: MailKey) = Unit
+        override suspend fun undo(token: UndoReadToken): Boolean = false
+        override fun observe(key: MailKey, facts: ReadFacts): Flow<ReadStatus> = flowOf(ReadStatus.UNKNOWN)
+    }
+}

@@ -68,8 +68,15 @@ class MailSearchViewModel(
     private val searchRepository: SearchRepository,
     private val readStateStore: ReadStateStore?,
     private val loadSources: suspend () -> List<SourceSummary>,
+    initialForm: SearchForm = SearchForm(),
+    private val sharedOnlineDenied: MutableStateFlow<Boolean>? = null,
 ) : ViewModel() {
-    private val stateFlow = MutableStateFlow(SearchUiState())
+    private val stateFlow = MutableStateFlow(
+        SearchUiState(
+            query = initialForm,
+            onlineDenied = sharedOnlineDenied?.value == true,
+        ),
+    )
     val state: StateFlow<SearchUiState> = stateFlow.asStateFlow()
 
     private var searchJob: Job? = null
@@ -80,6 +87,15 @@ class MailSearchViewModel(
         viewModelScope.launch {
             val sources = runCatching { loadSources() }.getOrDefault(emptyList())
             stateFlow.update { it.copy(sources = sources) }
+        }
+        if (sharedOnlineDenied != null) {
+            viewModelScope.launch {
+                sharedOnlineDenied.collect { denied ->
+                    stateFlow.update { current ->
+                        if (current.onlineDenied == denied) current else current.copy(onlineDenied = denied)
+                    }
+                }
+            }
         }
     }
 
@@ -167,9 +183,12 @@ class MailSearchViewModel(
                 // Keep whatever is already shown (and its scope label); never relabel local as online.
                 val denied = scope == SearchScope.ONLINE &&
                     (failure as? AppFailureException)?.failure == AppFailure.CapabilityDenied
+                if (denied) {
+                    sharedOnlineDenied?.value = true
+                }
                 stateFlow.update {
                     it.copy(
-                        error = if (denied) UiError(R.string.search_online_denied) else failure.toUiError(),
+                        error = if (denied) UiError(R.string.search_online_denied, AppFailure.CapabilityDenied) else failure.toUiError(),
                         onlineDenied = it.onlineDenied || denied,
                     )
                 }

@@ -3,10 +3,13 @@ package moe.flinty.oamail.core
 import android.content.Context
 import androidx.work.WorkManager
 import java.time.Instant
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -235,7 +238,7 @@ class AppContainer(context: Context) : AppDependencies {
         currentStamp = { sessionRuntime.current.value ?: throw StaleSessionException() },
         storageHandleFor = storageRuntime::getOrOpen,
     )
-    val networkEligibilityProvider: NetworkEligibilityProvider = AndroidNetworkEligibilityProvider(applicationContext)
+    override val networkEligibilityProvider: NetworkEligibilityProvider = AndroidNetworkEligibilityProvider(applicationContext)
     val deviceConditionsProvider: DeviceConditionsProvider = AndroidDeviceConditionsProvider(applicationContext)
     val prefetchRunner: PrefetchRunner = PrefetchRunner(
         api = openArchiverApi,
@@ -262,9 +265,27 @@ class AppContainer(context: Context) : AppDependencies {
         override suspend fun stopAndPurgeAll() = prefetchRunner.cancelAll()
     }
 
+    private val postBootstrapLock = Any()
+    private var postBootstrapJob: Job? = null
+
+    private fun cancelPostBootstrap() {
+        synchronized(postBootstrapLock) {
+            postBootstrapJob?.cancel()
+            postBootstrapJob = null
+        }
+    }
+
+    private val postBootstrapLifecycleParticipant = object : IdentityLifecycle.Participant {
+        override suspend fun stop(identity: IdentityKey) = cancelPostBootstrap()
+        override suspend fun stopAndPurge(identity: IdentityKey) = cancelPostBootstrap()
+        override suspend fun stopAll() = cancelPostBootstrap()
+        override suspend fun stopAndPurgeAll() = cancelPostBootstrap()
+    }
+
     // Startup Step 3: Register ALL IdentityLifecycle participants BEFORE ConnectionRepository / restore().
     private val identityLifecycle = IdentityLifecycle(
         listOf(
+            postBootstrapLifecycleParticipant,
             defaultPrefetchScheduler,
             prefetchRunnerLifecycleParticipant,
             shareLeaseStore,
@@ -310,6 +331,12 @@ class AppContainer(context: Context) : AppDependencies {
         triggerAppStart = { stamp ->
             defaultPrefetchScheduler.trigger(stamp, TriggerReason.APP_START)
         },
+        reconcileCacheRecoveryFast = { identity ->
+            storageRuntime.getOrOpen(identity).recovery.reconcileFast(identity)
+        },
+        verifyCommittedObjectsBackground = { identity ->
+            storageRuntime.getOrOpen(identity).recovery.verifyCommittedObjectsBackground(identity)
+        },
     )
 
     private val workerDependencies: PrefetchWorkerDependencies = object : PrefetchWorkerDependencies {
@@ -352,8 +379,22 @@ class AppContainer(context: Context) : AppDependencies {
     suspend fun bootstrap(triggerAppStart: Boolean = true): SessionStamp? =
         startupBootstrap.bootstrap(triggerAppStart = triggerAppStart)
 
-    override suspend fun startSession(triggerAppStart: Boolean): SessionStamp? =
-        bootstrap(triggerAppStart = triggerAppStart)
+    override suspend fun startSession(triggerAppStart: Boolean): SessionStamp? {
+        val stamp = startupBootstrap.bootstrapFast() ?: return null
+        synchronized(postBootstrapLock) {
+            postBootstrapJob?.cancel()
+            postBootstrapJob = applicationScope.launch {
+                try {
+                    startupBootstrap.completePostBootstrap(stamp, triggerAppStart = triggerAppStart)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    // Best-effort post-bootstrap work (scheduler reconciliation & background integrity verify).
+                }
+            }
+        }
+        return stamp
+    }
 
     private val identityServicesMutex = Mutex()
     private var identityServicesCache: Pair<IdentityStorageHandle, ContainerIdentityServices>? = null

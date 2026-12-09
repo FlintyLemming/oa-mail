@@ -57,6 +57,8 @@ import moe.flinty.oamail.mail.SearchRepository
 import moe.flinty.oamail.mail.SearchResult
 import moe.flinty.oamail.mail.SearchScope
 import moe.flinty.oamail.mail.SourceSummary
+import moe.flinty.oamail.prefetch.NetworkEligibilityProvider
+import moe.flinty.oamail.prefetch.NetworkSnapshot
 import moe.flinty.oamail.prefetch.PrefetchResult
 import moe.flinty.oamail.prefetch.PauseReason
 import moe.flinty.oamail.prefetch.PrefetchScheduler
@@ -203,10 +205,14 @@ class FakeMailRepository(
     var items: List<MailSummary> = emptyList(),
     var cachedItems: List<MailSummary> = emptyList(),
 ) : MailRepository {
+    var allCachedItems: List<MailSummary>? = null
+    var lastSyncedAtMillisValue: Long? = null
     var refreshFailure: AppFailure? = null
     var failedSources: Set<String> = emptySet()
     val refreshCalls = AtomicInteger()
+    val retryFailedCalls = AtomicInteger()
     val loadNextCalls = AtomicInteger()
+    val readAllCachedCalls = AtomicInteger()
     val queries = mutableListOf<ListQuery>()
     private val sessions = mutableMapOf<ListQuery, MutableStateFlow<MailWindow>>()
     private var active = ListQuery()
@@ -229,9 +235,48 @@ class FakeMailRepository(
         sessions.getValue(query).value = MailWindow(source, if (query.cachedOnly) emptySet() else failedSources, true, true)
     }
 
-    override suspend fun retryFailed() = Unit
+    override suspend fun retryFailed() {
+        retryFailedCalls.incrementAndGet()
+        val query = active
+        if (!query.cachedOnly) refreshFailure?.let { throw AppFailureException(it) }
+        val source = if (query.cachedOnly) cachedItems else items
+        sessions.getOrPut(query) { MutableStateFlow(MailWindow(emptyList(), emptySet(), false, true)) }.value =
+            MailWindow(source, if (query.cachedOnly) emptySet() else failedSources, true, true)
+    }
+
+    override suspend fun readAllCachedPage(query: ListQuery, limit: Int, offset: Int): MailWindow {
+        readAllCachedCalls.incrementAndGet()
+        val filtered = (allCachedItems ?: cachedItems).filter { mail ->
+            (query.sourceIds.isEmpty() || mail.sourceId in query.sourceIds) &&
+                (query.mailbox.isNullOrBlank() ||
+                    mail.recipients.any { it.equals(query.mailbox, ignoreCase = true) } ||
+                    mail.senderAddress.equals(query.mailbox, ignoreCase = true))
+        }
+        val slice = filtered.drop(offset).take(limit)
+        return MailWindow(
+            items = slice,
+            failedSources = emptySet(),
+            endReached = offset + slice.size >= filtered.size,
+            orderingComplete = true,
+        )
+    }
+
+    override suspend fun lastSyncedAtMillis(): Long? = lastSyncedAtMillisValue
 
     override suspend fun fetchMime(key: MailKey, priority: FetchPriority): FetchedMime = throw AppFailureException(AppFailure.Network)
+}
+
+class FakeNetworkEligibilityProvider(
+    initial: NetworkSnapshot = NetworkSnapshot(
+        connected = true,
+        validated = true,
+        wifi = true,
+        metered = false,
+    ),
+) : NetworkEligibilityProvider {
+    val state = MutableStateFlow(initial)
+    override fun currentSnapshot(): NetworkSnapshot = state.value
+    override fun observe(): Flow<NetworkSnapshot> = state
 }
 
 /** Records every search request; never talks to a server. */
@@ -490,6 +535,7 @@ class TestAppDependencies(saved: SavedConnection?) : AppDependencies {
     override val attachmentExporter = FakeAttachmentExporter()
     override val shareLeaseStore = FakeShareLeaseStore()
     override val prefetchScheduler = FakePrefetchScheduler()
+    override val networkEligibilityProvider = FakeNetworkEligibilityProvider()
     val services = mutableMapOf<IdentityKey, FakeIdentityServices>()
     val primary: FakeIdentityServices get() = servicesFor(TEST_IDENTITY)
     override val externalImagePolicy = ExternalImagePolicy(

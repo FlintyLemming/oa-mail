@@ -1119,6 +1119,19 @@ class IntegrationAppDependencies(
     override val connectionRepository: ConnectionRepository = trackedConnections
     override val currentSession: StateFlow<SessionStamp?> = sessionRuntime.current
 
+    val networkState = MutableStateFlow(
+        NetworkSnapshot(
+            connected = true,
+            validated = true,
+            wifi = true,
+            metered = false,
+        ),
+    )
+    override val networkEligibilityProvider: NetworkEligibilityProvider = object : NetworkEligibilityProvider {
+        override fun currentSnapshot(): NetworkSnapshot = networkState.value
+        override fun observe(): Flow<NetworkSnapshot> = networkState
+    }
+
     private val identityServicesMutex = Mutex()
     private var identityServicesCache: Pair<IdentityStorageHandle, ContainerIdentityServices>? = null
 

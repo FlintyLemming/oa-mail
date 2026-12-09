@@ -14,6 +14,7 @@ import moe.flinty.oamail.core.SessionStamp
 import moe.flinty.oamail.mail.MailRepository
 import moe.flinty.oamail.mail.SearchRepository
 import moe.flinty.oamail.mail.SourceSummary
+import moe.flinty.oamail.prefetch.NetworkEligibilityProvider
 import moe.flinty.oamail.prefetch.PrefetchScheduler
 import moe.flinty.oamail.prefetch.PrefetchStatusSnapshot
 import moe.flinty.oamail.reader.BodyRepository
@@ -39,13 +40,15 @@ interface AppDependencies {
     val attachmentExporter: AttachmentExporter
     val shareLeaseStore: ShareLeaseStore
     val prefetchScheduler: PrefetchScheduler
+    val networkEligibilityProvider: NetworkEligibilityProvider
     val externalImagePolicy: ExternalImagePolicy
 
     /**
-     * Restores the sealed connection, reconciles cache recovery and the prefetch schedule.
+     * Restores the sealed connection and runs startup cache recovery before unblocking the UI.
+     * Post-bootstrap scheduler reconciliation and background integrity verification may continue asynchronously.
      * Returns `null` when no connection is saved. Never contacts the server.
      */
-    suspend fun startSession(triggerAppStart: Boolean): SessionStamp?
+    suspend fun startSession(triggerAppStart: Boolean = true): SessionStamp?
 
     /** Per-identity user state and cache services. Throws when [identity] is not the active one. */
     suspend fun identityServices(identity: IdentityKey): IdentityServices

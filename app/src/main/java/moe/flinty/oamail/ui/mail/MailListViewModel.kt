@@ -5,15 +5,17 @@ import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
+import moe.flinty.oamail.R
 import moe.flinty.oamail.core.AppFailure
 import moe.flinty.oamail.core.AppFailureException
 import moe.flinty.oamail.core.MailKey
@@ -22,11 +24,18 @@ import moe.flinty.oamail.mail.ListQuery
 import moe.flinty.oamail.mail.MailRepository
 import moe.flinty.oamail.mail.MailSummary
 import moe.flinty.oamail.mail.MailWindow
+import moe.flinty.oamail.mail.MergedSourcePager
+import moe.flinty.oamail.mail.SearchQuery
+import moe.flinty.oamail.mail.SearchRepository
+import moe.flinty.oamail.mail.SearchScope
+import moe.flinty.oamail.mail.SearchSort
+import moe.flinty.oamail.prefetch.NetworkEligibilityProvider
 import moe.flinty.oamail.prefetch.PrefetchScheduler
 import moe.flinty.oamail.prefetch.TriggerReason
 import moe.flinty.oamail.state.ReadFacts
 import moe.flinty.oamail.state.ReadStateStore
 import moe.flinty.oamail.state.UndoReadToken
+import moe.flinty.oamail.state.normalizeSenderAddress
 import moe.flinty.oamail.ui.UiError
 import moe.flinty.oamail.ui.toUiError
 
@@ -40,9 +49,12 @@ data class MailListUiState(
     val orderingComplete: Boolean = true,
     val endReached: Boolean = false,
     val error: UiError? = null,
-    /** Online refresh failed for network reasons; the list shows body-cached mail only. */
+    /** Online refresh failed for network reasons; the list shows cached mail only. */
     val offline: Boolean = false,
     val query: ListQuery = ListQuery(),
+    val syncStatus: MailSyncStatus = MailSyncStatus.Syncing(SyncTriggerSource.AUTO, lastSyncedAtMillis = null),
+    val loadMoreError: UiError? = null,
+    val quickSearch: QuickSearchState = QuickSearchState(),
 )
 
 sealed interface MailListEvent {
@@ -54,7 +66,7 @@ sealed interface MailListEvent {
 
 /**
  * Lives in the identity session scope so switching tabs or opening a detail keeps the window.
- * The visible window only changes after a refresh succeeds, so failures never blank the list.
+ * Renders cached mail first on cold start / filter switches and never blanks shown rows on sync errors.
  */
 class MailListViewModel(
     private val mailRepository: MailRepository,
@@ -62,67 +74,292 @@ class MailListViewModel(
     private val prefetchScheduler: PrefetchScheduler,
     private val currentStamp: () -> SessionStamp?,
     private val loadPreviews: suspend (List<String>) -> Map<String, String>,
+    private val searchRepository: SearchRepository? = null,
+    private val networkEligibilityProvider: NetworkEligibilityProvider? = null,
+    private val sessionFlow: StateFlow<SessionStamp?>? = null,
+    private val sharedOnlineDenied: MutableStateFlow<Boolean> = MutableStateFlow(false),
+    private val clockMillis: () -> Long = System::currentTimeMillis,
+    private val recentSyncDurationMillis: Long = DEFAULT_RECENT_SYNC_DURATION_MILLIS,
+    private val networkRetryDebounceMillis: Long = DEFAULT_NETWORK_RETRY_DEBOUNCE_MILLIS,
 ) : ViewModel() {
-    private val stateFlow = MutableStateFlow(MailListUiState(loading = true))
+    private val stateFlow = MutableStateFlow(
+        MailListUiState(
+            loading = true,
+            syncStatus = MailSyncStatus.Syncing(SyncTriggerSource.AUTO, lastSyncedAtMillis = null),
+            quickSearch = QuickSearchState(onlineDenied = sharedOnlineDenied.value),
+        ),
+    )
     val state: StateFlow<MailListUiState> = stateFlow.asStateFlow()
 
     private val eventChannel = Channel<MailListEvent>(Channel.BUFFERED)
     val events: Flow<MailListEvent> = eventChannel.receiveAsFlow()
 
-    private val operationMutex = Mutex()
+    private var queryGeneration: Long = 0L
+    private var syncGeneration: Long = 0L
+    private var quickSearchGeneration: Long = 0L
+
+    private var syncJob: Job? = null
+    private var loadMoreJob: Job? = null
     private var collectJob: Job? = null
+    private var recentBadgeDecayJob: Job? = null
+    private var networkRetryJob: Job? = null
+    private var quickSearchJob: Job? = null
+
     private var displayedQuery: ListQuery? = null
     private var displayedFlow: Flow<MailWindow>? = null
-    private var previewsWanted = false
+    private var usingCachedPaging: Boolean = false
+    private var cachedOffset: Int = 0
+    private var lastKnownSyncedAtMillis: Long? = null
+    private var previewsWanted: Boolean = false
+    private var browseQueryDirty: Boolean = false
+    private var quickSearchLastQuery: SearchQuery? = null
 
     init {
-        viewModelScope.launch { reload(stateFlow.value.query, manual = false) }
+        observeSharedOnlineDenied()
+        observeNetworkRecovery()
+        observeSessionRotation()
+        startQueryLoad(stateFlow.value.query, readPersistedSyncTime = true)
     }
 
-    /** Pull-to-refresh / retry: refresh the current list first, then ask for a deduplicated prefetch. */
+    /** Pull-to-refresh / manual sync: refresh the current list first, then ask for a deduplicated prefetch. */
     fun refresh() {
-        viewModelScope.launch { reload(stateFlow.value.query, manual = true) }
+        launchSync(stateFlow.value.query, SyncTriggerSource.MANUAL)
+    }
+
+    fun retryFailedSources() {
+        retryFailedSourcesInternal(SyncTriggerSource.MANUAL)
     }
 
     fun setQuery(query: ListQuery) {
-        if (query == stateFlow.value.query && displayedQuery != null) return
-        stateFlow.update { it.copy(query = query, items = emptyList(), previews = emptyMap(), initialized = false) }
-        displayedQuery = null
-        displayedFlow = null
-        collectJob?.cancel()
-        viewModelScope.launch { reload(query, manual = false) }
+        val current = stateFlow.value
+        if (current.quickSearch.active) {
+            if (query == current.query) return
+            stateFlow.update { it.copy(query = query) }
+            browseQueryDirty = true
+            val keywords = current.quickSearch.submittedKeywords.ifBlank { current.quickSearch.inputText.trim() }
+            if (keywords.isNotEmpty()) {
+                val activeScope = current.quickSearch.scope
+                executeQuickSearch(
+                    keywords = keywords,
+                    requestedScope = activeScope,
+                    requestedFallbackReason = current.quickSearch.fallbackReason,
+                    append = false,
+                    allowAutoFallback = activeScope == SearchScope.ONLINE,
+                )
+            }
+            return
+        }
+        if (query == current.query && (displayedQuery != null || syncJob?.isActive == true)) return
+        browseQueryDirty = false
+        stateFlow.update {
+            it.copy(
+                query = query,
+                items = emptyList(),
+                previews = emptyMap(),
+                initialized = false,
+                loading = true,
+                loadingMore = false,
+                loadMoreError = null,
+                partialSources = emptySet(),
+                orderingComplete = true,
+                endReached = false,
+                error = null,
+                offline = false,
+                syncStatus = MailSyncStatus.Syncing(SyncTriggerSource.AUTO, lastKnownSyncedAtMillis),
+            )
+        }
+        startQueryLoad(query, readPersistedSyncTime = false)
     }
 
     fun loadNext() {
         val current = stateFlow.value
-        if (current.loading || current.loadingMore || current.endReached || displayedQuery == null) return
-        viewModelScope.launch {
-            operationMutex.withLock {
-                stateFlow.update { it.copy(loadingMore = true) }
-                try {
+        if (current.loading || current.loadingMore || current.endReached || !current.initialized) return
+        if (!usingCachedPaging && (displayedFlow == null || syncJob?.isActive == true)) return
+
+        val expectedQueryGen = queryGeneration
+        val cachedMode = usingCachedPaging
+        val query = current.query
+        val offset = cachedOffset
+
+        loadMoreJob?.cancel()
+        loadMoreJob = viewModelScope.launch {
+            stateFlow.update { it.copy(loadingMore = true, loadMoreError = null) }
+            try {
+                if (cachedMode) {
+                    val page = mailRepository.readAllCachedPage(query, CACHE_PAGE_SIZE, offset)
+                    if (expectedQueryGen != queryGeneration || !usingCachedPaging) return@launch
+                    cachedOffset += page.items.size
+                    stateFlow.update { state ->
+                        if (expectedQueryGen != queryGeneration || !usingCachedPaging) return@update state
+                        val seen = state.items.mapTo(HashSet()) { it.key.id }
+                        val merged = state.items + page.items.filter { seen.add(it.key.id) }
+                        state.copy(
+                            items = merged,
+                            endReached = page.endReached || page.items.isEmpty(),
+                            loadingMore = false,
+                            loadMoreError = null,
+                        )
+                    }
+                    if (previewsWanted && page.items.isNotEmpty()) {
+                        viewModelScope.launch { updatePreviews(page.items) }
+                    }
+                } else {
                     mailRepository.loadNext()
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (failure: Exception) {
-                    stateFlow.update { it.copy(error = failure.toUiError()) }
-                } finally {
-                    stateFlow.update { it.copy(loadingMore = false) }
+                    if (expectedQueryGen == queryGeneration && !usingCachedPaging) {
+                        stateFlow.update { it.copy(loadingMore = false, loadMoreError = null) }
+                    }
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                if (expectedQueryGen == queryGeneration && cachedMode == usingCachedPaging) {
+                    stateFlow.update { it.copy(loadMoreError = failure.toUiError(), loadingMore = false) }
+                }
+            } finally {
+                if (expectedQueryGen == queryGeneration && cachedMode == usingCachedPaging) {
+                    stateFlow.update { if (it.loadingMore) it.copy(loadingMore = false) else it }
                 }
             }
         }
     }
 
-    fun retryFailedSources() {
-        viewModelScope.launch {
-            operationMutex.withLock {
-                try {
-                    mailRepository.retryFailed()
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (failure: Exception) {
-                    stateFlow.update { it.copy(error = failure.toUiError()) }
-                }
+    fun dismissLoadMoreError() {
+        stateFlow.update { it.copy(loadMoreError = null) }
+    }
+
+    fun updateQuickSearchInput(text: String) {
+        stateFlow.update { current ->
+            current.copy(quickSearch = current.quickSearch.copy(inputText = text))
+        }
+    }
+
+    fun submitQuickSearch() {
+        val current = stateFlow.value
+        val trimmed = current.quickSearch.inputText.trim()
+        if (trimmed.isEmpty()) {
+            if (current.quickSearch.active) {
+                exitQuickSearch()
             }
+            return
+        }
+        val isDenied = current.quickSearch.onlineDenied || sharedOnlineDenied.value
+        val isOffline = current.syncStatus is MailSyncStatus.Offline
+        val (scope, fallbackReason) = when {
+            isDenied -> SearchScope.LOCAL_CACHE to QuickSearchFallbackReason.ONLINE_DENIED
+            isOffline -> SearchScope.LOCAL_CACHE to QuickSearchFallbackReason.OFFLINE
+            else -> SearchScope.ONLINE to null
+        }
+        executeQuickSearch(
+            keywords = trimmed,
+            requestedScope = scope,
+            requestedFallbackReason = fallbackReason,
+            append = false,
+            allowAutoFallback = scope == SearchScope.ONLINE,
+        )
+    }
+
+    fun switchQuickSearchScope(scope: SearchScope) {
+        val current = stateFlow.value.quickSearch
+        val keywords = current.submittedKeywords.ifBlank { current.inputText.trim() }
+        if (keywords.isEmpty()) return
+        if (scope == SearchScope.ONLINE && (current.onlineDenied || sharedOnlineDenied.value)) {
+            stateFlow.update { state ->
+                state.copy(
+                    quickSearch = state.quickSearch.copy(
+                        onlineDenied = true,
+                        scope = SearchScope.LOCAL_CACHE,
+                        fallbackReason = QuickSearchFallbackReason.ONLINE_DENIED,
+                    ),
+                )
+            }
+            return
+        }
+        val fallbackReason = if (scope == SearchScope.LOCAL_CACHE) {
+            QuickSearchFallbackReason.USER_SELECTED
+        } else {
+            null
+        }
+        executeQuickSearch(
+            keywords = keywords,
+            requestedScope = scope,
+            requestedFallbackReason = fallbackReason,
+            append = false,
+            allowAutoFallback = scope == SearchScope.ONLINE,
+        )
+    }
+
+    fun retryQuickSearch() {
+        val current = stateFlow.value.quickSearch
+        val keywords = current.submittedKeywords.ifBlank { current.inputText.trim() }
+        if (keywords.isEmpty()) return
+        executeQuickSearch(
+            keywords = keywords,
+            requestedScope = current.scope,
+            requestedFallbackReason = current.fallbackReason,
+            append = false,
+            allowAutoFallback = current.scope == SearchScope.ONLINE,
+        )
+    }
+
+    fun refreshQuickSearch() {
+        val current = stateFlow.value.quickSearch
+        if (!current.active) return
+        val keywords = current.submittedKeywords.ifBlank { current.inputText.trim() }
+        if (keywords.isEmpty()) return
+        executeQuickSearch(
+            keywords = keywords,
+            requestedScope = current.scope,
+            requestedFallbackReason = current.fallbackReason,
+            append = false,
+            allowAutoFallback = current.scope == SearchScope.ONLINE,
+        )
+    }
+
+    fun loadMoreQuickSearch() {
+        val current = stateFlow.value.quickSearch
+        val previous = quickSearchLastQuery ?: return
+        if (!current.active || current.loading || current.loadingMore || current.endReached) return
+        executeQuickSearch(
+            keywords = previous.keywords,
+            requestedScope = current.scope,
+            requestedFallbackReason = current.fallbackReason,
+            append = true,
+            allowAutoFallback = false,
+            nextPage = previous.page + 1,
+        )
+    }
+
+    fun exitQuickSearch() {
+        quickSearchGeneration++
+        quickSearchJob?.cancel()
+        quickSearchJob = null
+        quickSearchLastQuery = null
+        val shouldReloadBrowse = browseQueryDirty
+        browseQueryDirty = false
+        val currentQuery = stateFlow.value.query
+        stateFlow.update { current ->
+            current.copy(
+                quickSearch = QuickSearchState(onlineDenied = sharedOnlineDenied.value),
+            )
+        }
+        if (shouldReloadBrowse) {
+            stateFlow.update {
+                it.copy(
+                    items = emptyList(),
+                    previews = emptyMap(),
+                    initialized = false,
+                    loading = true,
+                    loadingMore = false,
+                    loadMoreError = null,
+                    partialSources = emptySet(),
+                    orderingComplete = true,
+                    endReached = false,
+                    error = null,
+                    offline = false,
+                    syncStatus = MailSyncStatus.Syncing(SyncTriggerSource.AUTO, lastKnownSyncedAtMillis),
+                )
+            }
+            startQueryLoad(currentQuery, readPersistedSyncTime = false)
         }
     }
 
@@ -155,7 +392,15 @@ class MailListViewModel(
     fun setPreviewsWanted(wanted: Boolean) {
         if (previewsWanted == wanted) return
         previewsWanted = wanted
-        if (wanted) viewModelScope.launch { updatePreviews(stateFlow.value.items) }
+        if (wanted) {
+            viewModelScope.launch {
+                val state = stateFlow.value
+                updatePreviews(state.items)
+                if (state.quickSearch.active && state.quickSearch.results.isNotEmpty()) {
+                    updatePreviews(state.quickSearch.results)
+                }
+            }
+        }
     }
 
     fun dismissError() {
@@ -165,72 +410,569 @@ class MailListViewModel(
     fun observeReadStatus(key: MailKey, mail: MailSummary) =
         readStateStore.observe(key, ReadFacts(mail.sentAt, mail.archivedAt))
 
-    private suspend fun reload(userQuery: ListQuery, manual: Boolean) = operationMutex.withLock {
-        stateFlow.update { it.copy(loading = true, error = null) }
+    private fun observeSharedOnlineDenied() {
+        viewModelScope.launch {
+            sharedOnlineDenied.collect { denied ->
+                stateFlow.update { current ->
+                    if (current.quickSearch.onlineDenied == denied) {
+                        current
+                    } else {
+                        current.copy(quickSearch = current.quickSearch.copy(onlineDenied = denied))
+                    }
+                }
+            }
+        }
+    }
+
+    private fun observeNetworkRecovery() {
+        val provider = networkEligibilityProvider ?: return
+        viewModelScope.launch {
+            var wasConnected: Boolean? = null
+            provider.observe().collect { snapshot ->
+                val connected = snapshot.connected
+                val previous = wasConnected
+                wasConnected = connected
+                if (!connected) {
+                    networkRetryJob?.cancel()
+                    networkRetryJob = null
+                    return@collect
+                }
+                if (previous == false) {
+                    networkRetryJob?.cancel()
+                    networkRetryJob = viewModelScope.launch {
+                        delay(networkRetryDebounceMillis)
+                        if (wasConnected != true) return@launch
+                        val status = stateFlow.value.syncStatus
+                        if (!status.isEligibleForNetworkAutoRetry()) return@launch
+                        if (status is MailSyncStatus.PartialFailure) {
+                            retryFailedSourcesInternal(SyncTriggerSource.NETWORK_RECOVERY)
+                        } else {
+                            launchSync(stateFlow.value.query, SyncTriggerSource.NETWORK_RECOVERY)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun observeSessionRotation() {
+        val flow = sessionFlow ?: return
+        viewModelScope.launch {
+            var lastSeen: SessionStamp? = flow.value
+            flow.collect { stamp ->
+                val previous = lastSeen
+                if (stamp != null) {
+                    lastSeen = stamp
+                }
+                if (previous != null && stamp != null &&
+                    stamp.identity == previous.identity &&
+                    stamp.epoch > previous.epoch
+                ) {
+                    sharedOnlineDenied.value = false
+                    val status = stateFlow.value.syncStatus
+                    if (status is MailSyncStatus.AuthRequired || status is MailSyncStatus.Error) {
+                        launchSync(stateFlow.value.query, SyncTriggerSource.AUTO)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun startQueryLoad(query: ListQuery, readPersistedSyncTime: Boolean) {
+        val qGen = ++queryGeneration
+        val sGen = ++syncGeneration
+        syncJob?.cancel()
+        networkRetryJob?.cancel()
+        networkRetryJob = null
+        loadMoreJob?.cancel()
+        loadMoreJob = null
+        recentBadgeDecayJob?.cancel()
+        collectJob?.cancel()
+        collectJob = null
+        displayedQuery = null
+        displayedFlow = null
+        usingCachedPaging = false
+        cachedOffset = 0
+
+        syncJob = viewModelScope.launch {
+            if (readPersistedSyncTime) {
+                val persisted = runCatchingSuspend { mailRepository.lastSyncedAtMillis() }
+                if (qGen != queryGeneration || sGen != syncGeneration) return@launch
+                if (persisted != null) {
+                    lastKnownSyncedAtMillis = persisted
+                    stateFlow.update { current ->
+                        val status = current.syncStatus
+                        if (status is MailSyncStatus.Syncing && status.lastSyncedAtMillis == null) {
+                            current.copy(syncStatus = status.copy(lastSyncedAtMillis = persisted))
+                        } else {
+                            current
+                        }
+                    }
+                }
+            }
+
+            val cachedPage = runCatchingSuspend {
+                mailRepository.readAllCachedPage(query, CACHE_PAGE_SIZE, 0)
+            }
+            if (qGen != queryGeneration || sGen != syncGeneration) return@launch
+
+            if (cachedPage != null && cachedPage.items.isNotEmpty()) {
+                usingCachedPaging = true
+                cachedOffset = cachedPage.items.size
+                displayedQuery = query
+                stateFlow.update { current ->
+                    current.copy(
+                        items = cachedPage.items,
+                        previews = emptyMap(),
+                        initialized = true,
+                        loading = false,
+                        loadingMore = false,
+                        loadMoreError = null,
+                        partialSources = emptySet(),
+                        orderingComplete = true,
+                        endReached = cachedPage.endReached,
+                        error = null,
+                        offline = false,
+                        syncStatus = MailSyncStatus.Syncing(SyncTriggerSource.AUTO, lastKnownSyncedAtMillis),
+                    )
+                }
+                if (previewsWanted) {
+                    viewModelScope.launch { updatePreviews(cachedPage.items) }
+                }
+            } else {
+                stateFlow.update { current ->
+                    current.copy(
+                        initialized = false,
+                        loading = true,
+                        syncStatus = MailSyncStatus.Syncing(SyncTriggerSource.AUTO, lastKnownSyncedAtMillis),
+                    )
+                }
+            }
+
+            runOnlineSync(query, SyncTriggerSource.AUTO, qGen, sGen)
+        }
+    }
+
+    private fun launchSync(query: ListQuery, source: SyncTriggerSource) {
+        val qGen = queryGeneration
+        val sGen = ++syncGeneration
+        syncJob?.cancel()
+        if (source != SyncTriggerSource.NETWORK_RECOVERY) {
+            networkRetryJob?.cancel()
+            networkRetryJob = null
+        }
+        recentBadgeDecayJob?.cancel()
+        syncJob = viewModelScope.launch {
+            runOnlineSync(query, source, qGen, sGen)
+        }
+    }
+
+    private suspend fun runOnlineSync(
+        query: ListQuery,
+        source: SyncTriggerSource,
+        expectedQueryGen: Long,
+        expectedSyncGen: Long,
+    ) {
+        stateFlow.update { current ->
+            current.copy(
+                loading = source == SyncTriggerSource.MANUAL || !current.initialized,
+                error = null,
+                loadMoreError = null,
+                syncStatus = MailSyncStatus.Syncing(source, lastKnownSyncedAtMillis),
+            )
+        }
         try {
-            val online = tryRefresh(userQuery)
-            if (online != null) {
-                stateFlow.update { it.copy(offline = false, error = null) }
-                if (manual) currentStamp()?.let { stamp -> runCatching { prefetchScheduler.trigger(stamp, TriggerReason.MANUAL_REFRESH) } }
-                return@withLock
+            val flow = mailRepository.list(query)
+            mailRepository.refresh()
+            if (expectedQueryGen != queryGeneration || expectedSyncGen != syncGeneration) return
+            val window = flow.first()
+            if (expectedQueryGen != queryGeneration || expectedSyncGen != syncGeneration) return
+
+            if (usingCachedPaging) {
+                loadMoreJob?.cancel()
+                loadMoreJob = null
+                usingCachedPaging = false
+                cachedOffset = 0
+            }
+
+            if (flow !== displayedFlow) {
+                collectJob?.cancel()
+                displayedQuery = query
+                displayedFlow = flow
+                collectJob = viewModelScope.launch {
+                    flow.distinctUntilChanged().collect { nextWindow ->
+                        if (expectedQueryGen == queryGeneration && displayedFlow === flow) {
+                            onOnlineWindow(nextWindow)
+                        }
+                    }
+                }
+            } else {
+                displayedQuery = query
+            }
+
+            val nextStatus = if (window.failedSources.isNotEmpty()) {
+                MailSyncStatus.PartialFailure(window.failedSources.size, lastKnownSyncedAtMillis)
+            } else {
+                val now = clockMillis()
+                lastKnownSyncedAtMillis = now
+                MailSyncStatus.Synced(syncedAtMillis = now, recent = true)
+            }
+            stateFlow.update { current ->
+                current.copy(
+                    items = window.items,
+                    partialSources = window.failedSources,
+                    orderingComplete = window.orderingComplete,
+                    endReached = window.endReached,
+                    loading = false,
+                    loadingMore = false,
+                    initialized = true,
+                    error = null,
+                    loadMoreError = null,
+                    offline = false,
+                    syncStatus = nextStatus,
+                )
+            }
+            if (nextStatus is MailSyncStatus.Synced) {
+                scheduleRecentBadgeDecay(nextStatus.syncedAtMillis)
+            }
+            if (previewsWanted) {
+                viewModelScope.launch { updatePreviews(window.items) }
+            }
+            if (source == SyncTriggerSource.MANUAL) {
+                currentStamp()?.let { stamp ->
+                    runCatchingSuspend { prefetchScheduler.trigger(stamp, TriggerReason.MANUAL_REFRESH) }
+                }
             }
         } catch (cancelled: CancellationException) {
             throw cancelled
-        } catch (failure: AppFailureException) {
-            val showingOnlineWindow = displayedQuery?.cachedOnly == false && stateFlow.value.items.isNotEmpty()
-            if (failure.failure == AppFailure.Network && !userQuery.cachedOnly && !showingOnlineWindow) {
-                // Keep reading what is on this device; say so once instead of per row.
-                val cachedQuery = userQuery.copy(cachedOnly = true)
-                val shown = runCatching { tryRefresh(cachedQuery) }.getOrNull()
-                stateFlow.update {
-                    it.copy(offline = true, error = if (shown == null) failure.toUiError() else null)
-                }
-            } else {
-                restoreDisplayed()
-                stateFlow.update { it.copy(error = failure.toUiError()) }
-            }
         } catch (failure: Exception) {
-            restoreDisplayed()
-            stateFlow.update { it.copy(error = failure.toUiError()) }
-        } finally {
-            stateFlow.update { it.copy(loading = false, initialized = true) }
+            if (expectedQueryGen != queryGeneration || expectedSyncGen != syncGeneration) return
+            if (displayedFlow != null && displayedQuery != null && displayedQuery != query) {
+                restoreDisplayed()
+            }
+            val uiError = failure.toUiError()
+            val isOffline = uiError.failure == AppFailure.Network
+            val nextStatus = failureToSyncStatus(uiError, lastKnownSyncedAtMillis)
+            stateFlow.update { current ->
+                current.copy(
+                    loading = false,
+                    initialized = true,
+                    offline = isOffline,
+                    error = if (isOffline && current.items.isNotEmpty()) null else uiError,
+                    syncStatus = nextStatus,
+                )
+            }
         }
     }
 
-    /**
-     * Activates [query] in the repository and refreshes it; only on success does the screen switch
-     * to that window. Returns the query on success, rethrows on failure.
-     */
-    private suspend fun tryRefresh(query: ListQuery): ListQuery? {
-        val flow = mailRepository.list(query)
-        mailRepository.refresh()
-        if (flow !== displayedFlow) {
-            collectJob?.cancel()
-            displayedQuery = query
-            displayedFlow = flow
-            collectJob = viewModelScope.launch { flow.collect(::onWindow) }
+    private fun retryFailedSourcesInternal(source: SyncTriggerSource) {
+        val flow = displayedFlow
+        if (flow == null || usingCachedPaging) {
+            launchSync(stateFlow.value.query, source)
+            return
         }
-        return query
+        val qGen = queryGeneration
+        val sGen = ++syncGeneration
+        syncJob?.cancel()
+        if (source != SyncTriggerSource.NETWORK_RECOVERY) {
+            networkRetryJob?.cancel()
+            networkRetryJob = null
+        }
+        recentBadgeDecayJob?.cancel()
+        syncJob = viewModelScope.launch {
+            stateFlow.update { current ->
+                current.copy(
+                    error = null,
+                    loadMoreError = null,
+                    syncStatus = MailSyncStatus.Syncing(source, lastKnownSyncedAtMillis),
+                )
+            }
+            try {
+                mailRepository.retryFailed()
+                if (qGen != queryGeneration || sGen != syncGeneration) return@launch
+                val window = flow.first()
+                if (qGen != queryGeneration || sGen != syncGeneration) return@launch
+                val nextStatus = if (window.failedSources.isNotEmpty()) {
+                    MailSyncStatus.PartialFailure(window.failedSources.size, lastKnownSyncedAtMillis)
+                } else {
+                    val now = clockMillis()
+                    lastKnownSyncedAtMillis = now
+                    MailSyncStatus.Synced(syncedAtMillis = now, recent = true)
+                }
+                stateFlow.update { current ->
+                    current.copy(
+                        items = window.items,
+                        partialSources = window.failedSources,
+                        orderingComplete = window.orderingComplete,
+                        endReached = window.endReached,
+                        error = null,
+                        offline = false,
+                        syncStatus = nextStatus,
+                    )
+                }
+                if (nextStatus is MailSyncStatus.Synced) {
+                    scheduleRecentBadgeDecay(nextStatus.syncedAtMillis)
+                }
+                if (previewsWanted) {
+                    viewModelScope.launch { updatePreviews(window.items) }
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                if (qGen != queryGeneration || sGen != syncGeneration) return@launch
+                val uiError = failure.toUiError()
+                val isOffline = uiError.failure == AppFailure.Network
+                stateFlow.update { current ->
+                    current.copy(
+                        offline = isOffline,
+                        error = if (isOffline && current.items.isNotEmpty()) null else uiError,
+                        syncStatus = failureToSyncStatus(uiError, lastKnownSyncedAtMillis),
+                    )
+                }
+            }
+        }
     }
 
-    /**
-     * After a failed attempt with another query the repository's single active session no longer
-     * matches the shown window; re-activate it so paging keeps feeding what is on screen.
-     */
+    private fun scheduleRecentBadgeDecay(syncedAtMillis: Long) {
+        recentBadgeDecayJob?.cancel()
+        recentBadgeDecayJob = viewModelScope.launch {
+            delay(recentSyncDurationMillis)
+            stateFlow.update { current ->
+                val status = current.syncStatus
+                if (status is MailSyncStatus.Synced && status.recent && status.syncedAtMillis == syncedAtMillis) {
+                    current.copy(syncStatus = status.copy(recent = false))
+                } else {
+                    current
+                }
+            }
+        }
+    }
+
+    private fun executeQuickSearch(
+        keywords: String,
+        requestedScope: SearchScope,
+        requestedFallbackReason: QuickSearchFallbackReason?,
+        append: Boolean,
+        allowAutoFallback: Boolean,
+        nextPage: Int = 1,
+    ) {
+        val repo = searchRepository ?: return
+        val token = ++quickSearchGeneration
+        quickSearchJob?.cancel()
+
+        val query = buildQuickSearchQuery(keywords, stateFlow.value.query, page = nextPage)
+        if (!append) {
+            quickSearchLastQuery = null
+            stateFlow.update { current ->
+                val preserveResults = current.quickSearch.submittedKeywords == keywords &&
+                    current.quickSearch.scope == requestedScope
+                current.copy(
+                    quickSearch = current.quickSearch.copy(
+                        submittedKeywords = keywords,
+                        active = true,
+                        scope = requestedScope,
+                        fallbackReason = if (requestedScope == SearchScope.LOCAL_CACHE) requestedFallbackReason else null,
+                        results = if (preserveResults) current.quickSearch.results else emptyList(),
+                        estimatedTotal = if (preserveResults) current.quickSearch.estimatedTotal else 0L,
+                        loading = true,
+                        loadingMore = false,
+                        endReached = true,
+                        error = null,
+                    ),
+                )
+            }
+        } else {
+            stateFlow.update { current ->
+                current.copy(
+                    quickSearch = current.quickSearch.copy(
+                        loadingMore = true,
+                        error = null,
+                    ),
+                )
+            }
+        }
+
+        quickSearchJob = viewModelScope.launch {
+            try {
+                val result = repo.search(query, requestedScope)
+                if (quickSearchGeneration != token) return@launch
+                quickSearchLastQuery = query
+                stateFlow.update { current ->
+                    if (quickSearchGeneration != token) return@update current
+                    val merged = if (append && current.quickSearch.scope == result.scope) {
+                        val seen = current.quickSearch.results.mapTo(HashSet()) { it.key.id }
+                        current.quickSearch.results + result.page.items.filter { seen.add(it.key.id) }
+                    } else {
+                        result.page.items
+                    }
+                    current.copy(
+                        quickSearch = current.quickSearch.copy(
+                            submittedKeywords = keywords,
+                            active = true,
+                            scope = result.scope,
+                            fallbackReason = if (result.scope == SearchScope.LOCAL_CACHE) requestedFallbackReason else null,
+                            results = merged,
+                            estimatedTotal = result.page.estimatedTotal,
+                            loading = false,
+                            loadingMore = false,
+                            endReached = result.page.items.size < query.limit,
+                            error = null,
+                        ),
+                    )
+                }
+                if (previewsWanted && result.page.items.isNotEmpty()) {
+                    viewModelScope.launch { updatePreviews(result.page.items) }
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                if (quickSearchGeneration != token) return@launch
+                val appFailure = (failure as? AppFailureException)?.failure
+                if (requestedScope == SearchScope.ONLINE && appFailure == AppFailure.CapabilityDenied) {
+                    sharedOnlineDenied.value = true
+                    if (!append && allowAutoFallback) {
+                        runQuickSearchLocalFallback(
+                            repo = repo,
+                            keywords = keywords,
+                            reason = QuickSearchFallbackReason.ONLINE_DENIED,
+                            token = token,
+                        )
+                    } else {
+                        stateFlow.update { current ->
+                            if (quickSearchGeneration != token) return@update current
+                            current.copy(
+                                quickSearch = current.quickSearch.copy(
+                                    loading = false,
+                                    loadingMore = false,
+                                    onlineDenied = true,
+                                    error = UiError(R.string.search_online_denied, AppFailure.CapabilityDenied),
+                                ),
+                            )
+                        }
+                    }
+                } else if (requestedScope == SearchScope.ONLINE && appFailure == AppFailure.Network && !append && allowAutoFallback) {
+                    runQuickSearchLocalFallback(
+                        repo = repo,
+                        keywords = keywords,
+                        reason = QuickSearchFallbackReason.OFFLINE,
+                        token = token,
+                    )
+                } else {
+                    stateFlow.update { current ->
+                        if (quickSearchGeneration != token) return@update current
+                        current.copy(
+                            quickSearch = current.quickSearch.copy(
+                                loading = false,
+                                loadingMore = false,
+                                error = failure.toUiError(),
+                            ),
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    private suspend fun runQuickSearchLocalFallback(
+        repo: SearchRepository,
+        keywords: String,
+        reason: QuickSearchFallbackReason,
+        token: Long,
+    ) {
+        val localQuery = buildQuickSearchQuery(keywords, stateFlow.value.query, page = 1)
+        try {
+            val localResult = repo.search(localQuery, SearchScope.LOCAL_CACHE)
+            if (quickSearchGeneration != token) return
+            quickSearchLastQuery = localQuery
+            stateFlow.update { current ->
+                if (quickSearchGeneration != token) return@update current
+                current.copy(
+                    quickSearch = current.quickSearch.copy(
+                        submittedKeywords = keywords,
+                        active = true,
+                        scope = SearchScope.LOCAL_CACHE,
+                        fallbackReason = reason,
+                        results = localResult.page.items,
+                        estimatedTotal = localResult.page.estimatedTotal,
+                        loading = false,
+                        loadingMore = false,
+                        endReached = localResult.page.items.size < localQuery.limit,
+                        error = null,
+                        onlineDenied = current.quickSearch.onlineDenied || reason == QuickSearchFallbackReason.ONLINE_DENIED,
+                    ),
+                )
+            }
+            if (previewsWanted && localResult.page.items.isNotEmpty()) {
+                viewModelScope.launch { updatePreviews(localResult.page.items) }
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (localFailure: Exception) {
+            if (quickSearchGeneration != token) return
+            stateFlow.update { current ->
+                if (quickSearchGeneration != token) return@update current
+                current.copy(
+                    quickSearch = current.quickSearch.copy(
+                        submittedKeywords = keywords,
+                        active = true,
+                        scope = SearchScope.LOCAL_CACHE,
+                        fallbackReason = reason,
+                        results = emptyList(),
+                        estimatedTotal = 0L,
+                        loading = false,
+                        loadingMore = false,
+                        endReached = true,
+                        error = localFailure.toUiError(),
+                        onlineDenied = current.quickSearch.onlineDenied || reason == QuickSearchFallbackReason.ONLINE_DENIED,
+                    ),
+                )
+            }
+        }
+    }
+
+    private fun buildQuickSearchQuery(
+        keywords: String,
+        listQuery: ListQuery,
+        page: Int,
+    ): SearchQuery {
+        val normalizedMailbox = listQuery.mailbox
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+            ?.let { raw -> runCatching { normalizeSenderAddress(raw) }.getOrNull() ?: raw }
+        return SearchQuery(
+            keywords = keywords,
+            sources = listQuery.sourceIds,
+            mailboxes = setOfNotNull(normalizedMailbox),
+            sort = SearchSort.DATE_DESC,
+            page = page,
+            limit = SEARCH_PAGE_SIZE,
+        )
+    }
+
     private suspend fun restoreDisplayed() {
         val shown = displayedQuery ?: return
         if (mailRepository.list(shown) !== displayedFlow) {
-            runCatching { tryRefresh(shown) }
+            runCatchingSuspend {
+                val flow = mailRepository.list(shown)
+                mailRepository.refresh()
+                displayedFlow = flow
+            }
         }
     }
 
-    private suspend fun onWindow(window: MailWindow) {
-        stateFlow.update {
-            it.copy(
+    private suspend fun onOnlineWindow(window: MailWindow) {
+        stateFlow.update { current ->
+            val nextStatus = if (window.failedSources.isNotEmpty() && current.syncStatus !is MailSyncStatus.Syncing) {
+                MailSyncStatus.PartialFailure(window.failedSources.size, lastKnownSyncedAtMillis)
+            } else {
+                current.syncStatus
+            }
+            current.copy(
                 items = window.items,
                 partialSources = window.failedSources,
                 orderingComplete = window.orderingComplete,
                 endReached = window.endReached,
+                syncStatus = nextStatus,
             )
         }
         if (previewsWanted) updatePreviews(window.items)
@@ -239,7 +981,30 @@ class MailListViewModel(
     private suspend fun updatePreviews(items: List<MailSummary>) {
         val missing = items.map { it.key.id }.filter { it !in stateFlow.value.previews }
         if (missing.isEmpty()) return
-        val loaded = runCatching { loadPreviews(missing) }.getOrDefault(emptyMap())
+        val loaded = runCatchingSuspend { loadPreviews(missing) }.orEmpty()
         if (loaded.isNotEmpty()) stateFlow.update { it.copy(previews = it.previews + loaded) }
+    }
+
+    private fun failureToSyncStatus(uiError: UiError, lastSyncedAtMillis: Long?): MailSyncStatus =
+        when (uiError.failure) {
+            AppFailure.Network -> MailSyncStatus.Offline(lastSyncedAtMillis)
+            AppFailure.Authentication -> MailSyncStatus.AuthRequired(lastSyncedAtMillis)
+            else -> MailSyncStatus.Error(uiError, lastSyncedAtMillis)
+        }
+
+    private suspend inline fun <T> runCatchingSuspend(block: () -> T): T? =
+        try {
+            block()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            null
+        }
+
+    private companion object {
+        const val CACHE_PAGE_SIZE = MergedSourcePager.DEFAULT_PAGE_SIZE
+        const val SEARCH_PAGE_SIZE = 50
+        const val DEFAULT_RECENT_SYNC_DURATION_MILLIS = 2_500L
+        const val DEFAULT_NETWORK_RETRY_DEBOUNCE_MILLIS = 800L
     }
 }
