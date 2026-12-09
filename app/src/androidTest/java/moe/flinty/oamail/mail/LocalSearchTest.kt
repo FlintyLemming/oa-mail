@@ -27,6 +27,7 @@ import moe.flinty.oamail.core.SessionStamp
 import moe.flinty.oamail.state.UserStateDatabase
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -89,7 +90,7 @@ class LocalSearchTest {
     }
 
     @Test
-    fun matchesChineseSubstringAndCaseFoldedLatinAndTreatsSpecialCharsLiterally() = runBlocking {
+    fun matchesChineseSubstringAndCaseFoldedLatinAndTreatsSpecialCharsLiterally() = runBlocking<Unit> {
         insertMails(
             entity(
                 id = "m-cn",
@@ -116,7 +117,7 @@ class LocalSearchTest {
         )
 
         val localSearch = LocalSearch(identity)
-        cacheManager.readExistingCache(stamp) { db ->
+        val ran = cacheManager.readExistingCache(stamp) { db ->
             val cnHit = localSearch.search(db, SearchQuery(keywords = "财务"))
             assertEquals(listOf("m-cn"), cnHit.items.map { it.key.id })
             assertEquals(1L, cnHit.estimatedTotal)
@@ -137,10 +138,11 @@ class LocalSearchTest {
             val quoteHit = localSearch.search(db, SearchQuery(keywords = "'quoted' \"item\""))
             assertEquals(listOf("m-special"), quoteHit.items.map { it.key.id })
         }
+        assertNotNull("Expected cache database to exist for local search", ran)
     }
 
     @Test
-    fun evictedMailIsNotRecalledAndFiltersRespectUtcUnknownAttachmentsSourcesAndCachedOnly() = runBlocking {
+    fun evictedMailIsNotRecalledAndFiltersRespectUtcUnknownAttachmentsSourcesAndCachedOnly() = runBlocking<Unit> {
         insertMails(
             entity(
                 id = "m-dec8-start",
@@ -280,7 +282,7 @@ class LocalSearchTest {
     }
 
     @Test
-    fun mailRepositoryPersistsMetadataPreservingReadyBodyAndServesCachedOnly() = runBlocking {
+    fun mailRepositoryPersistsMetadataPreservingReadyBodyAndServesCachedOnly() = runBlocking<Unit> {
         // Seed a READY mail with extracted body text.
         insertMails(
             entity(
@@ -401,7 +403,7 @@ class LocalSearchTest {
         extraSources: List<String> = emptyList(),
         subject: String? = null,
         senderAddress: String? = "sender@example.test",
-        recipients: List<String> = listOf("reader@example.test"),
+        recipients: List<String> = emptyList(),
         sentAt: Instant? = Instant.parse("2026-12-08T10:00:00Z"),
         archivedAt: Instant? = Instant.parse("2026-12-08T10:01:00Z"),
         attachments: AttachmentPresence = AttachmentPresence.UNKNOWN,

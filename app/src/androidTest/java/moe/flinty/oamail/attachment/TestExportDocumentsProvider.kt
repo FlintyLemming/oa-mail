@@ -1,13 +1,19 @@
 package moe.flinty.oamail.attachment
 
+import android.Manifest
+import android.content.ContentResolver
 import android.content.Context
+import android.content.ContextWrapper
+import android.content.pm.ProviderInfo
 import android.database.Cursor
 import android.database.MatrixCursor
 import android.net.Uri
+import android.os.Build
 import android.os.CancellationSignal
 import android.os.ParcelFileDescriptor
 import android.provider.DocumentsContract
 import android.provider.DocumentsProvider
+import androidx.annotation.RequiresApi
 import java.io.FileNotFoundException
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
@@ -156,10 +162,29 @@ class TestExportDocumentsProvider : DocumentsProvider() {
         private val documents = ConcurrentHashMap<String, DocumentState>()
         val deletedDocIds: MutableSet<String> = CopyOnWriteArraySet()
 
-        fun authority(testContext: Context): String = "${testContext.packageName}.test.documents"
+        fun authority(context: Context): String = "${context.packageName}.test.documents"
+
+        @RequiresApi(Build.VERSION_CODES.Q)
+        fun createWrappedResolver(context: Context): ContentResolver {
+            val appContext = context.applicationContext
+            val providerContext = object : ContextWrapper(appContext) {
+                override fun revokeUriPermission(uri: Uri?, modeFlags: Int) = Unit
+                override fun revokeUriPermission(targetPackage: String?, uri: Uri?, modeFlags: Int) = Unit
+            }
+            val providerInfo = ProviderInfo().apply {
+                authority = authority(appContext)
+                exported = true
+                grantUriPermissions = true
+                readPermission = Manifest.permission.MANAGE_DOCUMENTS
+                writePermission = Manifest.permission.MANAGE_DOCUMENTS
+            }
+            val provider = TestExportDocumentsProvider()
+            provider.attachInfo(providerContext, providerInfo)
+            return ContentResolver.wrap(provider)
+        }
 
         fun createDocument(
-            testContext: Context,
+            context: Context,
             id: String,
             displayName: String = "export.bin",
             mimeType: String = "application/octet-stream",
@@ -168,7 +193,7 @@ class TestExportDocumentsProvider : DocumentsProvider() {
             val state = DocumentState(id, displayName, mimeType, failAfterBytes)
             documents[id] = state
             deletedDocIds.remove(id)
-            val uri = DocumentsContract.buildDocumentUri(authority(testContext), id)
+            val uri = DocumentsContract.buildDocumentUri(authority(context), id)
             return uri to state
         }
 

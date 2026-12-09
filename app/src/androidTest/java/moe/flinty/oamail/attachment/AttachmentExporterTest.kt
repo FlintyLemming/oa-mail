@@ -1,10 +1,11 @@
 package moe.flinty.oamail.attachment
 
+import android.content.ContentResolver
 import android.content.Context
 import android.content.ContextWrapper
+import android.os.Build
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
-import androidx.test.platform.app.InstrumentationRegistry
 import java.io.BufferedReader
 import java.io.File
 import java.io.InputStreamReader
@@ -43,6 +44,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
+import org.junit.Assume.assumeTrue
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -50,7 +52,7 @@ import org.junit.runner.RunWith
 @RunWith(AndroidJUnit4::class)
 class AttachmentExporterTest {
     private lateinit var baseContext: Context
-    private lateinit var testContext: Context
+    private lateinit var exportResolver: ContentResolver
     private lateinit var isolatedContext: Context
     private lateinit var tempRoot: File
     private lateinit var vault: CredentialVault
@@ -180,7 +182,6 @@ class AttachmentExporterTest {
     fun setUp() {
         TestExportDocumentsProvider.reset()
         baseContext = ApplicationProvider.getApplicationContext()
-        testContext = InstrumentationRegistry.getInstrumentation().context
         tempRoot = File(baseContext.cacheDir, "att-exp-test-${UUID.randomUUID()}").apply { mkdirs() }
         val noBackupDir = File(tempRoot, "no_backup").apply { mkdirs() }
         isolatedContext = object : ContextWrapper(baseContext) {
@@ -195,6 +196,11 @@ class AttachmentExporterTest {
             vault = vault,
             sessionRuntime = sessionRuntime,
         )
+        assumeTrue(
+            "In-process DocumentsProvider wrapping requires API 29+",
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q,
+        )
+        exportResolver = TestExportDocumentsProvider.createWrappedResolver(baseContext)
     }
 
     @After
@@ -270,7 +276,7 @@ class AttachmentExporterTest {
             }
 
             val exporter = DefaultAttachmentExporter(
-                contentResolver = testContext.contentResolver,
+                contentResolver = exportResolver,
                 remoteContentSource = remoteSource,
                 downloadCoordinator = coordinator,
                 currentStamp = { stamp },
@@ -281,7 +287,7 @@ class AttachmentExporterTest {
             val usageBefore = handle.cacheManager.usage()
             val objectsBefore = handle.cacheManager.cacheFiles.objectsDir.listFiles()?.size ?: 0
 
-            val (okUri, okDoc) = TestExportDocumentsProvider.createDocument(testContext, "doc-ok")
+            val (okUri, okDoc) = TestExportDocumentsProvider.createDocument(baseContext, "doc-ok")
             val saveResult = exporter.save(key, oversizedRef, okUri)
             assertEquals(SaveResult.SAVED, saveResult)
             assertTrue("Output handle must be closed on completion", okDoc.closedLatch.await(5, TimeUnit.SECONDS))
@@ -297,7 +303,7 @@ class AttachmentExporterTest {
 
             // 2. Interrupted write -> returns FAILED (never SAVED), closes handle, and invokes deleteDocument!
             val (failUri, failDoc) = TestExportDocumentsProvider.createDocument(
-                testContext = testContext,
+                context = baseContext,
                 id = "doc-write-fail",
                 failAfterBytes = 32L * KIB,
             )
@@ -308,7 +314,7 @@ class AttachmentExporterTest {
             assertTrue(TestExportDocumentsProvider.deletedDocIds.contains("doc-write-fail"))
 
             // 3. Cancellation mid-stream -> returns CANCELLED (never SAVED), closes handle, invokes deleteDocument!
-            val (cancelUri, cancelDoc) = TestExportDocumentsProvider.createDocument(testContext, "doc-cancel")
+            val (cancelUri, cancelDoc) = TestExportDocumentsProvider.createDocument(baseContext, "doc-cancel")
             val slowRef = AttachmentRef.Remote(
                 RemoteAttachment(
                     id = "att-slow",

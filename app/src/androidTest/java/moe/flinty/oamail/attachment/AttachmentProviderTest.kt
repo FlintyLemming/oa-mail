@@ -229,12 +229,16 @@ class AttachmentProviderTest {
         assertFalse("URI must not expose mailId", uriText.contains(mailKey.id))
         assertFalse("URI must not expose identity", uriText.contains("provider-user-a"))
 
-        // Malformed encoded variants of a valid token (trailing slash, double slash, percent-encoded segment, empty query) MUST fail!
+        // Malformed encoded variants of a valid token (trailing slash, percent-encoded segment/slash,
+        // dot-dot traversal, empty query/fragment) and forged double-slash URIs MUST fail via ContentResolver!
         for (badUri in listOf(
             "content://$authority/lease/$token/".toUri(),
-            "content://$authority//lease//$token".toUri(),
             "content://$authority/%6cease/$token".toUri(),
+            "content://$authority/lease%2F$token".toUri(),
+            "content://$authority/lease/../lease/$token".toUri(),
             "content://$authority/lease/$token?".toUri(),
+            "content://$authority/lease/$token#".toUri(),
+            "content://$authority//lease//${"b".repeat(64)}".toUri(),
         )) {
             try {
                 resolver.openFileDescriptor(badUri, "r")
@@ -245,6 +249,38 @@ class AttachmentProviderTest {
             try {
                 resolver.query(badUri, null, null, null, null)
                 fail("Malformed lease URI '$badUri' must fail query")
+            } catch (_: SecurityException) {
+                // expected
+            }
+        }
+
+        // Android's ContentProvider.Transport.validateIncomingUri() collapses "//+" to "/" before
+        // dispatching to any ContentProvider method, so double-slash variants of a valid token
+        // reach the provider as canonical "/lease/<token>" when sent through ContentResolver.
+        // Verify directly that both DefaultShareLeaseStore and AttachmentProvider still reject
+        // raw double-slash paths (e.g. on pre-normalization API levels or direct calls).
+        val directProvider = AttachmentProvider()
+        for (doubleSlashUri in listOf(
+            "content://$authority//lease//$token".toUri(),
+            "content://$authority/lease//$token".toUri(),
+        )) {
+            assertNull("Double-slash URI '$doubleSlashUri' must be rejected by parseToken", leaseStore.parseToken(doubleSlashUri))
+            assertNull("Double-slash URI '$doubleSlashUri' must return null getType", directProvider.getType(doubleSlashUri))
+            try {
+                directProvider.openFile(doubleSlashUri, "r")
+                fail("Double-slash URI '$doubleSlashUri' must fail AttachmentProvider.openFile")
+            } catch (_: FileNotFoundException) {
+                // expected
+            }
+            try {
+                directProvider.openAssetFile(doubleSlashUri, "r")
+                fail("Double-slash URI '$doubleSlashUri' must fail AttachmentProvider.openAssetFile")
+            } catch (_: FileNotFoundException) {
+                // expected
+            }
+            try {
+                directProvider.query(doubleSlashUri, null, null, null, null)
+                fail("Double-slash URI '$doubleSlashUri' must fail AttachmentProvider.query")
             } catch (_: SecurityException) {
                 // expected
             }
