@@ -15,6 +15,7 @@ import moe.flinty.oamail.ui.connection.StageStatus
 import moe.flinty.oamail.ui.connection.TestStage
 import moe.flinty.oamail.ui.connection.stagesFor
 import moe.flinty.oamail.ui.connection.stagesForFailure
+import moe.flinty.oamail.ui.mail.HorizontalDragResolution
 import moe.flinty.oamail.ui.mail.MailCardCornerRadii
 import moe.flinty.oamail.ui.mail.MailCardInnerCorner
 import moe.flinty.oamail.ui.mail.MailCardOuterCorner
@@ -23,6 +24,8 @@ import moe.flinty.oamail.ui.mail.MailCardSwipeCorner
 import moe.flinty.oamail.ui.mail.computeSwipePillMetrics
 import moe.flinty.oamail.ui.mail.mailCardCornerRadii
 import moe.flinty.oamail.ui.mail.mailCardPosition
+import moe.flinty.oamail.ui.mail.resolveSwipeDragAxis
+import moe.flinty.oamail.ui.mail.shouldCommitSwipe
 import moe.flinty.oamail.ui.settings.SettingCategory
 import moe.flinty.oamail.ui.settings.SettingsCatalog
 import org.junit.Assert.assertEquals
@@ -224,5 +227,30 @@ class UiLogicTest {
         )
         assertEquals(336f, maxDrag.widthPx, 0.001f)
         assertEquals(60f, maxDrag.heightPx, 0.001f)
+    }
+
+    @Test
+    fun resolveSwipeDragAxisArbitratesDiagonalAndVerticalDrags() {
+        assertEquals(HorizontalDragResolution.PENDING, resolveSwipeDragAxis(10f, 5f, touchSlop = 24f))
+        assertEquals(HorizontalDragResolution.CAPTURE_RIGHT, resolveSwipeDragAxis(26f, 0f, touchSlop = 24f))
+        assertEquals(HorizontalDragResolution.CAPTURE_RIGHT, resolveSwipeDragAxis(26f, 20f, touchSlop = 24f))
+        assertEquals(HorizontalDragResolution.CAPTURE_RIGHT, resolveSwipeDragAxis(24f, -24f, touchSlop = 24f))
+        assertEquals(HorizontalDragResolution.CAPTURE_LEFT, resolveSwipeDragAxis(-28f, 12f, touchSlop = 24f))
+        assertEquals(HorizontalDragResolution.YIELD_VERTICAL, resolveSwipeDragAxis(10f, 26f, touchSlop = 24f))
+        assertEquals(HorizontalDragResolution.YIELD_VERTICAL, resolveSwipeDragAxis(-15f, -25f, touchSlop = 24f))
+    }
+
+    @Test
+    fun shouldCommitSwipeEvaluatesDistanceAndFlingVelocity() {
+        assertFalse(shouldCommitSwipe(offsetPx = 0f, rowWidthPx = 1000f, velocityXPxPerSec = 3000f, flingCommitVelocityPxPerSec = 2000f))
+        assertFalse(shouldCommitSwipe(offsetPx = 400f, rowWidthPx = 0f, velocityXPxPerSec = 3000f, flingCommitVelocityPxPerSec = 2000f))
+        assertFalse(shouldCommitSwipe(offsetPx = 200f, rowWidthPx = 1000f, velocityXPxPerSec = 400f, flingCommitVelocityPxPerSec = 2000f))
+        assertTrue(shouldCommitSwipe(offsetPx = 350f, rowWidthPx = 1000f, velocityXPxPerSec = 0f, flingCommitVelocityPxPerSec = 2000f))
+        // Short 15% drag must never commit even with high velocity.
+        assertFalse(shouldCommitSwipe(offsetPx = 150f, rowWidthPx = 1000f, velocityXPxPerSec = 4000f, flingCommitVelocityPxPerSec = 2000f))
+        // Crisp 25% rightward flick above velocity threshold commits cleanly.
+        assertTrue(shouldCommitSwipe(offsetPx = 250f, rowWidthPx = 1000f, velocityXPxPerSec = 2500f, flingCommitVelocityPxPerSec = 2000f))
+        // Reversed leftward flick below distance threshold does not commit.
+        assertFalse(shouldCommitSwipe(offsetPx = 250f, rowWidthPx = 1000f, velocityXPxPerSec = -2500f, flingCommitVelocityPxPerSec = 2000f))
     }
 }

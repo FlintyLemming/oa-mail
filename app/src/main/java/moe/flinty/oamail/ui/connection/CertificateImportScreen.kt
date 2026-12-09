@@ -4,32 +4,40 @@ import android.net.Uri
 import android.provider.OpenableColumns
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.shape.CornerSize
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.IconButtonDefaults
+import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SegmentedListItem
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
@@ -43,7 +51,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
@@ -84,12 +91,13 @@ fun CertificateImportScreen(
         context.contentResolver.openInputStream(uri) ?: throw FileNotFoundException()
     }
 
+    val motionScheme = MaterialTheme.motionScheme
     Scaffold(
         topBar = {
             TopAppBar(
                 title = { Text(stringResource(R.string.cert_import_title)) },
                 navigationIcon = {
-                    IconButton(onClick = onClose) {
+                    IconButton(onClick = onClose, shapes = IconButtonDefaults.shapes()) {
                         Icon(painterResource(R.drawable.ic_arrow_back), stringResource(R.string.action_back))
                     }
                 },
@@ -106,7 +114,11 @@ fun CertificateImportScreen(
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Text(stringResource(R.string.cert_import_body), style = MaterialTheme.typography.bodyMedium)
-            FilledTonalButton(onClick = { picker.launch(PKCS12_TYPES) }, enabled = !state.certificateBusy) {
+            FilledTonalButton(
+                onClick = { picker.launch(PKCS12_TYPES) },
+                shapes = ButtonDefaults.shapes(),
+                enabled = !state.certificateBusy,
+            ) {
                 Text(stringResource(R.string.cert_pick_file))
             }
             Text(
@@ -127,35 +139,68 @@ fun CertificateImportScreen(
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrectEnabled = false),
                 modifier = Modifier.fillMaxWidth(),
             )
-            if (state.aliasChoices.isNotEmpty()) {
-                Text(stringResource(R.string.cert_choose_alias), style = MaterialTheme.typography.titleSmall)
-                Column(Modifier.selectableGroup()) {
-                    state.aliasChoices.forEach { option ->
-                        Row(
-                            Modifier
-                                .fillMaxWidth()
-                                .heightIn(min = 48.dp)
-                                .selectable(
-                                    selected = chosenAlias == option.alias,
-                                    role = Role.RadioButton,
-                                    onClick = { chosenAlias = option.alias },
-                                )
-                                .padding(vertical = 6.dp),
-                            verticalAlignment = Alignment.CenterVertically,
+            AnimatedVisibility(
+                visible = state.aliasChoices.isNotEmpty(),
+                enter = expandVertically(animationSpec = motionScheme.defaultSpatialSpec()) +
+                    fadeIn(animationSpec = motionScheme.defaultEffectsSpec()),
+                exit = shrinkVertically(animationSpec = motionScheme.fastSpatialSpec()) +
+                    fadeOut(animationSpec = motionScheme.fastEffectsSpec()),
+            ) {
+                if (state.aliasChoices.isNotEmpty()) {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(stringResource(R.string.cert_choose_alias), style = MaterialTheme.typography.titleSmall)
+                        val baseShapes = ListItemDefaults.shapes(
+                            shape = RoundedCornerShape(4.dp),
+                            pressedShape = RoundedCornerShape(12.dp),
+                            selectedShape = RoundedCornerShape(16.dp),
+                        )
+                        Column(
+                            Modifier.selectableGroup(),
+                            verticalArrangement = Arrangement.spacedBy(ListItemDefaults.SegmentedGap),
                         ) {
-                            RadioButton(selected = chosenAlias == option.alias, onClick = null)
-                            Spacer(Modifier.width(12.dp))
-                            Column(Modifier.weight(1f)) {
-                                Text(option.subject, style = MaterialTheme.typography.bodyMedium)
-                                Text(
-                                    stringResource(
-                                        R.string.cert_validity,
-                                        formatFullTime(option.notBefore).orEmpty(),
-                                        formatFullTime(option.notAfter).orEmpty(),
-                                    ),
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            state.aliasChoices.forEachIndexed { index, option ->
+                                val isSelected = chosenAlias == option.alias
+                                val segmented = ListItemDefaults.segmentedShapes(
+                                    index = index,
+                                    count = state.aliasChoices.size,
+                                    defaultShapes = baseShapes,
                                 )
+                                val outer = CornerSize(20.dp)
+                                val inner = CornerSize(4.dp)
+                                val top = if (index == 0) outer else inner
+                                val bottom = if (index == state.aliasChoices.lastIndex) outer else inner
+                                val shapes = segmented.copy(
+                                    shape = RoundedCornerShape(topStart = top, topEnd = top, bottomEnd = bottom, bottomStart = bottom),
+                                    pressedShape = RoundedCornerShape(12.dp),
+                                )
+                                SegmentedListItem(
+                                    selected = isSelected,
+                                    onClick = { chosenAlias = option.alias },
+                                    shapes = shapes,
+                                    colors = ListItemDefaults.segmentedColors(
+                                        containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+                                        contentColor = MaterialTheme.colorScheme.onSurface,
+                                        supportingContentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        selectedContainerColor = MaterialTheme.colorScheme.secondaryContainer,
+                                        selectedContentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                                        selectedSupportingContentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                                    ),
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                                    modifier = Modifier.fillMaxWidth(),
+                                    leadingContent = { RadioButton(selected = isSelected, onClick = null) },
+                                    supportingContent = {
+                                        Text(
+                                            stringResource(
+                                                R.string.cert_validity,
+                                                formatFullTime(option.notBefore).orEmpty(),
+                                                formatFullTime(option.notAfter).orEmpty(),
+                                            ),
+                                            style = MaterialTheme.typography.bodySmall,
+                                        )
+                                    },
+                                ) {
+                                    Text(option.subject, style = MaterialTheme.typography.bodyMedium)
+                                }
                             }
                         }
                     }
@@ -168,6 +213,7 @@ fun CertificateImportScreen(
                 val choosing = state.aliasChoices.isNotEmpty()
                 Button(
                     onClick = { onImport(open, if (choosing) chosenAlias else null) },
+                    shapes = ButtonDefaults.shapes(),
                     enabled = !state.certificateBusy && selected != null && (!choosing || chosenAlias != null),
                 ) {
                     Text(stringResource(if (choosing) R.string.cert_use_selected else R.string.cert_import_action))

@@ -17,23 +17,35 @@ data class ReadFacts(
 fun resolveReadStatus(
     facts: ReadFacts,
     baseline: Instant,
-    hasOverride: Boolean,
+    overrideRead: Boolean?,
 ): ReadStatus {
-    if (hasOverride) return ReadStatus.READ
+    if (overrideRead != null) return if (overrideRead) ReadStatus.READ else ReadStatus.UNREAD
     if (facts.sentAt != null && !facts.sentAt.isAfter(baseline)) return ReadStatus.READ
     if (facts.archivedAt != null && !facts.archivedAt.isAfter(baseline)) return ReadStatus.READ
     return if (facts.sentAt != null && facts.archivedAt != null) ReadStatus.UNREAD
     else ReadStatus.UNKNOWN
 }
 
+fun resolveReadStatus(
+    facts: ReadFacts,
+    baseline: Instant,
+    hasOverride: Boolean,
+): ReadStatus = resolveReadStatus(
+    facts = facts,
+    baseline = baseline,
+    overrideRead = if (hasOverride) true else null,
+)
+
 data class UndoReadToken(
     val key: MailKey,
     val appliedVersion: Long,
     val previous: ReadRecordEntity?,
+    val targetStatus: ReadStatus = ReadStatus.READ,
 )
 
 interface ReadStateStore {
     suspend fun markSwipe(key: MailKey, facts: ReadFacts): UndoReadToken?
+    suspend fun toggleSwipe(key: MailKey, facts: ReadFacts): UndoReadToken? = markSwipe(key, facts)
     suspend fun markOpened(key: MailKey)
     suspend fun undo(token: UndoReadToken): Boolean
     fun observe(key: MailKey, facts: ReadFacts): Flow<ReadStatus>
@@ -51,13 +63,36 @@ class DefaultReadStateStore(
         requireScoped(key)
         return database.withTransaction {
             val existing = readRecordDao.findByMailId(key.id)
-            val status = resolveReadStatus(facts, baseline, hasOverride = existing != null)
+            val status = resolveReadStatus(facts, baseline, overrideRead = existing?.read)
             if (status != ReadStatus.UNREAD) {
                 return@withTransaction null
             }
             val nextVersion = nextVersionLocked()
-            readRecordDao.upsert(ReadRecordEntity(mailId = key.id, version = nextVersion))
-            UndoReadToken(key = key, appliedVersion = nextVersion, previous = existing)
+            readRecordDao.upsert(ReadRecordEntity(mailId = key.id, version = nextVersion, read = true))
+            UndoReadToken(
+                key = key,
+                appliedVersion = nextVersion,
+                previous = existing,
+                targetStatus = ReadStatus.READ,
+            )
+        }
+    }
+
+    override suspend fun toggleSwipe(key: MailKey, facts: ReadFacts): UndoReadToken? {
+        requireScoped(key)
+        return database.withTransaction {
+            val existing = readRecordDao.findByMailId(key.id)
+            val status = resolveReadStatus(facts, baseline, overrideRead = existing?.read)
+            val targetRead = status == ReadStatus.UNREAD
+            val targetStatus = if (targetRead) ReadStatus.READ else ReadStatus.UNREAD
+            val nextVersion = nextVersionLocked()
+            readRecordDao.upsert(ReadRecordEntity(mailId = key.id, version = nextVersion, read = targetRead))
+            UndoReadToken(
+                key = key,
+                appliedVersion = nextVersion,
+                previous = existing,
+                targetStatus = targetStatus,
+            )
         }
     }
 
@@ -65,7 +100,7 @@ class DefaultReadStateStore(
         requireScoped(key)
         database.withTransaction {
             val nextVersion = nextVersionLocked()
-            readRecordDao.upsert(ReadRecordEntity(mailId = key.id, version = nextVersion))
+            readRecordDao.upsert(ReadRecordEntity(mailId = key.id, version = nextVersion, read = true))
         }
     }
 
@@ -83,7 +118,12 @@ class DefaultReadStateStore(
             if (previous == null) {
                 readRecordDao.deleteIfVersion(token.key.id, token.appliedVersion) == 1
             } else {
-                readRecordDao.updateIfVersion(token.key.id, token.appliedVersion, previous.version) == 1
+                readRecordDao.updateIfVersion(
+                    mailId = token.key.id,
+                    expectedVersion = token.appliedVersion,
+                    restoredVersion = previous.version,
+                    restoredRead = previous.read,
+                ) == 1
             }
         }
     }
@@ -91,7 +131,7 @@ class DefaultReadStateStore(
     override fun observe(key: MailKey, facts: ReadFacts): Flow<ReadStatus> {
         requireScoped(key)
         return readRecordDao.observeByMailId(key.id)
-            .map { record -> resolveReadStatus(facts, baseline, hasOverride = record != null) }
+            .map { record -> resolveReadStatus(facts, baseline, overrideRead = record?.read) }
             .distinctUntilChanged()
     }
 

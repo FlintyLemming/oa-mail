@@ -60,7 +60,7 @@ class DatabaseFactory(
         file = userStateFile(identity),
         secretName = userStateSecretName(identity),
         callback = userStateSeedCallback,
-        migrations = arrayOf(UserStateDatabase.MIGRATION_1_2),
+        migrations = arrayOf(UserStateDatabase.MIGRATION_1_2, UserStateDatabase.MIGRATION_2_3),
     )
 
     /**

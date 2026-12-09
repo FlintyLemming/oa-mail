@@ -20,6 +20,8 @@ data class ReadRecordEntity(
     val mailId: String,
     @ColumnInfo(name = "version")
     val version: Long,
+    @ColumnInfo(name = "read", defaultValue = "1")
+    val read: Boolean = true,
 )
 
 @Entity(tableName = "operation_counter")

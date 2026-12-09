@@ -10,6 +10,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -49,10 +50,16 @@ fun ImageConsentDialog(
             }
         },
         confirmButton = {
-            TextButton(onClick = onConfirm) { Text(stringResource(R.string.image_consent_confirm)) }
+            TextButton(
+                onClick = onConfirm,
+                shapes = ButtonDefaults.shapes(),
+            ) { Text(stringResource(R.string.image_consent_confirm)) }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) { Text(stringResource(R.string.action_cancel)) }
+            TextButton(
+                onClick = onDismiss,
+                shapes = ButtonDefaults.shapes(),
+            ) { Text(stringResource(R.string.action_cancel)) }
         },
     )
 }
@@ -84,9 +91,15 @@ fun BlockedImagesBanner(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                TextButton(onClick = onShowOnce) { Text(stringResource(R.string.images_show_once)) }
+                TextButton(
+                    onClick = onShowOnce,
+                    shapes = ButtonDefaults.shapes(),
+                ) { Text(stringResource(R.string.images_show_once)) }
                 if (canAllowSender) {
-                    TextButton(onClick = onAllowSender) { Text(stringResource(R.string.images_allow_sender)) }
+                    TextButton(
+                        onClick = onAllowSender,
+                        shapes = ButtonDefaults.shapes(),
+                    ) { Text(stringResource(R.string.images_allow_sender)) }
                 }
             }
             if (!canAllowSender) {

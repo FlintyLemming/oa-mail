@@ -45,8 +45,16 @@ interface ReadRecordDao {
     @Query("DELETE FROM read_record WHERE mailId = :mailId AND version = :expectedVersion")
     suspend fun deleteIfVersion(mailId: String, expectedVersion: Long): Int
 
-    @Query("UPDATE read_record SET version = :restoredVersion WHERE mailId = :mailId AND version = :expectedVersion")
-    suspend fun updateIfVersion(mailId: String, expectedVersion: Long, restoredVersion: Long): Int
+    @Query(
+        "UPDATE read_record SET version = :restoredVersion, read = :restoredRead " +
+            "WHERE mailId = :mailId AND version = :expectedVersion",
+    )
+    suspend fun updateIfVersion(
+        mailId: String,
+        expectedVersion: Long,
+        restoredVersion: Long,
+        restoredRead: Boolean,
+    ): Int
 }
 
 @Dao
@@ -112,7 +120,7 @@ interface PrefetchResultDao {
         PreferencesEntity::class,
         PrefetchResultEntity::class,
     ],
-    version = 2,
+    version = 3,
     exportSchema = true,
 )
 abstract class UserStateDatabase : RoomDatabase() {
@@ -169,6 +177,12 @@ abstract class UserStateDatabase : RoomDatabase() {
                         "`authFailedEpoch`, `updatedAtMillis`" +
                         ") VALUES (1, 0, 0, 0, 'NONE', NULL, NULL, 0, NULL, NULL)",
                 )
+            }
+        }
+
+        val MIGRATION_2_3: Migration = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `read_record` ADD COLUMN `read` INTEGER NOT NULL DEFAULT 1")
             }
         }
     }

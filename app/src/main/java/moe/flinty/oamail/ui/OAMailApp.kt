@@ -1,6 +1,17 @@
 package moe.flinty.oamail.ui
 
-import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.SizeTransform
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -15,6 +26,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -23,6 +35,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -32,11 +45,14 @@ import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
+import kotlin.math.roundToInt
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelStore
 import androidx.lifecycle.ViewModelStoreOwner
@@ -66,6 +82,7 @@ import moe.flinty.oamail.core.AppFailureException
 import moe.flinty.oamail.core.IdentityKey
 import moe.flinty.oamail.core.SessionStamp
 import moe.flinty.oamail.mail.MailSummary
+import moe.flinty.oamail.reader.SafeBodyWebView
 import moe.flinty.oamail.state.Appearance
 import moe.flinty.oamail.state.ThemeMode
 import moe.flinty.oamail.ui.connection.ConnectionEditorRoute
@@ -260,31 +277,57 @@ fun OAMailApp(dependencies: AppDependencies, modifier: Modifier = Modifier) {
     }
     OAMailTheme(darkTheme = dark, dynamicColor = appearance.dynamicColor) {
         Surface(modifier = modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
-            when (val current = state) {
-                AppState.Restoring, AppState.IdentityTransition -> ProgressScreen(
-                    message = if (current == AppState.IdentityTransition) {
-                        R.string.app_identity_transition
-                    } else {
-                        R.string.app_restoring
-                    },
-                )
-                AppState.NeedsConnection -> ConnectionEditorRoute(
-                    dependencies = dependencies,
-                    owner = appViewModel.wizardOwner,
-                    controller = appViewModel,
-                    currentIdentity = null,
-                    startWithCertificate = false,
-                    onClose = null,
-                )
-                AppState.KeyUnavailable -> KeyUnavailableScreen(onReset = appViewModel::resetAfterKeyUnavailable)
-                is AppState.StartupFailed -> StartupFailedScreen(current.error, onRetry = appViewModel::reload)
-                is AppState.Connected -> ConnectedShell(dependencies, current, appViewModel)
+            val motionScheme = MaterialTheme.motionScheme
+            AnimatedContent(
+                targetState = state,
+                modifier = Modifier.fillMaxSize(),
+                contentKey = { appState ->
+                    when (appState) {
+                        AppState.Restoring -> "restoring"
+                        AppState.IdentityTransition -> "identity-transition"
+                        AppState.NeedsConnection -> "needs-connection"
+                        AppState.KeyUnavailable -> "key-unavailable"
+                        is AppState.StartupFailed -> "startup-failed"
+                        is AppState.Connected -> "connected-${appState.stamp.identity}"
+                    }
+                },
+                transitionSpec = {
+                    (fadeIn(animationSpec = motionScheme.defaultEffectsSpec()) +
+                        scaleIn(animationSpec = motionScheme.defaultSpatialSpec(), initialScale = 0.98f))
+                        .togetherWith(fadeOut(animationSpec = motionScheme.fastEffectsSpec()))
+                        .using(SizeTransform(clip = false))
+                },
+                label = "app-state-transition",
+            ) { current ->
+                when (current) {
+                    AppState.Restoring, AppState.IdentityTransition -> ProgressScreen(
+                        message = if (current == AppState.IdentityTransition) {
+                            R.string.app_identity_transition
+                        } else {
+                            R.string.app_restoring
+                        },
+                    )
+                    AppState.NeedsConnection -> ConnectionEditorRoute(
+                        dependencies = dependencies,
+                        owner = appViewModel.wizardOwner,
+                        controller = appViewModel,
+                        currentIdentity = null,
+                        startWithCertificate = false,
+                        onClose = null,
+                    )
+                    AppState.KeyUnavailable -> KeyUnavailableScreen(onReset = appViewModel::resetAfterKeyUnavailable)
+                    is AppState.StartupFailed -> StartupFailedScreen(current.error, onRetry = appViewModel::reload)
+                    is AppState.Connected -> ConnectedShell(dependencies, current, appViewModel)
+                }
             }
             transitionError?.let { error ->
                 AlertDialog(
                     onDismissRequest = appViewModel::consumeTransitionError,
                     confirmButton = {
-                        TextButton(onClick = appViewModel::consumeTransitionError) { Text(stringResource(R.string.action_ok)) }
+                        TextButton(
+                            onClick = appViewModel::consumeTransitionError,
+                            shapes = ButtonDefaults.shapes(),
+                        ) { Text(stringResource(R.string.action_ok)) }
                     },
                     title = { Text(stringResource(R.string.connection_commit_failed)) },
                     text = { Text(stringResource(error.messageRes)) },
@@ -301,13 +344,42 @@ private fun ConnectedShell(
     controller: SessionController,
 ) {
     val scope = connected.scope
+    val context = LocalContext.current
+    LaunchedEffect(Unit) {
+        SafeBodyWebView.warmUp(context)
+    }
+
     val navigation = rememberSaveable(scope.identity, saver = AppNavigationState.saver(scope.identity)) {
         AppNavigationState()
     }
     val holder = rememberSaveableStateHolder()
-    BackHandler(enabled = navigation.canGoBack) { navigation.back() }
 
-    val current = navigation.current
+    val snapshot = navigation.snapshot
+    val backTransition = rememberPredictiveBackTransition(
+        targetState = snapshot,
+        enabled = navigation.canGoBack,
+        peekTarget = navigation::peekBack,
+        onCommitBack = {
+            navigation.back()
+            navigation.snapshot
+        },
+        label = "connected-nav-transition",
+        key = scope.identity,
+    )
+    val zIndexTracker = remember(scope.identity) { NavigationZIndexTracker() }
+    LaunchedEffect(
+        backTransition.transition.currentState,
+        backTransition.transition.targetState,
+        backTransition.isPredictiveBack,
+    ) {
+        if (!backTransition.isPredictiveBack &&
+            backTransition.transition.currentState == backTransition.transition.targetState
+        ) {
+            zIndexTracker.pruneExcept(backTransition.transition.currentState.contentKey)
+        }
+    }
+
+    val motionScheme = MaterialTheme.motionScheme
     val mailLabel = stringResource(R.string.nav_mail)
     val settingsLabel = stringResource(R.string.nav_settings)
     val navItems = remember(mailLabel, settingsLabel) {
@@ -326,43 +398,117 @@ private fun ConnectedShell(
     }
 
     Box(Modifier.fillMaxSize()) {
-        if (current == null) {
-            holder.SaveableStateProvider("root-${navigation.rootTab.name}") {
-                CompositionLocalProvider(LocalViewModelStoreOwner provides scope) {
-                    when (navigation.rootTab) {
-                        RootTab.MAIL -> MailListRoute(dependencies, scope, navigation)
-                        RootTab.SETTINGS -> SettingsRoute(dependencies, scope, controller, navigation)
+        backTransition.transition.AnimatedContent(
+            modifier = Modifier.fillMaxSize(),
+            contentKey = { it.contentKey },
+            transitionSpec = {
+                val targetZIndex = zIndexTracker.resolve(
+                    initialKey = initialState.contentKey,
+                    targetKey = targetState.contentKey,
+                    transition = targetState.transition,
+                    isPredictiveBack = backTransition.isPredictiveBack,
+                )
+                val transform = if (backTransition.isPredictiveBack) {
+                    predictiveBackContentTransform(
+                        swipeEdge = backTransition.swipeEdge,
+                        targetContentZIndex = targetZIndex,
+                    )
+                } else {
+                    val spatial = motionScheme.defaultSpatialSpec<IntOffset>()
+                    val scaleSpec = motionScheme.defaultSpatialSpec<Float>()
+                    val enterFade = motionScheme.defaultEffectsSpec<Float>()
+                    val exitFade = motionScheme.fastEffectsSpec<Float>()
+                    when (targetState.transition) {
+                        NavTransition.PUSH -> {
+                            val enter = slideInHorizontally(animationSpec = spatial) { width -> (width * 0.22f).roundToInt() } +
+                                fadeIn(animationSpec = enterFade)
+                            val exit = slideOutHorizontally(animationSpec = spatial) { width -> -(width * 0.08f).roundToInt() } +
+                                fadeOut(animationSpec = exitFade) +
+                                scaleOut(animationSpec = scaleSpec, targetScale = 0.96f)
+                            enter.togetherWith(exit).apply {
+                                targetContentZIndex = targetZIndex
+                            }
+                        }
+                        NavTransition.POP -> {
+                            val enter = slideInHorizontally(animationSpec = spatial) { width -> -(width * 0.08f).roundToInt() } +
+                                fadeIn(animationSpec = enterFade) +
+                                scaleIn(animationSpec = scaleSpec, initialScale = 0.96f)
+                            val exit = slideOutHorizontally(animationSpec = spatial) { width -> (width * 0.25f).roundToInt() } +
+                                fadeOut(animationSpec = exitFade)
+                            enter.togetherWith(exit).apply {
+                                targetContentZIndex = targetZIndex
+                            }
+                        }
+                        NavTransition.TAB_SWITCH -> {
+                            val direction = if (targetState.tab.ordinal >= initialState.tab.ordinal) 1 else -1
+                            val enter = slideInHorizontally(animationSpec = spatial) { width -> (width * 0.08f * direction).roundToInt() } +
+                                fadeIn(animationSpec = enterFade)
+                            val exit = slideOutHorizontally(animationSpec = spatial) { width -> -(width * 0.08f * direction).roundToInt() } +
+                                fadeOut(animationSpec = exitFade)
+                            enter.togetherWith(exit).apply {
+                                targetContentZIndex = targetZIndex
+                            }
+                        }
+                    }
+                }
+                transform.using(SizeTransform(clip = false))
+            },
+        ) { target ->
+            val entry = target.entry
+            if (entry == null) {
+                holder.SaveableStateProvider("root-${target.tab.name}") {
+                    CompositionLocalProvider(LocalViewModelStoreOwner provides scope) {
+                        when (target.tab) {
+                            RootTab.MAIL -> MailListRoute(dependencies, scope, navigation)
+                            RootTab.SETTINGS -> SettingsRoute(dependencies, scope, controller, navigation)
+                        }
+                    }
+                }
+            } else {
+                EntryHost(entry, scope, navigation, holder) { owner ->
+                    when (val route = entry.route) {
+                        is AppRoute.MailDetail -> MailDetailRoute(dependencies, scope, owner, route.key, navigation)
+                        AppRoute.MailSearch -> MailSearchRoute(dependencies, scope, owner, navigation)
+                        is AppRoute.SettingPage -> SettingCategoryRoute(
+                            route.category, dependencies, scope, owner, controller, navigation,
+                        )
+                        AppRoute.ImagePermissions -> ImagePermissionsRoute(scope, owner, navigation)
+                        AppRoute.ConnectionEditor, AppRoute.CertificateImport -> ConnectionEditorRoute(
+                            dependencies = dependencies,
+                            owner = owner,
+                            controller = controller,
+                            currentIdentity = scope.identity,
+                            startWithCertificate = route == AppRoute.CertificateImport,
+                            onClose = { navigation.popEntry(entry.id) },
+                        )
+                        is AppRoute.Root -> Unit
                     }
                 }
             }
+        }
+        backTransition.transition.AnimatedVisibility(
+            visible = { it.entry == null },
+            modifier = Modifier.align(Alignment.BottomCenter),
+            enter = if (backTransition.isPredictiveBack) {
+                predictiveBackBottomBarEnter()
+            } else {
+                slideInVertically(animationSpec = motionScheme.fastSpatialSpec()) { it } +
+                    fadeIn(animationSpec = motionScheme.fastEffectsSpec())
+            },
+            exit = if (backTransition.isPredictiveBack) {
+                predictiveBackBottomBarExit()
+            } else {
+                slideOutVertically(animationSpec = motionScheme.fastSpatialSpec()) { it } +
+                    fadeOut(animationSpec = motionScheme.fastEffectsSpec())
+            },
+        ) {
             GoogleBottomNavBar(
                 items = navItems,
                 selectedIndex = RootTab.entries.indexOf(navigation.rootTab),
                 onTabChange = { index ->
                     RootTab.entries.getOrNull(index)?.let(navigation::selectTab)
                 },
-                modifier = Modifier.align(Alignment.BottomCenter),
             )
-        } else {
-            EntryHost(current, scope, navigation, holder) { owner ->
-                when (val route = current.route) {
-                    is AppRoute.MailDetail -> MailDetailRoute(dependencies, scope, owner, route.key, navigation)
-                    AppRoute.MailSearch -> MailSearchRoute(dependencies, scope, owner, navigation)
-                    is AppRoute.SettingPage -> SettingCategoryRoute(
-                        route.category, dependencies, scope, owner, controller, navigation,
-                    )
-                    AppRoute.ImagePermissions -> ImagePermissionsRoute(scope, owner, navigation)
-                    AppRoute.ConnectionEditor, AppRoute.CertificateImport -> ConnectionEditorRoute(
-                        dependencies = dependencies,
-                        owner = owner,
-                        controller = controller,
-                        currentIdentity = scope.identity,
-                        startWithCertificate = route == AppRoute.CertificateImport,
-                        onClose = { navigation.popEntry(current.id) },
-                    )
-                    is AppRoute.Root -> Unit
-                }
-            }
         }
     }
 }
@@ -435,7 +581,7 @@ private fun StartupFailedScreen(error: UiError, onRetry: () -> Unit) {
         Spacer(Modifier.height(8.dp))
         Text(stringResource(error.messageRes), textAlign = TextAlign.Center)
         Spacer(Modifier.height(24.dp))
-        Button(onClick = onRetry) { Text(stringResource(R.string.action_retry)) }
+        Button(onClick = onRetry, shapes = ButtonDefaults.shapes()) { Text(stringResource(R.string.action_retry)) }
     }
 }
 
@@ -460,7 +606,11 @@ private fun KeyUnavailableScreen(onReset: () -> Unit) {
         Spacer(Modifier.height(8.dp))
         Text(stringResource(R.string.key_unavailable_body))
         Spacer(Modifier.height(24.dp))
-        Button(onClick = { confirming = true }, modifier = Modifier.fillMaxWidth()) {
+        Button(
+            onClick = { confirming = true },
+            shapes = ButtonDefaults.shapes(),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
             Text(stringResource(R.string.key_unavailable_reset))
         }
     }
@@ -470,12 +620,20 @@ private fun KeyUnavailableScreen(onReset: () -> Unit) {
             title = { Text(stringResource(R.string.key_unavailable_confirm_title)) },
             text = { Text(stringResource(R.string.key_unavailable_confirm_body)) },
             confirmButton = {
-                TextButton(onClick = {
-                    confirming = false
-                    onReset()
-                }) { Text(stringResource(R.string.key_unavailable_confirm_action)) }
+                TextButton(
+                    onClick = {
+                        confirming = false
+                        onReset()
+                    },
+                    shapes = ButtonDefaults.shapes(),
+                ) { Text(stringResource(R.string.key_unavailable_confirm_action)) }
             },
-            dismissButton = { TextButton(onClick = { confirming = false }) { Text(stringResource(R.string.action_cancel)) } },
+            dismissButton = {
+                TextButton(
+                    onClick = { confirming = false },
+                    shapes = ButtonDefaults.shapes(),
+                ) { Text(stringResource(R.string.action_cancel)) }
+            },
         )
     }
 }

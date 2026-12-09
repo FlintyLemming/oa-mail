@@ -1,17 +1,16 @@
 package moe.flinty.oamail.ui.settings
 
 import android.os.Build
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.RadioButton
+import androidx.compose.material3.SegmentedListItem
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -19,11 +18,9 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import moe.flinty.oamail.R
@@ -45,12 +42,12 @@ fun AppearanceSettingsScreen(viewModel: SettingsViewModel, onBack: () -> Unit, o
             ActionRow(
                 stringResource(R.string.settings_item_theme),
                 stringResource(appearance.theme.labelRes()),
-                groupShape(0, 3),
+                settingsGroupShapes(0, 3),
             ) { dialog = AppearanceDialog.THEME }
             ActionRow(
                 stringResource(R.string.settings_item_density),
                 stringResource(appearance.density.labelRes()),
-                groupShape(1, 3),
+                settingsGroupShapes(1, 3),
             ) { dialog = AppearanceDialog.DENSITY }
             ToggleRow(
                 title = stringResource(R.string.settings_item_dynamic_color),
@@ -58,7 +55,7 @@ fun AppearanceSettingsScreen(viewModel: SettingsViewModel, onBack: () -> Unit, o
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) R.string.dynamic_color_hint else R.string.dynamic_color_unsupported,
                 ),
                 checked = appearance.dynamicColor,
-                shape = groupShape(2, 3),
+                shapes = settingsGroupShapes(2, 3),
                 onChange = { viewModel.updateAppearance(appearance.copy(dynamicColor = it)) },
             )
         }
@@ -66,7 +63,7 @@ fun AppearanceSettingsScreen(viewModel: SettingsViewModel, onBack: () -> Unit, o
             ActionRow(
                 stringResource(R.string.settings_item_images),
                 pluralStringResource(R.plurals.images_allowed_count, allowed.size, allowed.size),
-                groupShape(0, 1),
+                settingsGroupShapes(0, 1),
                 onImagePermissions,
             )
         }
@@ -109,23 +106,35 @@ private fun <T> ChoiceDialog(
         onDismissRequest = onDismiss,
         title = { Text(title) },
         text = {
-            Column(Modifier.selectableGroup()) {
-                options.forEach { (value, label) ->
-                    Row(
-                        Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = 48.dp)
-                            .selectable(selected = value == selected, role = Role.RadioButton, onClick = { onSelect(value) }),
-                        verticalAlignment = Alignment.CenterVertically,
+            Column(
+                Modifier.selectableGroup(),
+                verticalArrangement = Arrangement.spacedBy(ListItemDefaults.SegmentedGap),
+            ) {
+                options.forEachIndexed { index, (value, label) ->
+                    val isSelected = value == selected
+                    SegmentedListItem(
+                        selected = isSelected,
+                        onClick = { onSelect(value) },
+                        shapes = settingsGroupShapes(index, options.size),
+                        colors = ListItemDefaults.segmentedColors(
+                            containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+                            contentColor = MaterialTheme.colorScheme.onSurface,
+                            selectedContainerColor = MaterialTheme.colorScheme.secondaryContainer,
+                            selectedContentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                        ),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                        leadingContent = { RadioButton(selected = isSelected, onClick = null) },
                     ) {
-                        RadioButton(selected = value == selected, onClick = null)
-                        Spacer(Modifier.width(12.dp))
                         Text(label, style = MaterialTheme.typography.bodyLarge)
                     }
                 }
             }
         },
-        confirmButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.action_cancel)) } },
+        confirmButton = {
+            TextButton(onClick = onDismiss, shapes = ButtonDefaults.shapes()) {
+                Text(stringResource(R.string.action_cancel))
+            }
+        },
     )
 }
 

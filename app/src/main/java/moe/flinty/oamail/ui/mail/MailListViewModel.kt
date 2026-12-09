@@ -129,7 +129,7 @@ class MailListViewModel(
     fun markRead(mail: MailSummary) {
         viewModelScope.launch {
             try {
-                val token = readStateStore.markSwipe(mail.key, ReadFacts(mail.sentAt, mail.archivedAt))
+                val token = readStateStore.toggleSwipe(mail.key, ReadFacts(mail.sentAt, mail.archivedAt))
                 if (token != null) eventChannel.send(MailListEvent.MarkedRead(token))
             } catch (cancelled: CancellationException) {
                 throw cancelled

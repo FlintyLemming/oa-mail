@@ -78,17 +78,33 @@ class MailListTest {
                 "附件信息尚未确认" in description && "已读状态尚未确认" in description
             },
         )
-        rule.onNodeWithTag("mail-row").assert(SemanticsMatcher.keyNotDefined(SemanticsActions.CustomActions))
+        val actions = rule.onNodeWithTag("mail-row").fetchSemanticsNode().config[SemanticsActions.CustomActions]
+        assertEquals(listOf("标记未读"), actions.map { it.label })
     }
 
     @Test
-    fun readRowsOfferNoMarkReadAction() {
+    fun readRowsOfferMarkUnreadActionAndSearchDisablesSwipeActions() {
         rule.setContent {
             MailRow(
                 item = MailRowUi(testMail("row-3", unread = false), ReadStatus.READ, null),
                 density = ReadingDensity.COMPACT,
                 onOpen = {},
                 onMarkRead = {},
+            )
+        }
+        val actions = rule.onNodeWithTag("mail-row").fetchSemanticsNode().config[SemanticsActions.CustomActions]
+        assertEquals(listOf("标记未读"), actions.map { it.label })
+    }
+
+    @Test
+    fun disabledMarkReadRowOffersNoCustomActions() {
+        rule.setContent {
+            MailRow(
+                item = MailRowUi(testMail("row-4", unread = false), ReadStatus.READ, null),
+                density = ReadingDensity.COMPACT,
+                onOpen = {},
+                onMarkRead = {},
+                markReadEnabled = false,
             )
         }
         rule.onNodeWithTag("mail-row").assert(SemanticsMatcher.keyNotDefined(SemanticsActions.CustomActions))

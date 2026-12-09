@@ -340,6 +340,9 @@ class ReadStateStoreTest {
                     runBlocking { read1.markSwipe(foreignKey, unreadFacts) }
                 }
                 assertThrows(IllegalArgumentException::class.java) {
+                    runBlocking { read1.toggleSwipe(foreignKey, unreadFacts) }
+                }
+                assertThrows(IllegalArgumentException::class.java) {
                     runBlocking { read1.markOpened(foreignKey) }
                 }
                 assertThrows(IllegalArgumentException::class.java) {
@@ -349,6 +352,86 @@ class ReadStateStoreTest {
                 db1.close()
                 db2.close()
                 db3.close()
+            }
+        }
+    }
+
+    @Test
+    fun toggleSwipeFlipsReadAndUnreadWithExactUndo() {
+        runBlocking {
+            val db = factory.openUserState(identity)
+            try {
+                val store = DefaultReadStateStore(identity, baseline, db)
+                val historicalFacts = ReadFacts(baseline.minusSeconds(120), baseline.minusSeconds(60))
+                val unknownFacts = ReadFacts(null, null)
+
+                // 1. UNREAD -> READ -> undo -> UNREAD.
+                val unreadKey = MailKey(identity, "toggle-unread")
+                val toRead = store.toggleSwipe(unreadKey, unreadFacts)!!
+                assertEquals(ReadStatus.READ, toRead.targetStatus)
+                assertEquals(ReadStatus.READ, store.observe(unreadKey, unreadFacts).first())
+                assertTrue(store.undo(toRead))
+                assertEquals(ReadStatus.UNREAD, store.observe(unreadKey, unreadFacts).first())
+                assertNull(db.readRecordDao().findByMailId(unreadKey.id))
+
+                // 2. Historical READ -> UNREAD -> undo -> READ.
+                val readKey = MailKey(identity, "toggle-historical")
+                assertEquals(ReadStatus.READ, store.observe(readKey, historicalFacts).first())
+                val toUnread = store.toggleSwipe(readKey, historicalFacts)!!
+                assertEquals(ReadStatus.UNREAD, toUnread.targetStatus)
+                assertEquals(ReadStatus.UNREAD, store.observe(readKey, historicalFacts).first())
+                assertFalse(db.readRecordDao().findByMailId(readKey.id)!!.read)
+                assertTrue(store.undo(toUnread))
+                assertEquals(ReadStatus.READ, store.observe(readKey, historicalFacts).first())
+                assertNull(db.readRecordDao().findByMailId(readKey.id))
+
+                // 3. UNKNOWN -> UNREAD -> undo -> UNKNOWN.
+                val unknownKey = MailKey(identity, "toggle-unknown")
+                assertEquals(ReadStatus.UNKNOWN, store.observe(unknownKey, unknownFacts).first())
+                val unknownToUnread = store.toggleSwipe(unknownKey, unknownFacts)!!
+                assertEquals(ReadStatus.UNREAD, unknownToUnread.targetStatus)
+                assertEquals(ReadStatus.UNREAD, store.observe(unknownKey, unknownFacts).first())
+                assertTrue(store.undo(unknownToUnread))
+                assertEquals(ReadStatus.UNKNOWN, store.observe(unknownKey, unknownFacts).first())
+
+                // 4. Historical READ -> UNREAD -> READ, then undo restores the explicit UNREAD override.
+                val roundTripKey = MailKey(identity, "toggle-round-trip")
+                val step1 = store.toggleSwipe(roundTripKey, historicalFacts)!!
+                assertEquals(ReadStatus.UNREAD, store.observe(roundTripKey, historicalFacts).first())
+                val step2 = store.toggleSwipe(roundTripKey, historicalFacts)!!
+                assertEquals(ReadStatus.READ, step2.targetStatus)
+                assertEquals(ReadStatus.READ, store.observe(roundTripKey, historicalFacts).first())
+                assertFalse("Older token must be rejected", store.undo(step1))
+                assertTrue(store.undo(step2))
+                assertEquals(ReadStatus.UNREAD, store.observe(roundTripKey, historicalFacts).first())
+                assertTrue(store.undo(step1))
+                assertEquals(ReadStatus.READ, store.observe(roundTripKey, historicalFacts).first())
+            } finally {
+                db.close()
+            }
+        }
+    }
+
+    @Test
+    fun openingSwipeUnreadMailTransitionsToReadAndExpiresUndo() {
+        runBlocking {
+            val db = factory.openUserState(identity)
+            try {
+                val store = DefaultReadStateStore(identity, baseline, db)
+                val historicalFacts = ReadFacts(baseline.minusSeconds(300), baseline.minusSeconds(200))
+                val key = MailKey(identity, "reopen-unread")
+
+                val unreadToken = store.toggleSwipe(key, historicalFacts)!!
+                assertEquals(ReadStatus.UNREAD, store.observe(key, historicalFacts).first())
+
+                store.markOpened(key)
+                assertEquals(ReadStatus.READ, store.observe(key, historicalFacts).first())
+                assertTrue(db.readRecordDao().findByMailId(key.id)!!.read)
+
+                assertFalse("Old unread undo token must expire after opening", store.undo(unreadToken))
+                assertEquals(ReadStatus.READ, store.observe(key, historicalFacts).first())
+            } finally {
+                db.close()
             }
         }
     }

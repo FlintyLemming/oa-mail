@@ -1,12 +1,16 @@
 package moe.flinty.oamail.ui.settings
 
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.SizeTransform
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
-import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
@@ -21,9 +25,9 @@ import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.systemBars
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.CornerSize
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
@@ -32,10 +36,15 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.IconButtonDefaults
+import androidx.compose.material3.ListItemColors
+import androidx.compose.material3.ListItemDefaults
+import androidx.compose.material3.ListItemShapes
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SegmentedListItem
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
@@ -52,12 +61,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.ViewModelStoreOwner
@@ -155,44 +164,61 @@ fun SettingsRoute(
                     .testTag("settings-search"),
             )
             Spacer(Modifier.height(20.dp))
-            if (query.isBlank()) {
-                SettingsGroup {
-                    listOf(SettingCategory.CONNECTION, SettingCategory.CERTIFICATE).forEachIndexed { index, category ->
-                        CategoryRow(category, summaries.getValue(category), groupShape(index, 2)) {
-                            navigation.push(AppRoute.SettingPage(category))
+            val motionScheme = MaterialTheme.motionScheme
+            AnimatedContent(
+                targetState = query.isBlank(),
+                transitionSpec = {
+                    fadeIn(animationSpec = motionScheme.defaultEffectsSpec())
+                        .togetherWith(fadeOut(animationSpec = motionScheme.fastEffectsSpec()))
+                        .using(SizeTransform(clip = false))
+                },
+                label = "settings-search-mode",
+            ) { browsing ->
+                if (browsing) {
+                    Column {
+                        SettingsGroup {
+                            listOf(SettingCategory.CONNECTION, SettingCategory.CERTIFICATE).forEachIndexed { index, category ->
+                                CategoryRow(category, summaries.getValue(category), settingsGroupShapes(index, 2)) {
+                                    navigation.push(AppRoute.SettingPage(category))
+                                }
+                            }
                         }
-                    }
-                }
-                SettingsGroup {
-                    listOf(SettingCategory.STORAGE, SettingCategory.PREFETCH).forEachIndexed { index, category ->
-                        CategoryRow(category, summaries.getValue(category), groupShape(index, 2)) {
-                            navigation.push(AppRoute.SettingPage(category))
+                        SettingsGroup {
+                            listOf(SettingCategory.STORAGE, SettingCategory.PREFETCH).forEachIndexed { index, category ->
+                                CategoryRow(category, summaries.getValue(category), settingsGroupShapes(index, 2)) {
+                                    navigation.push(AppRoute.SettingPage(category))
+                                }
+                            }
                         }
-                    }
-                }
-                SettingsGroup {
-                    CategoryRow(SettingCategory.APPEARANCE, summaries.getValue(SettingCategory.APPEARANCE), groupShape(0, 1)) {
-                        navigation.push(AppRoute.SettingPage(SettingCategory.APPEARANCE))
-                    }
-                }
-            } else {
-                val results = remember(query) { SettingsCatalog.search(query) { resources.getString(it) } }
-                if (results.isEmpty()) {
-                    Text(
-                        stringResource(R.string.settings_search_empty),
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(16.dp),
-                    )
-                } else {
-                    SettingsGroup {
-                        results.forEachIndexed { index, entry ->
+                        SettingsGroup {
                             CategoryRow(
-                                category = entry.category,
-                                summary = stringResource(entry.descriptionRes),
-                                shape = groupShape(index, results.size),
-                                title = stringResource(entry.titleRes),
-                            ) { navigation.push(entry.destination) }
+                                SettingCategory.APPEARANCE,
+                                summaries.getValue(SettingCategory.APPEARANCE),
+                                settingsGroupShapes(0, 1),
+                            ) {
+                                navigation.push(AppRoute.SettingPage(SettingCategory.APPEARANCE))
+                            }
+                        }
+                    }
+                } else {
+                    val results = remember(query) { SettingsCatalog.search(query) { resources.getString(it) } }
+                    if (results.isEmpty()) {
+                        Text(
+                            stringResource(R.string.settings_search_empty),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(16.dp),
+                        )
+                    } else {
+                        SettingsGroup {
+                            results.forEachIndexed { index, entry ->
+                                CategoryRow(
+                                    category = entry.category,
+                                    summary = stringResource(entry.descriptionRes),
+                                    shapes = settingsGroupShapes(index, results.size),
+                                    title = stringResource(entry.titleRes),
+                                ) { navigation.push(entry.destination) }
+                            }
                         }
                     }
                 }
@@ -232,11 +258,16 @@ private fun ConnectionSettingsPage(viewModel: SettingsViewModel, onBack: () -> U
     val removing by viewModel.removing.collectAsStateWithLifecycle()
     SettingsPage(SettingCategory.CONNECTION.titleRes, onBack, viewModel.events) {
         SettingsGroup {
-            InfoRow(stringResource(R.string.settings_item_address), viewModel.identity.apiBase, groupShape(0, 2))
-            InfoRow(stringResource(R.string.settings_user_id), viewModel.identity.userId, groupShape(1, 2))
+            InfoRow(stringResource(R.string.settings_item_address), viewModel.identity.apiBase, settingsGroupShapes(0, 2))
+            InfoRow(stringResource(R.string.settings_user_id), viewModel.identity.userId, settingsGroupShapes(1, 2))
         }
         SettingsGroup {
-            ActionRow(stringResource(R.string.settings_edit_connection), stringResource(R.string.settings_edit_connection_desc), groupShape(0, 1), onEdit)
+            ActionRow(
+                stringResource(R.string.settings_edit_connection),
+                stringResource(R.string.settings_edit_connection_desc),
+                settingsGroupShapes(0, 1),
+                onEdit,
+            )
         }
         Text(
             stringResource(R.string.settings_remove_explain),
@@ -246,6 +277,7 @@ private fun ConnectionSettingsPage(viewModel: SettingsViewModel, onBack: () -> U
         )
         Button(
             onClick = { confirmStep = 1 },
+            shapes = ButtonDefaults.shapes(),
             enabled = !removing,
             colors = ButtonDefaults.buttonColors(
                 containerColor = MaterialTheme.colorScheme.error,
@@ -259,20 +291,35 @@ private fun ConnectionSettingsPage(viewModel: SettingsViewModel, onBack: () -> U
             onDismissRequest = { confirmStep = 0 },
             title = { Text(stringResource(R.string.remove_confirm_title)) },
             text = { Text(stringResource(R.string.remove_confirm_body)) },
-            confirmButton = { TextButton(onClick = { confirmStep = 2 }) { Text(stringResource(R.string.action_continue)) } },
-            dismissButton = { TextButton(onClick = { confirmStep = 0 }) { Text(stringResource(R.string.action_cancel)) } },
+            confirmButton = {
+                TextButton(onClick = { confirmStep = 2 }, shapes = ButtonDefaults.shapes()) {
+                    Text(stringResource(R.string.action_continue))
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmStep = 0 }, shapes = ButtonDefaults.shapes()) {
+                    Text(stringResource(R.string.action_cancel))
+                }
+            },
         )
         2 -> AlertDialog(
             onDismissRequest = { confirmStep = 0 },
             title = { Text(stringResource(R.string.remove_final_title)) },
             text = { Text(stringResource(R.string.remove_final_body)) },
             confirmButton = {
-                TextButton(onClick = {
-                    confirmStep = 0
-                    viewModel.removeConnection()
-                }) { Text(stringResource(R.string.remove_final_action)) }
+                TextButton(
+                    onClick = {
+                        confirmStep = 0
+                        viewModel.removeConnection()
+                    },
+                    shapes = ButtonDefaults.shapes(),
+                ) { Text(stringResource(R.string.remove_final_action)) }
             },
-            dismissButton = { TextButton(onClick = { confirmStep = 0 }) { Text(stringResource(R.string.action_cancel)) } },
+            dismissButton = {
+                TextButton(onClick = { confirmStep = 0 }, shapes = ButtonDefaults.shapes()) {
+                    Text(stringResource(R.string.action_cancel))
+                }
+            },
         )
     }
 }
@@ -299,13 +346,13 @@ private fun CertificateSettingsPage(
             ActionRow(
                 stringResource(R.string.settings_item_cert_replace),
                 stringResource(R.string.settings_item_cert_replace_desc),
-                groupShape(0, 2),
+                settingsGroupShapes(0, 2),
                 onReplace,
             )
             ActionRow(
                 stringResource(R.string.settings_item_mtls),
                 stringResource(R.string.settings_item_mtls_desc),
-                groupShape(1, 2),
+                settingsGroupShapes(1, 2),
                 onEditConnection,
             )
         }
@@ -340,7 +387,7 @@ internal fun SettingsPage(
             TopAppBar(
                 title = { Text(stringResource(titleRes)) },
                 navigationIcon = {
-                    IconButton(onClick = onBack) {
+                    IconButton(onClick = onBack, shapes = IconButtonDefaults.shapes()) {
                         Icon(painterResource(R.drawable.ic_arrow_back), stringResource(R.string.action_back))
                     }
                 },
@@ -365,18 +412,44 @@ internal fun SettingsGroup(content: @Composable ColumnScope.() -> Unit) {
         Modifier
             .fillMaxWidth()
             .padding(bottom = 16.dp),
-        verticalArrangement = Arrangement.spacedBy(2.dp),
+        verticalArrangement = Arrangement.spacedBy(ListItemDefaults.SegmentedGap),
         content = content,
     )
 }
 
-internal fun groupShape(index: Int, count: Int): Shape {
-    val large = 24.dp
-    val small = 4.dp
-    val top = if (index == 0) large else small
-    val bottom = if (index == count - 1) large else small
-    return RoundedCornerShape(topStart = top, topEnd = top, bottomStart = bottom, bottomEnd = bottom)
+@Composable
+internal fun settingsGroupShapes(index: Int, count: Int): ListItemShapes {
+    val base = ListItemDefaults.shapes(
+        shape = RoundedCornerShape(4.dp),
+        pressedShape = RoundedCornerShape(12.dp),
+        selectedShape = RoundedCornerShape(16.dp),
+    )
+    val segmented = ListItemDefaults.segmentedShapes(index = index, count = count, defaultShapes = base)
+    val outer = CornerSize(24.dp)
+    val inner = CornerSize(4.dp)
+    val top = if (index == 0) outer else inner
+    val bottom = if (index == count - 1) outer else inner
+    return segmented.copy(
+        shape = RoundedCornerShape(topStart = top, topEnd = top, bottomEnd = bottom, bottomStart = bottom),
+        pressedShape = RoundedCornerShape(12.dp),
+    )
 }
+
+@Composable
+internal fun standaloneListItemShapes(): ListItemShapes = ListItemDefaults.shapes(
+    shape = RoundedCornerShape(16.dp),
+    pressedShape = RoundedCornerShape(10.dp),
+    selectedShape = RoundedCornerShape(16.dp),
+)
+
+@Composable
+internal fun settingsRowColors(containerColor: Color = MaterialTheme.colorScheme.surfaceContainerLow): ListItemColors =
+    ListItemDefaults.segmentedColors(
+        containerColor = containerColor,
+        contentColor = MaterialTheme.colorScheme.onSurface,
+        overlineContentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+        supportingContentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
 
 @Composable
 internal fun SettingCategory.containerColors(): Pair<Color, Color> {
@@ -394,77 +467,85 @@ internal fun SettingCategory.containerColors(): Pair<Color, Color> {
 private fun CategoryRow(
     category: SettingCategory,
     summary: String,
-    shape: Shape,
+    shapes: ListItemShapes,
     title: String = stringResource(category.titleRes),
     onClick: () -> Unit,
 ) {
     val (container, content) = category.containerColors()
-    Row(
-        Modifier
+    SegmentedListItem(
+        onClick = onClick,
+        shapes = shapes,
+        colors = settingsRowColors(containerColor = MaterialTheme.colorScheme.surfaceContainerHigh),
+        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+        modifier = Modifier
             .fillMaxWidth()
-            .heightIn(min = 72.dp)
-            .background(MaterialTheme.colorScheme.surfaceContainerHigh, shape)
-            .clickable(role = Role.Button, onClick = onClick)
-            .semantics(mergeDescendants = true) {}
-            .padding(horizontal = 16.dp, vertical = 12.dp)
+            .semantics { role = Role.Button }
             .testTag("settings-row"),
-        verticalAlignment = Alignment.CenterVertically,
+        leadingContent = {
+            Box(
+                Modifier
+                    .size(40.dp)
+                    .background(container, CircleShape),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    painterResource(category.iconRes),
+                    contentDescription = null,
+                    tint = content,
+                    modifier = Modifier.size(22.dp),
+                )
+            }
+        },
+        supportingContent = {
+            Text(summary, style = MaterialTheme.typography.bodySmall)
+        },
     ) {
-        Box(
-            Modifier
-                .size(40.dp)
-                .background(container, CircleShape),
-            contentAlignment = Alignment.Center,
-        ) {
-            Icon(painterResource(category.iconRes), contentDescription = null, tint = content, modifier = Modifier.size(22.dp))
-        }
-        Spacer(Modifier.width(16.dp))
-        Column(Modifier.weight(1f)) {
-            Text(title, style = MaterialTheme.typography.titleMedium)
-            Text(summary, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        }
+        Text(title, style = MaterialTheme.typography.titleMedium)
     }
 }
 
 @Composable
-internal fun ActionRow(title: String, description: String?, shape: Shape, onClick: () -> Unit) {
-    Column(
-        Modifier
+internal fun ActionRow(title: String, description: String?, shapes: ListItemShapes, onClick: () -> Unit) {
+    SegmentedListItem(
+        onClick = onClick,
+        shapes = shapes,
+        colors = settingsRowColors(),
+        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+        modifier = Modifier
             .fillMaxWidth()
-            .heightIn(min = 56.dp)
-            .background(MaterialTheme.colorScheme.surfaceContainerLow, shape)
-            .clickable(role = Role.Button, onClick = onClick)
-            .semantics(mergeDescendants = true) {}
-            .padding(horizontal = 16.dp, vertical = 12.dp)
+            .semantics { role = Role.Button }
             .testTag("settings-row"),
-        verticalArrangement = Arrangement.Center,
+        supportingContent = if (!description.isNullOrBlank()) {
+            { Text(description, style = MaterialTheme.typography.bodySmall) }
+        } else {
+            null
+        },
     ) {
         Text(title, style = MaterialTheme.typography.bodyLarge)
-        if (!description.isNullOrBlank()) {
-            Text(description, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        }
     }
 }
 
 @Composable
-internal fun InfoRow(title: String, value: String, shape: Shape) {
-    Column(
-        Modifier
-            .fillMaxWidth()
-            .heightIn(min = 56.dp)
-            .background(MaterialTheme.colorScheme.surfaceContainerLow, shape)
-            .semantics(mergeDescendants = true) {}
-            .padding(horizontal = 16.dp, vertical = 12.dp),
-        verticalArrangement = Arrangement.Center,
+internal fun InfoRow(title: String, value: String, shapes: ListItemShapes) {
+    SegmentedListItem(
+        shapes = shapes,
+        colors = settingsRowColors(),
+        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+        modifier = Modifier.fillMaxWidth(),
+        overlineContent = { Text(title, style = MaterialTheme.typography.bodySmall) },
     ) {
-        Text(title, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         Text(value, style = MaterialTheme.typography.bodyLarge)
     }
 }
 
 @Composable
 internal fun DangerOutlinedButton(text: String, enabled: Boolean, onClick: () -> Unit) {
-    OutlinedButton(onClick = onClick, enabled = enabled, modifier = Modifier.fillMaxWidth()) {
+    OutlinedButton(
+        onClick = onClick,
+        shapes = ButtonDefaults.shapes(),
+        enabled = enabled,
+        modifier = Modifier.fillMaxWidth(),
+    ) {
         Text(text, color = MaterialTheme.colorScheme.error)
     }
 }

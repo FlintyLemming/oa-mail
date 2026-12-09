@@ -29,6 +29,20 @@ sealed interface AppRoute {
 @Immutable
 data class BackStackEntry(val id: String, val route: AppRoute)
 
+/** Direction of the latest navigation change, used to pick matching MD3E screen transitions. */
+enum class NavTransition { PUSH, POP, TAB_SWITCH }
+
+/** Immutable snapshot observed by `AnimatedContent` so direction and keys stay consistent. */
+@Immutable
+data class NavigationSnapshot(
+    val tab: RootTab,
+    val entry: BackStackEntry?,
+    val depth: Int,
+    val transition: NavTransition,
+) {
+    val contentKey: String get() = entry?.id ?: "root-${tab.name}"
+}
+
 /**
  * Two root tabs, each with its own child stack, so switching tabs never destroys the mail list
  * position or an open detail. Entry IDs scope per-destination ViewModels.
@@ -43,6 +57,9 @@ class AppNavigationState internal constructor(
     var rootTab: RootTab by mutableStateOf(initialTab)
         private set
 
+    var lastTransition: NavTransition by mutableStateOf(NavTransition.TAB_SWITCH)
+        private set
+
     private val stacks: Map<RootTab, SnapshotStateList<BackStackEntry>> = RootTab.entries.associateWith { tab ->
         mutableStateListOf<BackStackEntry>().apply { addAll(initialStacks[tab].orEmpty()) }
     }
@@ -51,25 +68,61 @@ class AppNavigationState internal constructor(
     val current: BackStackEntry? get() = childStack.lastOrNull()
     val currentRoute: AppRoute get() = current?.route ?: AppRoute.Root(rootTab)
     val canGoBack: Boolean get() = childStack.isNotEmpty() || rootTab != RootTab.MAIL
+    val snapshot: NavigationSnapshot
+        get() = NavigationSnapshot(
+            tab = rootTab,
+            entry = current,
+            depth = childStack.size,
+            transition = lastTransition,
+        )
 
     fun selectTab(tab: RootTab) {
-        rootTab = tab
+        if (tab != rootTab) {
+            lastTransition = NavTransition.TAB_SWITCH
+            rootTab = tab
+        }
     }
 
     fun push(route: AppRoute, tab: RootTab = rootTab) {
         require(route !is AppRoute.Root) { "Root destinations are selected, not pushed" }
+        lastTransition = NavTransition.PUSH
         rootTab = tab
         stacks.getValue(tab).add(BackStackEntry(UUID.randomUUID().toString(), route))
+    }
+
+    /** Returns the snapshot [back] would transition to without mutating state, or `null` if at root Mail. */
+    fun peekBack(): NavigationSnapshot? {
+        val stack = stacks.getValue(rootTab)
+        if (stack.isNotEmpty()) {
+            return NavigationSnapshot(
+                tab = rootTab,
+                entry = stack.getOrNull(stack.lastIndex - 1),
+                depth = stack.size - 1,
+                transition = NavTransition.POP,
+            )
+        }
+        if (rootTab != RootTab.MAIL) {
+            val mailStack = stacks.getValue(RootTab.MAIL)
+            return NavigationSnapshot(
+                tab = RootTab.MAIL,
+                entry = mailStack.lastOrNull(),
+                depth = mailStack.size,
+                transition = NavTransition.TAB_SWITCH,
+            )
+        }
+        return null
     }
 
     /** Pops the current tab's stack, then falls back from Settings to Mail like Android does. */
     fun back(): Boolean {
         val stack = stacks.getValue(rootTab)
         if (stack.isNotEmpty()) {
+            lastTransition = NavTransition.POP
             stack.removeAt(stack.lastIndex)
             return true
         }
         if (rootTab != RootTab.MAIL) {
+            lastTransition = NavTransition.TAB_SWITCH
             rootTab = RootTab.MAIL
             return true
         }
@@ -77,7 +130,15 @@ class AppNavigationState internal constructor(
     }
 
     fun popEntry(entryId: String) {
-        stacks.values.forEach { stack -> stack.removeAll { it.id == entryId } }
+        var removed = false
+        stacks.values.forEach { stack ->
+            if (stack.removeAll { it.id == entryId }) {
+                removed = true
+            }
+        }
+        if (removed) {
+            lastTransition = NavTransition.POP
+        }
     }
 
     fun contains(entryId: String): Boolean = stacks.values.any { stack -> stack.any { it.id == entryId } }

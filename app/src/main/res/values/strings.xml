@@ -134,9 +134,12 @@
     <string name="mail_state_read">已读</string>
     <string name="mail_state_unknown">已读状态尚未确认</string>
     <string name="mail_action_mark_read">标记已读</string>
+    <string name="mail_action_mark_unread">标记未读</string>
     <string name="mail_action_open">打开邮件</string>
     <string name="mail_swipe_read">已读</string>
+    <string name="mail_swipe_unread">未读</string>
     <string name="mail_marked_read">已标记为已读</string>
+    <string name="mail_marked_unread">已标记为未读</string>
     <string name="mail_undo_expired">撤销已过期：这封邮件之后已被打开阅读</string>
     <string name="time_unknown">时间未知</string>
     <string name="time_month_day">%1$d月%2$d日</string>

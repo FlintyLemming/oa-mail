@@ -1,14 +1,18 @@
 package moe.flinty.oamail.ui.mail
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandHorizontally
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkHorizontally
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -16,13 +20,14 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.ColorScheme
 import androidx.compose.material3.Icon
+import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.SegmentedListItem
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.luminance
@@ -32,6 +37,7 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.customActions
+import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
@@ -52,6 +58,7 @@ internal val MailListItemGap: Dp = 3.dp
 internal val MailCardOuterCorner: Dp = 20.dp
 internal val MailCardInnerCorner: Dp = 4.dp
 internal val MailCardSwipeCorner: Dp = 16.dp
+internal val MailCardPressedCorner: Dp = 12.dp
 
 /** Position of a mail card within a segmented MD3E list group. */
 enum class MailCardPosition {
@@ -115,6 +122,7 @@ private val BottomCardShape = RoundedCornerShape(
     bottomEnd = MailCardOuterCorner,
     bottomStart = MailCardOuterCorner,
 )
+private val MailCardPressedShape = RoundedCornerShape(MailCardPressedCorner)
 
 private fun mailCardShape(position: MailCardPosition, swipeMorphProgress: Float): Shape {
     if (swipeMorphProgress <= 0f) {
@@ -183,8 +191,9 @@ fun MailRow(
     horizontalInset: Dp = MailListHorizontalInset,
 ) {
     val resources = LocalResources.current
+    val motionScheme = MaterialTheme.motionScheme
     val unread = item.read == ReadStatus.UNREAD
-    val canMark = unread && markReadEnabled
+    val swipeAction = if (unread) SwipeReadAction.MARK_READ else SwipeReadAction.MARK_UNREAD
     val weight = if (unread) FontWeight.Bold else FontWeight.Normal
     val comfortable = density == ReadingDensity.COMFORTABLE
     val mail = item.mail
@@ -193,7 +202,9 @@ fun MailRow(
         ?: stringResource(R.string.mail_unknown_sender)
     val subject = mail.subject?.takeIf { it.isNotBlank() } ?: stringResource(R.string.mail_no_subject)
     val timeLabel = remember(mail.sentAt, resources) { formatListTime(resources, mail.sentAt) }
-    val markReadLabel = stringResource(R.string.mail_action_mark_read)
+    val toggleReadLabel = stringResource(
+        if (unread) R.string.mail_action_mark_read else R.string.mail_action_mark_unread,
+    )
     val openLabel = stringResource(R.string.mail_action_open)
     val readState = stringResource(
         when (item.read) {
@@ -207,44 +218,63 @@ fun MailRow(
     val cardColor = mailCardContainerColor()
 
     MarkReadSwipeBox(
-        canMark = canMark,
+        canMark = markReadEnabled,
         onMarkRead = onMarkRead,
         modifier = modifier,
         horizontalInset = horizontalInset,
+        action = swipeAction,
     ) { offsetModifier, swipeMorphProgress ->
         val cardShape = mailCardShape(position, swipeMorphProgress)
-        Row(
-            offsetModifier
+        val cardShapes = ListItemDefaults.shapes(
+            shape = cardShape,
+            pressedShape = MailCardPressedShape,
+        )
+        val cardColors = ListItemDefaults.segmentedColors(
+            containerColor = cardColor,
+            contentColor = MaterialTheme.colorScheme.onSurface,
+        )
+        SegmentedListItem(
+            onClick = onOpen,
+            shapes = cardShapes,
+            colors = cardColors,
+            contentPadding = PaddingValues(
+                horizontal = 16.dp,
+                vertical = if (comfortable) 14.dp else 8.dp,
+            ),
+            modifier = offsetModifier
                 .padding(horizontal = horizontalInset)
                 .fillMaxWidth()
-                .heightIn(min = 48.dp)
-                .clip(cardShape)
-                .background(cardColor)
                 .testTag("mail-row")
-                .clickable(onClickLabel = openLabel, onClick = onOpen)
-                .semantics(mergeDescendants = true) {
+                .semantics {
                     stateDescription = state
-                    if (canMark) {
+                    onClick(label = openLabel, action = null)
+                    if (markReadEnabled) {
                         customActions = listOf(
-                            CustomAccessibilityAction(markReadLabel) {
+                            CustomAccessibilityAction(toggleReadLabel) {
                                 onMarkRead()
                                 true
                             },
                         )
                     }
-                }
-                .padding(horizontal = 16.dp, vertical = if (comfortable) 14.dp else 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
+                },
         ) {
-            Column(Modifier.weight(1f)) {
+            Column(Modifier.fillMaxWidth()) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    if (unread) {
-                        Box(
-                            Modifier
-                                .size(8.dp)
-                                .background(MaterialTheme.colorScheme.primary, CircleShape),
-                        )
-                        Spacer(Modifier.width(6.dp))
+                    AnimatedVisibility(
+                        visible = unread,
+                        enter = fadeIn(motionScheme.fastEffectsSpec()) +
+                            expandHorizontally(motionScheme.fastSpatialSpec()),
+                        exit = fadeOut(motionScheme.fastEffectsSpec()) +
+                            shrinkHorizontally(motionScheme.fastSpatialSpec()),
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Box(
+                                Modifier
+                                    .size(8.dp)
+                                    .background(MaterialTheme.colorScheme.primary, CircleShape),
+                            )
+                            Spacer(Modifier.width(6.dp))
+                        }
                     }
                     Text(
                         sender,

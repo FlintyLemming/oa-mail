@@ -258,40 +258,54 @@ class SearchRecorder : SearchRepository {
 }
 
 class FakeReadStateStore(private val baseline: Instant = TEST_BASELINE) : ReadStateStore {
-    private val records = MutableStateFlow<Map<String, Long>>(emptyMap())
+    private val records = MutableStateFlow<Map<String, ReadRecordEntity>>(emptyMap())
     private var counter = 0L
     var markOpenedCalls = 0
     var markSwipeCalls = 0
+    var toggleSwipeCalls = 0
 
     override suspend fun markSwipe(key: MailKey, facts: ReadFacts): UndoReadToken? {
         markSwipeCalls++
         val existing = records.value[key.id]
-        if (resolveReadStatus(facts, baseline, existing != null) != ReadStatus.UNREAD) return null
+        if (resolveReadStatus(facts, baseline, existing?.read) != ReadStatus.UNREAD) return null
         val version = ++counter
-        records.update { it + (key.id to version) }
-        return UndoReadToken(key, version, existing?.let { ReadRecordEntity(key.id, it) })
+        records.update { it + (key.id to ReadRecordEntity(key.id, version, read = true)) }
+        return UndoReadToken(key, version, existing, ReadStatus.READ)
+    }
+
+    override suspend fun toggleSwipe(key: MailKey, facts: ReadFacts): UndoReadToken? {
+        toggleSwipeCalls++
+        val existing = records.value[key.id]
+        val current = resolveReadStatus(facts, baseline, existing?.read)
+        val targetRead = current == ReadStatus.UNREAD
+        val targetStatus = if (targetRead) ReadStatus.READ else ReadStatus.UNREAD
+        val version = ++counter
+        records.update { it + (key.id to ReadRecordEntity(key.id, version, read = targetRead)) }
+        return UndoReadToken(key, version, existing, targetStatus)
     }
 
     override suspend fun markOpened(key: MailKey) {
         markOpenedCalls++
         val version = ++counter
-        records.update { it + (key.id to version) }
+        records.update { it + (key.id to ReadRecordEntity(key.id, version, read = true)) }
     }
 
     override suspend fun undo(token: UndoReadToken): Boolean {
         val current = records.value[token.key.id] ?: return false
-        if (current != token.appliedVersion) return false
+        if (current.version != token.appliedVersion) return false
         records.update { map ->
             val previous = token.previous
-            if (previous == null) map - token.key.id else map + (token.key.id to previous.version)
+            if (previous == null) map - token.key.id else map + (token.key.id to previous)
         }
         return true
     }
 
     override fun observe(key: MailKey, facts: ReadFacts): Flow<ReadStatus> =
-        records.map { resolveReadStatus(facts, baseline, it.containsKey(key.id)) }
+        records.map { resolveReadStatus(facts, baseline, it[key.id]?.read) }
 
-    fun isRecorded(id: String) = records.value.containsKey(id)
+    fun isRecorded(id: String) = records.value[id]?.read == true
+
+    fun recordFor(id: String): ReadRecordEntity? = records.value[id]
 }
 
 class FakeImagePermissionStore(initial: Set<String> = emptySet()) : ImagePermissionStore {

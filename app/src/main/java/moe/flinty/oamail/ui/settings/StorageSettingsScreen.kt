@@ -1,5 +1,11 @@
 package moe.flinty.oamail.ui.settings
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
@@ -8,6 +14,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.LinearProgressIndicator
@@ -63,8 +70,14 @@ fun StorageSettingsScreen(viewModel: SettingsViewModel, onBack: () -> Unit) {
                         style = MaterialTheme.typography.titleLarge,
                         modifier = Modifier.testTag("storage-used"),
                     )
+                    val targetProgress = if (usage.limit > 0) (usage.usedBytes.toFloat() / usage.limit).coerceIn(0f, 1f) else 0f
+                    val animatedProgress by animateFloatAsState(
+                        targetValue = targetProgress,
+                        animationSpec = MaterialTheme.motionScheme.defaultSpatialSpec(),
+                        label = "storage-usage-progress",
+                    )
                     LinearProgressIndicator(
-                        progress = { if (usage.limit > 0) (usage.usedBytes.toFloat() / usage.limit).coerceIn(0f, 1f) else 0f },
+                        progress = { animatedProgress },
                         modifier = Modifier.fillMaxWidth(),
                     )
                     Text(stringResource(R.string.storage_database, formatBytes(resources, usage.database)), style = MaterialTheme.typography.bodySmall)
@@ -75,14 +88,21 @@ fun StorageSettingsScreen(viewModel: SettingsViewModel, onBack: () -> Unit) {
                 Text(stringResource(R.string.storage_user_state_note), style = MaterialTheme.typography.bodySmall)
             }
         }
-        if (storage.busy) {
+        val motionScheme = MaterialTheme.motionScheme
+        AnimatedVisibility(
+            visible = storage.busy,
+            enter = expandVertically(animationSpec = motionScheme.fastSpatialSpec()) +
+                fadeIn(animationSpec = motionScheme.fastEffectsSpec()),
+            exit = shrinkVertically(animationSpec = motionScheme.fastSpatialSpec()) +
+                fadeOut(animationSpec = motionScheme.fastEffectsSpec()),
+        ) {
             LinearProgressIndicator(Modifier.fillMaxWidth().padding(bottom = 8.dp))
         }
         SettingsGroup {
             ActionRow(
                 stringResource(R.string.settings_item_cache_limit),
                 settings?.cacheLimitBytes?.let { stringResource(R.string.storage_limit_value, it / MIB) },
-                groupShape(0, 3),
+                settingsGroupShapes(0, 3),
             ) {
                 if (!storage.busy) {
                     limitInput = settings?.cacheLimitBytes?.let { (it / MIB).toString() }.orEmpty()
@@ -93,12 +113,12 @@ fun StorageSettingsScreen(viewModel: SettingsViewModel, onBack: () -> Unit) {
             ActionRow(
                 stringResource(R.string.settings_item_clear_attachments),
                 stringResource(R.string.settings_item_clear_attachments_desc),
-                groupShape(1, 3),
+                settingsGroupShapes(1, 3),
             ) { if (!storage.busy) dialog = StorageDialog.CLEAR_ATTACHMENTS }
             ActionRow(
                 stringResource(R.string.settings_item_clear_all),
                 stringResource(R.string.settings_item_clear_all_desc),
-                groupShape(2, 3),
+                settingsGroupShapes(2, 3),
             ) { if (!storage.busy) dialog = StorageDialog.CLEAR_ALL }
         }
         Spacer(Modifier.height(16.dp))
@@ -126,12 +146,19 @@ fun StorageSettingsScreen(viewModel: SettingsViewModel, onBack: () -> Unit) {
                 )
             },
             confirmButton = {
-                TextButton(onClick = {
-                    dialog = null
-                    viewModel.requestLimitChange(limitInput)
-                }) { Text(stringResource(R.string.action_next)) }
+                TextButton(
+                    onClick = {
+                        dialog = null
+                        viewModel.requestLimitChange(limitInput)
+                    },
+                    shapes = ButtonDefaults.shapes(),
+                ) { Text(stringResource(R.string.action_next)) }
             },
-            dismissButton = { TextButton(onClick = { dialog = null }) { Text(stringResource(R.string.action_cancel)) } },
+            dismissButton = {
+                TextButton(onClick = { dialog = null }, shapes = ButtonDefaults.shapes()) {
+                    Text(stringResource(R.string.action_cancel))
+                }
+            },
         )
         StorageDialog.CLEAR_ATTACHMENTS -> ConfirmDialog(
             title = stringResource(R.string.settings_item_clear_attachments),
@@ -188,7 +215,13 @@ internal fun ConfirmDialog(
         onDismissRequest = onDismiss,
         title = { Text(title) },
         text = { Text(body) },
-        confirmButton = { TextButton(onClick = onConfirm) { Text(confirm) } },
-        dismissButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.action_cancel)) } },
+        confirmButton = {
+            TextButton(onClick = onConfirm, shapes = ButtonDefaults.shapes()) { Text(confirm) }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss, shapes = ButtonDefaults.shapes()) {
+                Text(stringResource(R.string.action_cancel))
+            }
+        },
     )
 }

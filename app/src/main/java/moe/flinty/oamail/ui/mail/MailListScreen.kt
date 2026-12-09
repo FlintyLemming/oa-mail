@@ -1,6 +1,14 @@
 package moe.flinty.oamail.ui.mail
 
-import androidx.compose.foundation.clickable
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -24,11 +32,13 @@ import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
@@ -40,6 +50,8 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
+import androidx.compose.material3.pulltorefresh.PullToRefreshDefaults
+import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -56,14 +68,17 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filter
+import kotlinx.coroutines.launch
 import moe.flinty.oamail.R
 import moe.flinty.oamail.core.ReadStatus
 import moe.flinty.oamail.mail.ListQuery
@@ -135,7 +150,7 @@ private val FloatingNavBarHeight: Dp = 72.dp
 private val FloatingNavBarMinBottomLift: Dp = 12.dp
 private val MailListBottomBreathingRoom: Dp = 12.dp
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 fun MailListScreen(
     state: MailListUiState,
@@ -155,21 +170,32 @@ fun MailListScreen(
     listState: LazyListState = rememberLazyListState(),
 ) {
     val resources = LocalResources.current
+    val motionScheme = MaterialTheme.motionScheme
     val snackbar = remember { SnackbarHostState() }
     LaunchedEffect(events) {
+        var snackbarJob: Job? = null
         events.collect { event ->
-            when (event) {
-                is MailListEvent.MarkedRead -> {
-                    val result = snackbar.showSnackbar(
-                        message = resources.getString(R.string.mail_marked_read),
-                        actionLabel = resources.getString(R.string.action_undo),
-                        duration = SnackbarDuration.Short,
-                    )
-                    if (result == SnackbarResult.ActionPerformed) onUndo(event.token)
+            snackbarJob?.cancel()
+            snackbar.currentSnackbarData?.dismiss()
+            snackbarJob = launch {
+                when (event) {
+                    is MailListEvent.MarkedRead -> {
+                        val messageRes = if (event.token.targetStatus == ReadStatus.UNREAD) {
+                            R.string.mail_marked_unread
+                        } else {
+                            R.string.mail_marked_read
+                        }
+                        val result = snackbar.showSnackbar(
+                            message = resources.getString(messageRes),
+                            actionLabel = resources.getString(R.string.action_undo),
+                            duration = SnackbarDuration.Short,
+                        )
+                        if (result == SnackbarResult.ActionPerformed) onUndo(event.token)
+                    }
+                    MailListEvent.UndoExpired -> snackbar.showSnackbar(resources.getString(R.string.mail_undo_expired))
+                    MailListEvent.UndoApplied -> Unit
+                    is MailListEvent.Failed -> snackbar.showSnackbar(resources.getString(event.error.messageRes))
                 }
-                MailListEvent.UndoExpired -> snackbar.showSnackbar(resources.getString(R.string.mail_undo_expired))
-                MailListEvent.UndoApplied -> Unit
-                is MailListEvent.Failed -> snackbar.showSnackbar(resources.getString(event.error.messageRes))
             }
         }
     }
@@ -185,6 +211,10 @@ fun MailListScreen(
     val floatingBarBottomLift = maxOf(navBarBottom, FloatingNavBarMinBottomLift)
     val snackbarBottomOffset = FloatingNavBarHeight + floatingBarBottomLift
     val listBottomPadding = FloatingNavBarHeight + MailListBottomBreathingRoom + floatingBarBottomLift
+    val pullToRefreshState = rememberPullToRefreshState()
+    val refreshing = state.loading && state.initialized
+    val bannerEnter = fadeIn(motionScheme.fastEffectsSpec()) + expandVertically(motionScheme.defaultSpatialSpec())
+    val bannerExit = fadeOut(motionScheme.fastEffectsSpec()) + shrinkVertically(motionScheme.defaultSpatialSpec())
 
     Scaffold(
         containerColor = mailListCanvasColor(),
@@ -207,7 +237,7 @@ fun MailListScreen(
                 onOpenFilters = onOpenFilters,
                 onToggleCachedOnly = onToggleCachedOnly,
             )
-            if (state.offline) {
+            AnimatedVisibility(visible = state.offline, enter = bannerEnter, exit = bannerExit) {
                 Text(
                     stringResource(R.string.mail_offline_hint),
                     style = MaterialTheme.typography.labelMedium,
@@ -215,26 +245,40 @@ fun MailListScreen(
                     modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp),
                 )
             }
-            if (state.partialSources.isNotEmpty() || !state.orderingComplete) {
+            AnimatedVisibility(
+                visible = state.partialSources.isNotEmpty() || !state.orderingComplete,
+                enter = bannerEnter,
+                exit = bannerExit,
+            ) {
                 InlineNotice(
                     text = stringResource(R.string.mail_partial_sources, state.partialSources.size),
                     action = stringResource(R.string.action_retry),
                     onAction = onRetrySources,
                 )
             }
-            state.error?.let { error ->
-                InlineNotice(
-                    text = stringResource(error.messageRes),
-                    action = stringResource(R.string.action_retry),
-                    onAction = {
-                        onDismissError()
-                        onRefresh()
-                    },
-                )
+            AnimatedVisibility(visible = state.error != null, enter = bannerEnter, exit = bannerExit) {
+                state.error?.let { error ->
+                    InlineNotice(
+                        text = stringResource(error.messageRes),
+                        action = stringResource(R.string.action_retry),
+                        onAction = {
+                            onDismissError()
+                            onRefresh()
+                        },
+                    )
+                }
             }
             PullToRefreshBox(
-                isRefreshing = state.loading && state.initialized,
+                isRefreshing = refreshing,
                 onRefresh = onRefresh,
+                state = pullToRefreshState,
+                indicator = {
+                    PullToRefreshDefaults.LoadingIndicator(
+                        state = pullToRefreshState,
+                        isRefreshing = refreshing,
+                        modifier = Modifier.align(Alignment.TopCenter),
+                    )
+                },
                 modifier = Modifier.fillMaxSize(),
             ) {
                 when {
@@ -269,6 +313,11 @@ fun MailListScreen(
                                 onMarkRead = { onMarkRead(mail) },
                                 position = mailCardPosition(index, state.items.size),
                                 horizontalInset = MailListHorizontalInset,
+                                modifier = Modifier.animateItem(
+                                    fadeInSpec = motionScheme.defaultEffectsSpec(),
+                                    placementSpec = motionScheme.defaultSpatialSpec(),
+                                    fadeOutSpec = motionScheme.fastEffectsSpec(),
+                                ),
                             )
                         }
                         if (state.loadingMore) {
@@ -292,6 +341,15 @@ private fun MailListHeader(
     onOpenFilters: () -> Unit,
     onToggleCachedOnly: () -> Unit,
 ) {
+    val motionScheme = MaterialTheme.motionScheme
+    val searchInteractionSource = remember { MutableInteractionSource() }
+    val searchPressed by searchInteractionSource.collectIsPressedAsState()
+    val searchCorner by animateDpAsState(
+        targetValue = if (searchPressed) 16.dp else 28.dp,
+        animationSpec = motionScheme.fastSpatialSpec(),
+        label = "mail-search-bar-corner",
+    )
+
     Column(Modifier.padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 4.dp)) {
         Text(
             stringResource(R.string.app_name),
@@ -312,12 +370,14 @@ private fun MailListHeader(
                 .semantics { heading() },
         )
         Surface(
-            shape = RoundedCornerShape(28.dp),
+            onClick = onOpenSearch,
+            shape = RoundedCornerShape(searchCorner),
             color = mailSearchBarContainerColor(),
+            interactionSource = searchInteractionSource,
             modifier = Modifier
                 .fillMaxWidth()
                 .heightIn(min = 52.dp)
-                .clickable(role = Role.Button, onClick = onOpenSearch),
+                .semantics { role = Role.Button },
         ) {
             Row(Modifier.padding(horizontal = 16.dp, vertical = 14.dp), verticalAlignment = Alignment.CenterVertically) {
                 Icon(painterResource(R.drawable.ic_search), contentDescription = null)
@@ -347,12 +407,14 @@ private fun MailListHeader(
                         },
                     )
                 },
+                shapes = FilterChipDefaults.shapes(),
                 leadingIcon = { Icon(painterResource(R.drawable.ic_filter), contentDescription = null, Modifier.size(18.dp)) },
             )
             FilterChip(
                 selected = query.cachedOnly,
                 onClick = onToggleCachedOnly,
                 label = { Text(stringResource(R.string.mail_filter_cached_only)) },
+                shapes = FilterChipDefaults.shapes(),
             )
         }
     }
@@ -376,7 +438,9 @@ internal fun InlineNotice(text: String, action: String?, onAction: () -> Unit) {
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSecondaryContainer,
             )
-            if (action != null) TextButton(onClick = onAction) { Text(action) }
+            if (action != null) {
+                TextButton(onClick = onAction, shapes = ButtonDefaults.shapes()) { Text(action) }
+            }
         }
     }
 }

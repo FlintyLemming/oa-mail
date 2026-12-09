@@ -105,4 +105,24 @@ class ReadRulesTest {
             resolveReadStatus(ReadFacts(t0.plusNanos(1), t0.plusNanos(1)), t0, true),
         )
     }
+
+    @Test
+    fun explicitUnreadOverrideMarksHistoricalAndUnknownMailsUnread() {
+        assertEquals(
+            ReadStatus.UNREAD,
+            resolveReadStatus(ReadFacts(t0.minusSeconds(60), t0.minusSeconds(30)), t0, overrideRead = false),
+        )
+        assertEquals(
+            ReadStatus.UNREAD,
+            resolveReadStatus(ReadFacts(null, null), t0, overrideRead = false),
+        )
+        assertEquals(
+            ReadStatus.READ,
+            resolveReadStatus(ReadFacts(t0.plusSeconds(60), t0.plusSeconds(60)), t0, overrideRead = true),
+        )
+        assertEquals(
+            ReadStatus.READ,
+            resolveReadStatus(ReadFacts(t0.minusSeconds(60), t0.minusSeconds(30)), t0, overrideRead = null),
+        )
+    }
 }

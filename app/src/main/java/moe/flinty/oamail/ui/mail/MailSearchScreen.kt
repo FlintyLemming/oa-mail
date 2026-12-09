@@ -1,5 +1,10 @@
 package moe.flinty.oamail.ui.mail
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -19,14 +24,17 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DatePicker
 import androidx.compose.material3.DatePickerDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -110,6 +118,7 @@ fun MailSearchScreen(
 ) {
     val state by viewModel.state.collectAsStateWithLifecycle()
     val form = state.query
+    val motionScheme = MaterialTheme.motionScheme
     var picking by rememberSaveable { mutableStateOf<DateField?>(null) }
     val listState = rememberLazyListState()
     val keyboard = LocalSoftwareKeyboardController.current
@@ -135,6 +144,9 @@ fun MailSearchScreen(
     }
 
     val canvasColor = mailListCanvasColor()
+    val sectionEnter = fadeIn(motionScheme.fastEffectsSpec()) + expandVertically(motionScheme.defaultSpatialSpec())
+    val sectionExit = fadeOut(motionScheme.fastEffectsSpec()) + shrinkVertically(motionScheme.defaultSpatialSpec())
+
     Scaffold(
         containerColor = canvasColor,
         topBar = {
@@ -143,7 +155,7 @@ fun MailSearchScreen(
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = canvasColor),
                 navigationIcon = {
                     if (onBack != null) {
-                        IconButton(onClick = onBack) {
+                        IconButton(onClick = onBack, shapes = IconButtonDefaults.shapes()) {
                             Icon(painterResource(R.drawable.ic_arrow_back), stringResource(R.string.action_back))
                         }
                     }
@@ -189,6 +201,7 @@ fun MailSearchScreen(
                                         )
                                     },
                                     label = { Text(source.name.ifBlank { source.id }) },
+                                    shapes = FilterChipDefaults.shapes(),
                                 )
                             }
                         }
@@ -228,8 +241,15 @@ fun MailSearchScreen(
                         DateButton(R.string.search_date_from, form.dateFrom, Modifier.weight(1f)) { picking = DateField.FROM }
                         DateButton(R.string.search_date_to, form.dateTo, Modifier.weight(1f)) { picking = DateField.TO }
                     }
-                    if (form.dateFrom != null || form.dateTo != null) {
-                        TextButton(onClick = { viewModel.update(form.copy(dateFrom = null, dateTo = null)) }) {
+                    AnimatedVisibility(
+                        visible = form.dateFrom != null || form.dateTo != null,
+                        enter = sectionEnter,
+                        exit = sectionExit,
+                    ) {
+                        TextButton(
+                            onClick = { viewModel.update(form.copy(dateFrom = null, dateTo = null)) },
+                            shapes = ButtonDefaults.shapes(),
+                        ) {
                             Text(stringResource(R.string.search_clear_dates))
                         }
                     }
@@ -241,6 +261,7 @@ fun MailSearchScreen(
                                     selected = form.hasAttachments == value,
                                     onClick = { viewModel.update(form.copy(hasAttachments = value)) },
                                     label = { Text(stringResource(label)) },
+                                    shapes = FilterChipDefaults.shapes(),
                                 )
                             }
                     }
@@ -255,24 +276,35 @@ fun MailSearchScreen(
                                 selected = form.sort == sort,
                                 onClick = { viewModel.update(form.copy(sort = sort)) },
                                 label = { Text(stringResource(label)) },
+                                shapes = FilterChipDefaults.shapes(),
                             )
                         }
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Button(onClick = { submit(false) }, enabled = !state.loading && !state.onlineDenied) {
+                        Button(
+                            onClick = { submit(false) },
+                            shapes = ButtonDefaults.shapes(),
+                            enabled = !state.loading && !state.onlineDenied,
+                        ) {
                             Text(stringResource(R.string.search_submit))
                         }
-                        OutlinedButton(onClick = { submit(true) }, enabled = !state.loading) {
+                        OutlinedButton(
+                            onClick = { submit(true) },
+                            shapes = ButtonDefaults.shapes(),
+                            enabled = !state.loading,
+                        ) {
                             Text(stringResource(R.string.search_local))
                         }
                         if (state.loading) CircularProgressIndicator(Modifier.size(24.dp), strokeWidth = 2.dp)
                     }
-                    state.formError?.let { error ->
-                        Text(
-                            stringResource(error),
-                            color = MaterialTheme.colorScheme.error,
-                            style = MaterialTheme.typography.bodyMedium,
-                        )
+                    AnimatedVisibility(visible = state.formError != null, enter = sectionEnter, exit = sectionExit) {
+                        state.formError?.let { error ->
+                            Text(
+                                stringResource(error),
+                                color = MaterialTheme.colorScheme.error,
+                                style = MaterialTheme.typography.bodyMedium,
+                            )
+                        }
                     }
                 }
                 HorizontalDivider()
@@ -287,7 +319,11 @@ fun MailSearchScreen(
                             style = MaterialTheme.typography.bodyMedium,
                         )
                         if (state.scope == SearchScope.ONLINE || !state.searched) {
-                            TextButton(onClick = { submit(true) }, enabled = !state.loading) {
+                            TextButton(
+                                onClick = { submit(true) },
+                                shapes = ButtonDefaults.shapes(),
+                                enabled = !state.loading,
+                            ) {
                                 Text(stringResource(R.string.search_local_instead))
                             }
                         }
@@ -332,7 +368,13 @@ fun MailSearchScreen(
                         markReadEnabled = false,
                         position = mailCardPosition(index, state.results.size),
                         horizontalInset = MailListHorizontalInset,
-                        modifier = Modifier.padding(bottom = bottomGap),
+                        modifier = Modifier
+                            .animateItem(
+                                fadeInSpec = motionScheme.defaultEffectsSpec(),
+                                placementSpec = motionScheme.defaultSpatialSpec(),
+                                fadeOutSpec = motionScheme.fastEffectsSpec(),
+                            )
+                            .padding(bottom = bottomGap),
                     )
                 }
                 if (state.loading && state.results.isNotEmpty()) {
@@ -354,14 +396,22 @@ fun MailSearchScreen(
         DatePickerDialog(
             onDismissRequest = { picking = null },
             confirmButton = {
-                TextButton(onClick = {
-                    // Material's picker reports UTC midnight; keep the calendar day, never the device zone.
-                    val date = pickerState.selectedDateMillis?.let { Instant.ofEpochMilli(it).atZone(ZoneOffset.UTC).toLocalDate() }
-                    viewModel.update(if (field == DateField.FROM) form.copy(dateFrom = date) else form.copy(dateTo = date))
-                    picking = null
-                }) { Text(stringResource(R.string.action_ok)) }
+                TextButton(
+                    onClick = {
+                        // Material's picker reports UTC midnight; keep the calendar day, never the device zone.
+                        val date = pickerState.selectedDateMillis?.let { Instant.ofEpochMilli(it).atZone(ZoneOffset.UTC).toLocalDate() }
+                        viewModel.update(if (field == DateField.FROM) form.copy(dateFrom = date) else form.copy(dateTo = date))
+                        picking = null
+                    },
+                    shapes = ButtonDefaults.shapes(),
+                ) { Text(stringResource(R.string.action_ok)) }
             },
-            dismissButton = { TextButton(onClick = { picking = null }) { Text(stringResource(R.string.action_cancel)) } },
+            dismissButton = {
+                TextButton(
+                    onClick = { picking = null },
+                    shapes = ButtonDefaults.shapes(),
+                ) { Text(stringResource(R.string.action_cancel)) }
+            },
         ) {
             DatePicker(
                 state = pickerState,
@@ -387,6 +437,7 @@ private fun AddressField(
     onChange: (String) -> Unit,
     onPick: (String) -> Unit,
 ) {
+    val motionScheme = MaterialTheme.motionScheme
     OutlinedTextField(
         value = value,
         onValueChange = onChange,
@@ -397,21 +448,27 @@ private fun AddressField(
         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email, autoCorrectEnabled = false),
         modifier = Modifier.fillMaxWidth(),
     )
-    if (suggestions.isNotEmpty()) {
-        Text(
-            stringResource(R.string.filter_suggestions),
-            style = MaterialTheme.typography.labelMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            suggestions.forEach { suggestion -> AssistChip(onClick = { onPick(suggestion) }, label = { Text(suggestion) }) }
+    AnimatedVisibility(
+        visible = suggestions.isNotEmpty(),
+        enter = fadeIn(motionScheme.fastEffectsSpec()) + expandVertically(motionScheme.defaultSpatialSpec()),
+        exit = fadeOut(motionScheme.fastEffectsSpec()) + shrinkVertically(motionScheme.defaultSpatialSpec()),
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text(
+                stringResource(R.string.filter_suggestions),
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                suggestions.forEach { suggestion -> AssistChip(onClick = { onPick(suggestion) }, label = { Text(suggestion) }) }
+            }
         }
     }
 }
 
 @Composable
 private fun DateButton(label: Int, value: LocalDate?, modifier: Modifier, onClick: () -> Unit) {
-    OutlinedButton(onClick = onClick, modifier = modifier) {
+    OutlinedButton(onClick = onClick, shapes = ButtonDefaults.shapes(), modifier = modifier) {
         Text(
             stringResource(label, value?.toString() ?: stringResource(R.string.search_date_unset)),
             maxLines = 2,
