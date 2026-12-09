@@ -63,6 +63,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
@@ -398,7 +399,9 @@ internal fun SettingsPage(
         }
     }
     val surfaces = rememberSettingsSurfaceColors()
+    val scrollBehavior = TopAppBarDefaults.pinnedScrollBehavior()
     Scaffold(
+        modifier = Modifier.nestedScroll(scrollBehavior.nestedScrollConnection),
         containerColor = surfaces.canvas,
         snackbarHost = { SnackbarHost(snackbar) },
         topBar = {
@@ -408,6 +411,7 @@ internal fun SettingsPage(
                     containerColor = surfaces.canvas,
                     scrolledContainerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
                 ),
+                scrollBehavior = scrollBehavior,
                 navigationIcon = {
                     IconButton(onClick = onBack, shapes = IconButtonDefaults.shapes()) {
                         Icon(painterResource(R.drawable.ic_arrow_back), stringResource(R.string.action_back))
@@ -471,6 +475,7 @@ internal fun settingsRowColors(containerColor: Color = rememberSettingsSurfaceCo
         contentColor = MaterialTheme.colorScheme.onSurface,
         overlineContentColor = MaterialTheme.colorScheme.onSurfaceVariant,
         supportingContentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+        disabledContainerColor = containerColor,
     )
 
 @Composable
