@@ -74,7 +74,7 @@ internal class RealReadingCacheBackend(
             withContext(Dispatchers.IO) {
                 val mail = db.mailDao().findById(mailId) ?: return@withContext false
                 val manifest = db.bodyManifestDao().findByMailId(mailId) ?: return@withContext false
-                mail.bodyState == CacheBodyState.READY && manifest.generation == expectedGeneration
+                mail.bodyState == CacheBodyState.READY && manifest.generation <= expectedGeneration
             }
         } ?: false
     }

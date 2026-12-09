@@ -115,6 +115,7 @@ internal data class ReadyBodySnapshot(
 
 internal interface BodyStorageBackend {
     suspend fun pin(key: MailKey): CachePin
+    suspend fun currentCacheGeneration(stamp: SessionStamp): Long? = null
     suspend fun readReadySnapshot(stamp: SessionStamp, mailId: String): ReadyBodySnapshot?
     suspend fun isObjectCommitted(stamp: SessionStamp, objectId: ObjectId): Boolean
     suspend fun verifyObject(objectId: ObjectId, expectedKind: CacheObjectKind): Boolean
@@ -479,6 +480,9 @@ class DefaultBodyRepository internal constructor(
             if (!backend.verifyObject(embObjId, CacheObjectKind.ATTACHMENT)) return null
         }
 
+        val activeGeneration = backend.currentCacheGeneration(stamp)
+        if (activeGeneration != null && manifest.generation > activeGeneration) return null
+
         val cidProviders = cidObjectMap.mapValues { (opaquePath, objId) ->
             CidResourceProvider(
                 mimeType = metadata.cidMimeTypes[opaquePath] ?: DEFAULT_BINARY_MIME,
@@ -499,7 +503,7 @@ class DefaultBodyRepository internal constructor(
             hasHtml = htmlId != null,
             hasText = textId != null,
             externalImages = externalImages,
-            cacheGeneration = manifest.generation,
+            cacheGeneration = activeGeneration ?: manifest.generation,
             openHtmlStream = htmlId?.let { id -> { backend.openObject(id) } },
             openTextStream = textId?.let { id -> { backend.openObject(id) } },
             cidProviders = cidProviders,
@@ -630,6 +634,9 @@ private class RealBodyStorageBackend(
     private val handle: IdentityStorageHandle,
 ) : BodyStorageBackend {
     override suspend fun pin(key: MailKey): CachePin = handle.cacheManager.pin(key)
+
+    override suspend fun currentCacheGeneration(stamp: SessionStamp): Long =
+        handle.cacheManager.ticket(stamp, FetchPriority.FOREGROUND).generation
 
     override suspend fun readReadySnapshot(stamp: SessionStamp, mailId: String): ReadyBodySnapshot? =
         handle.cacheManager.readExistingCache(stamp) { db ->
