@@ -86,6 +86,12 @@ android {
             merges += "META-INF/DEPENDENCIES"
         }
     }
+
+    sourceSets {
+        getByName("androidTest") {
+            assets.srcDir("src/test/resources")
+        }
+    }
 }
 
 gradle.taskGraph.whenReady {
@@ -146,6 +152,7 @@ dependencies {
     testImplementation(libs.okhttp.tls)
 
     androidTestImplementation(platform(libs.androidx.compose.bom))
+    androidTestImplementation(libs.mockwebserver)
     androidTestImplementation(libs.okhttp.tls)
     androidTestImplementation(libs.bouncycastle.pkix)
     androidTestImplementation(libs.androidx.test.runner)

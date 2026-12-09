@@ -257,7 +257,7 @@ class RemoteContentSource(
         }
         is AppFailureException -> {
             currentCoroutineContext().ensureActive()
-            error
+            AppFailureException(error.failure, error.limitCause)
         }
         is IOException -> {
             currentCoroutineContext().ensureActive()

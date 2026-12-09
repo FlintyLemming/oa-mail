@@ -665,7 +665,14 @@ internal suspend fun <D> streamToEncryptedMimeStore(
             }
         }
         currentCoroutineContext().ensureActive()
-        throw primaryFailure.get() ?: error
+        val chosen = primaryFailure.get() ?: error
+        throw when (chosen) {
+            is AppFailureException -> AppFailureException(chosen.failure, chosen.limitCause)
+            is PrefetchMimeLimitException -> PrefetchMimeLimitException(chosen.limitCause)
+            is StaleSessionException -> StaleSessionException()
+            is StaleCacheGenerationException -> StaleCacheGenerationException()
+            else -> chosen
+        }
     }
 
     val detail = decodedDetail ?: throw AppFailureException(AppFailure.CorruptContent)

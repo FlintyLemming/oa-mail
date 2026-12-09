@@ -146,7 +146,7 @@ class DefaultOpenArchiverApi(
             } catch (failure: AppFailureException) {
                 call.cancel()
                 currentCoroutineContext().ensureActive()
-                throw failure
+                throw AppFailureException(failure.failure, failure.limitCause)
             } catch (failure: IOException) {
                 call.cancel()
                 currentCoroutineContext().ensureActive()

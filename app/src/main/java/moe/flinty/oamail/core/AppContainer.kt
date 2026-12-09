@@ -29,6 +29,7 @@ import moe.flinty.oamail.attachment.DefaultAttachmentRepository
 import moe.flinty.oamail.attachment.DefaultShareLeaseStore
 import moe.flinty.oamail.attachment.ShareLeaseStore
 import moe.flinty.oamail.cache.DatabaseFactory
+import moe.flinty.oamail.cache.IdentityStorageHandle
 import moe.flinty.oamail.cache.IdentityStorageRuntime
 import moe.flinty.oamail.connection.ConnectionCoordinator
 import moe.flinty.oamail.connection.ConnectionRepository
@@ -355,20 +356,27 @@ class AppContainer(context: Context) : AppDependencies {
         bootstrap(triggerAppStart = triggerAppStart)
 
     private val identityServicesMutex = Mutex()
-    private var identityServicesCache: ContainerIdentityServices? = null
+    private var identityServicesCache: Pair<IdentityStorageHandle, ContainerIdentityServices>? = null
 
     override suspend fun identityServices(identity: IdentityKey): IdentityServices {
-        val saved = trackedConnections.saved.value?.takeIf { it.identity == identity }
-            ?: throw StaleSessionException()
         return identityServicesMutex.withLock {
-            identityServicesCache?.takeIf { it.identity == identity && it.baseline == saved.baseline }
+            val saved = trackedConnections.saved.value?.takeIf { it.identity == identity }
+                ?: throw StaleSessionException()
+            val handle = storageRuntime.getOrOpen(identity)
+            identityServicesCache
+                ?.takeIf { (cachedHandle, services) ->
+                    cachedHandle === handle &&
+                        services.identity == identity &&
+                        services.baseline == saved.baseline
+                }
+                ?.second
                 ?: ContainerIdentityServices(
                     identity = identity,
                     baseline = saved.baseline,
-                    handle = storageRuntime.getOrOpen(identity),
+                    handle = handle,
                     api = openArchiverApi,
                     currentStamp = { sessionRuntime.current.value },
-                ).also { identityServicesCache = it }
+                ).also { identityServicesCache = handle to it }
         }
     }
 
