@@ -459,4 +459,19 @@ class NavigationTransitionTest {
         val crossTabPushZ = tracker.resolve("detail-2", "storage-1", NavTransition.PUSH, isPredictiveBack = false)
         assertTrue("Pushed screen ($crossTabPushZ) must sit above previous screen ($revealedMailDetailZ)", crossTabPushZ > revealedMailDetailZ)
     }
+
+    @Test
+    fun colorOsPredictiveBackWorkaroundTargetsOnlyColorOsApi36AndAbove() {
+        val colorOsFeatures = sequenceOf("android.hardware.touchscreen", "oplus.all.client")
+        val comOplusFeatures = sequenceOf("com.oplus.software.fp.ultrasonic_support")
+        val pixelFeatures = sequenceOf("android.hardware.touchscreen", "com.google.android.feature.PIXEL_EXPERIENCE")
+
+        assertTrue(shouldApplyColorOsPredictiveBackWorkaround(37, colorOsFeatures))
+        assertTrue(shouldApplyColorOsPredictiveBackWorkaround(36, comOplusFeatures))
+        assertTrue(shouldApplyColorOsPredictiveBackWorkaround(37, sequenceOf("OPLUS.software.display")))
+        assertFalse(shouldApplyColorOsPredictiveBackWorkaround(35, colorOsFeatures))
+        assertFalse(shouldApplyColorOsPredictiveBackWorkaround(34, colorOsFeatures))
+        assertFalse(shouldApplyColorOsPredictiveBackWorkaround(37, pixelFeatures))
+        assertFalse(shouldApplyColorOsPredictiveBackWorkaround(37, emptySequence()))
+    }
 }

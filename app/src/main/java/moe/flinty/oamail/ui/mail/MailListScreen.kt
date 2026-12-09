@@ -84,9 +84,11 @@ import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
@@ -257,6 +259,7 @@ fun MailListScreen(
     val resources = LocalResources.current
     val motionScheme = MaterialTheme.motionScheme
     val focusManager = LocalFocusManager.current
+    val haptic = LocalHapticFeedback.current
     val keyboardController = LocalSoftwareKeyboardController.current
     val snackbar = remember { SnackbarHostState() }
     var searchFocused by remember { mutableStateOf(false) }
@@ -264,6 +267,7 @@ fun MailListScreen(
     val quickSearchActive = quickSearch.active
 
     BackHandler(enabled = isTopRoute && (searchFocused || quickSearchActive)) {
+        haptic.performHapticFeedback(HapticFeedbackType.GestureThresholdActivate)
         focusManager.clearFocus(force = true)
         keyboardController?.hide()
         searchFocused = false

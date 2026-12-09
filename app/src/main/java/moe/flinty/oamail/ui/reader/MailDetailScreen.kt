@@ -88,6 +88,7 @@ import moe.flinty.oamail.reader.MailHeaders
 import moe.flinty.oamail.reader.Mailbox
 import moe.flinty.oamail.reader.SafeBodyWebView
 import moe.flinty.oamail.ui.AppDependencies
+import moe.flinty.oamail.ui.BackIconButton
 import moe.flinty.oamail.ui.AppNavigationState
 import moe.flinty.oamail.ui.AppRoute
 import moe.flinty.oamail.ui.RootTab
@@ -194,12 +195,7 @@ fun MailDetailScreen(
                 title = {},
                 navigationIcon = {
                     if (onBack != null) {
-                        IconButton(
-                            onClick = onBack,
-                            shapes = IconButtonDefaults.shapes(),
-                        ) {
-                            Icon(painterResource(R.drawable.ic_arrow_back), stringResource(R.string.action_back))
-                        }
+                        BackIconButton(onClick = onBack)
                     }
                 },
                 actions = {

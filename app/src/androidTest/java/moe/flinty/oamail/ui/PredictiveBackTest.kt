@@ -8,6 +8,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.size
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -15,6 +16,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toPixelMap
+import androidx.compose.ui.hapticfeedback.HapticFeedback
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
@@ -27,6 +31,7 @@ import androidx.compose.ui.test.getBoundsInRoot
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.onRoot
@@ -692,6 +697,86 @@ class PredictiveBackTest {
             "Bottom overlay should be visible on top of settled root screen after commit, was $settledOverlayPixel",
             settledOverlayPixel.blue > 0.95f && settledOverlayPixel.red < 0.05f,
         )
+    }
+
+    @Test
+    fun predictiveBackGestureTriggersSingleHapticWithoutDoubleBuzzOnCommit() {
+        val haptics = mutableListOf<HapticFeedbackType>()
+        val recordingHaptic = object : HapticFeedback {
+            override fun performHapticFeedback(hapticFeedbackType: HapticFeedbackType) {
+                haptics += hapticFeedbackType
+            }
+        }
+        val dependencies = connectedFakeDependencies()
+        rule.setContent {
+            CompositionLocalProvider(LocalHapticFeedback provides recordingHaptic) {
+                OAMailApp(dependencies = dependencies)
+            }
+        }
+
+        rule.onNodeWithTag("mail-advanced-search-button").performClick()
+        rule.onNodeWithTag("search-keywords").assertExists()
+        haptics.clear()
+
+        // Multiple progress frames + commit must vibrate exactly once when the gesture activates.
+        dispatchPredictiveBackProgress(edge = BackEventCompat.EDGE_LEFT, progresses = listOf(0.15f, 0.45f, 0.75f))
+        assertEquals(listOf(HapticFeedbackType.GestureThresholdActivate), haptics)
+
+        dispatchBackCommit()
+        rule.onNodeWithTag("mail-list").assertExists()
+        assertEquals(listOf(HapticFeedbackType.GestureThresholdActivate), haptics)
+    }
+
+    @Test
+    fun nonGestureBackQuickSearchBackAndTopBarBackButtonsTriggerHapticFeedback() {
+        val haptics = mutableListOf<HapticFeedbackType>()
+        val recordingHaptic = object : HapticFeedback {
+            override fun performHapticFeedback(hapticFeedbackType: HapticFeedbackType) {
+                haptics += hapticFeedbackType
+            }
+        }
+        val dependencies = connectedFakeDependencies()
+        dependencies.searchRepository.onlineItems = listOf(testMail("qs-h", subject = "Haptic Hit"))
+        rule.setContent {
+            CompositionLocalProvider(LocalHapticFeedback provides recordingHaptic) {
+                OAMailApp(dependencies = dependencies)
+            }
+        }
+
+        // 1. Direct (non-gesture) back triggers GestureThresholdActivate once.
+        rule.onNodeWithTag("mail-advanced-search-button").performClick()
+        rule.onNodeWithTag("search-keywords").assertExists()
+        haptics.clear()
+        dispatchBackCommit()
+        rule.onNodeWithTag("mail-list").assertExists()
+        assertEquals(listOf(HapticFeedbackType.GestureThresholdActivate), haptics)
+
+        // 2. Inline quick-search BackHandler triggers GestureThresholdActivate once.
+        rule.onNodeWithTag("mail-search-bar").performTextInput("haptic")
+        rule.onNodeWithTag("mail-search-bar").performImeAction()
+        rule.waitUntil(5_000) { dependencies.searchRepository.searchCalls == 1 }
+        rule.onNodeWithTag("mail-search-scope-bar").assertExists()
+        haptics.clear()
+        dispatchBackCommit()
+        rule.onNodeWithTag("mail-search-scope-bar").assertDoesNotExist()
+        assertEquals(listOf(HapticFeedbackType.GestureThresholdActivate), haptics)
+
+        // 3. Top-bar back button on MailSearch triggers SegmentTick once.
+        rule.onNodeWithTag("mail-advanced-search-button").performClick()
+        rule.onNodeWithTag("search-keywords").assertExists()
+        haptics.clear()
+        rule.onNodeWithContentDescription("返回").performClick()
+        rule.onNodeWithTag("mail-list").assertExists()
+        assertEquals(listOf(HapticFeedbackType.SegmentTick), haptics)
+
+        // 4. Top-bar back button on Settings subpage triggers SegmentTick once.
+        rule.onNodeWithText("设置").performClick()
+        rule.onNodeWithText("存储空间").performClick()
+        rule.onNodeWithText("清理全部邮件缓存").performScrollTo().assertExists()
+        haptics.clear()
+        rule.onNodeWithContentDescription("返回").performClick()
+        rule.onNodeWithTag("settings-search").assertExists()
+        assertEquals(listOf(HapticFeedbackType.SegmentTick), haptics)
     }
 
     private companion object {

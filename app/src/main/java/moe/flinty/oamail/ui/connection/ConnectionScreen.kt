@@ -75,6 +75,7 @@ import kotlinx.coroutines.delay
 import moe.flinty.oamail.R
 import moe.flinty.oamail.core.IdentityKey
 import moe.flinty.oamail.ui.AppDependencies
+import moe.flinty.oamail.ui.BackIconButton
 import moe.flinty.oamail.ui.PredictiveBackHost
 import moe.flinty.oamail.ui.SessionController
 import moe.flinty.oamail.ui.StandardTransitionDirection
@@ -235,9 +236,7 @@ fun ConnectionScreen(
                 TopAppBar(
                     title = { Text(stringResource(R.string.connection_title_edit)) },
                     navigationIcon = {
-                        IconButton(onClick = onBack, shapes = IconButtonDefaults.shapes()) {
-                            Icon(painterResource(R.drawable.ic_arrow_back), stringResource(R.string.action_back))
-                        }
+                        BackIconButton(onClick = onBack)
                     },
                 )
             }

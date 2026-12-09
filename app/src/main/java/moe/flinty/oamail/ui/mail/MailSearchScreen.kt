@@ -78,6 +78,7 @@ import moe.flinty.oamail.state.ReadingDensity
 import moe.flinty.oamail.ui.AppDependencies
 import moe.flinty.oamail.ui.AppNavigationState
 import moe.flinty.oamail.ui.AppRoute
+import moe.flinty.oamail.ui.BackIconButton
 import moe.flinty.oamail.ui.SessionScope
 import moe.flinty.oamail.ui.scopedViewModel
 
@@ -161,9 +162,7 @@ fun MailSearchScreen(
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = canvasColor),
                 navigationIcon = {
                     if (onBack != null) {
-                        IconButton(onClick = onBack, shapes = IconButtonDefaults.shapes()) {
-                            Icon(painterResource(R.drawable.ic_arrow_back), stringResource(R.string.action_back))
-                        }
+                        BackIconButton(onClick = onBack)
                     }
                 },
             )

@@ -16,6 +16,9 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
@@ -34,11 +37,15 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.util.lerp
 import androidx.compose.ui.zIndex
@@ -48,6 +55,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
+import moe.flinty.oamail.R
 
 /** Target scale of the floating rounded card at full pre-commit drag (matches AOSP cross-activity back). */
 internal const val PREDICTIVE_BACK_DRAG_TARGET_SCALE: Float = 0.90f
@@ -336,6 +344,25 @@ private const val Z_BETWEEN_OVERLAY = 1f
 private const val Z_SCRIM = 2f
 private const val Z_TOP_SCREEN = 3f
 
+/** Shared top-bar back button with consistent subtle haptic feedback. */
+@Composable
+internal fun BackIconButton(
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val haptic = LocalHapticFeedback.current
+    IconButton(
+        onClick = {
+            haptic.performHapticFeedback(HapticFeedbackType.SegmentTick)
+            onClick()
+        },
+        modifier = modifier,
+        shapes = IconButtonDefaults.shapes(),
+    ) {
+        Icon(painterResource(R.drawable.ic_arrow_back), stringResource(R.string.action_back))
+    }
+}
+
 /**
  * Unified screen transition host that keeps every destination inside a stable `key(contentKey)`
  * composition slot across idle, standard MD3E push/pop/tab transitions, and two-phase native
@@ -365,6 +392,7 @@ internal fun <S> PredictiveBackHost(
     val motionScheme = MaterialTheme.motionScheme
     val coroutineScope = rememberCoroutineScope()
     val density = LocalDensity.current.density
+    val haptic = LocalHapticFeedback.current
     val view = LocalView.current
     val systemCornerPx = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
         view.rootWindowInsets?.getRoundedCorner(RoundedCorner.POSITION_TOP_LEFT)?.radius
@@ -400,6 +428,7 @@ internal fun <S> PredictiveBackHost(
     val currentOnCommitBack by rememberUpdatedState(onCommitBack)
     val currentStandardDirection by rememberUpdatedState(standardDirection)
     val currentDensity by rememberUpdatedState(density)
+    val currentHaptic by rememberUpdatedState(haptic)
     val currentMaxCornerRadiusDp by rememberUpdatedState(maxCornerRadiusDp)
     val currentMaxScrimAlpha by rememberUpdatedState(maxScrimAlpha)
 
@@ -506,6 +535,7 @@ internal fun <S> PredictiveBackHost(
         try {
             progressFlow.collect { backEvent ->
                 if (!receivedProgress) {
+                    currentHaptic.performHapticFeedback(HapticFeedbackType.GestureThresholdActivate)
                     val token = ++activeToken
                     myToken = token
                     transitionJob?.cancel()
@@ -584,6 +614,7 @@ internal fun <S> PredictiveBackHost(
         if (!receivedProgress) {
             // Non-gesture back (3-button nav / hardware back): let LaunchedEffect run the
             // regular non-predictive MD3E POP / TAB_SWITCH motion spec.
+            currentHaptic.performHapticFeedback(HapticFeedbackType.GestureThresholdActivate)
             activeToken += 1
             transitionJob?.cancel()
             transitionJob = null

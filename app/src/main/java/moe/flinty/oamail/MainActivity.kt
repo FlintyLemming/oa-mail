@@ -8,6 +8,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import moe.flinty.oamail.ui.OAMailApp
+import moe.flinty.oamail.ui.installColorOsPredictiveBackWorkaround
 
 class MainActivity : ComponentActivity() {
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -19,6 +20,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        installColorOsPredictiveBackWorkaround()
         // No token / TLS handling here: the app container owns secrets, the UI only sees redacted state.
         val dependencies = (application as OAMailApplication).container
         if (dependencies.isColdStartInProgress()) {

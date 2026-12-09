@@ -79,6 +79,7 @@ import moe.flinty.oamail.R
 import moe.flinty.oamail.ui.AppDependencies
 import moe.flinty.oamail.ui.AppNavigationState
 import moe.flinty.oamail.ui.AppRoute
+import moe.flinty.oamail.ui.BackIconButton
 import moe.flinty.oamail.ui.GoogleBottomNavBarDefaults
 import moe.flinty.oamail.ui.SessionController
 import moe.flinty.oamail.ui.SessionScope
@@ -413,9 +414,7 @@ internal fun SettingsPage(
                 ),
                 scrollBehavior = scrollBehavior,
                 navigationIcon = {
-                    IconButton(onClick = onBack, shapes = IconButtonDefaults.shapes()) {
-                        Icon(painterResource(R.drawable.ic_arrow_back), stringResource(R.string.action_back))
-                    }
+                    BackIconButton(onClick = onBack)
                 },
             )
         },
