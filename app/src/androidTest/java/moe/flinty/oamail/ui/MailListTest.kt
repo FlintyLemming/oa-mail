@@ -6,7 +6,9 @@ import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertHeightIsAtLeast
+import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -165,6 +167,20 @@ class MailListTest {
             rule.onAllNodesWithTextCount("正文摘要") == 1
         }
         assertEquals(0, dependencies.searchRepository.searchCalls)
+    }
+
+    @Test
+    fun segmentedMailCardsHaveHorizontalInsetAndVerticalGap() {
+        val dependencies = connectedFakeDependencies()
+        rule.setContent { OAMailApp(dependencies = dependencies) }
+        rule.onNodeWithText("Subject m1", useUnmergedTree = true).assertExists()
+        rule.onNodeWithText("Subject m2", useUnmergedTree = true).assertExists()
+        val firstBounds = rule.onAllNodesWithTag("mail-row")[0].getUnclippedBoundsInRoot()
+        val secondBounds = rule.onAllNodesWithTag("mail-row")[1].getUnclippedBoundsInRoot()
+        val listBounds = rule.onNodeWithTag("mail-list").getUnclippedBoundsInRoot()
+        assertTrue("card should be inset from list start", firstBounds.left > listBounds.left + 8.dp)
+        assertTrue("card should be inset from list end", firstBounds.right < listBounds.right - 8.dp)
+        assertTrue("adjacent cards must have a distinct vertical gap", secondBounds.top > firstBounds.bottom + 1.dp)
     }
 
     private fun androidx.compose.ui.test.junit4.ComposeTestRule.onAllNodesWithTextCount(text: String): Int =

@@ -5,6 +5,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -12,7 +13,7 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -33,6 +34,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.rememberDatePickerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -132,10 +134,13 @@ fun MailSearchScreen(
         }.distinctUntilChanged().filter { it }.collect { viewModel.loadMore() }
     }
 
+    val canvasColor = mailListCanvasColor()
     Scaffold(
+        containerColor = canvasColor,
         topBar = {
             TopAppBar(
                 title = { Text(stringResource(R.string.search_title)) },
+                colors = TopAppBarDefaults.topAppBarColors(containerColor = canvasColor),
                 navigationIcon = {
                     if (onBack != null) {
                         IconButton(onClick = onBack) {
@@ -148,6 +153,7 @@ fun MailSearchScreen(
     ) { padding ->
         LazyColumn(
             state = listState,
+            contentPadding = PaddingValues(bottom = 16.dp),
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding)
@@ -314,15 +320,19 @@ fun MailSearchScreen(
                         )
                     }
                 }
-                items(state.results, key = { "r-" + it.key.id }) { mail ->
+                itemsIndexed(state.results, key = { _, mail -> "r-" + mail.key.id }) { index, mail ->
                     val flow = remember(mail.key, mail.sentAt, mail.archivedAt) { viewModel.observeReadStatus(mail) }
                     val read by flow.collectAsStateWithLifecycle(initialValue = ReadStatus.UNKNOWN)
+                    val bottomGap = if (index < state.results.lastIndex) MailListItemGap else 0.dp
                     MailRow(
                         item = MailRowUi(mail, read, null),
                         density = density,
                         onOpen = { onOpen(mail) },
                         onMarkRead = {},
                         markReadEnabled = false,
+                        position = mailCardPosition(index, state.results.size),
+                        horizontalInset = MailListHorizontalInset,
+                        modifier = Modifier.padding(bottom = bottomGap),
                     )
                 }
                 if (state.loading && state.results.isNotEmpty()) {

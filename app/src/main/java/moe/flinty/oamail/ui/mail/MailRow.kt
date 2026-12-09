@@ -7,11 +7,14 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.ColorScheme
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -19,6 +22,10 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
@@ -29,13 +36,129 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.lerp
 import moe.flinty.oamail.R
 import moe.flinty.oamail.core.AttachmentPresence
 import moe.flinty.oamail.core.ReadStatus
 import moe.flinty.oamail.mail.MailSummary
 import moe.flinty.oamail.state.ReadingDensity
 import moe.flinty.oamail.ui.formatListTime
+
+/** MD3E segmented mail card spacing and corner geometry constants. */
+internal val MailListHorizontalInset: Dp = 12.dp
+internal val MailListItemGap: Dp = 3.dp
+internal val MailCardOuterCorner: Dp = 20.dp
+internal val MailCardInnerCorner: Dp = 4.dp
+internal val MailCardSwipeCorner: Dp = 16.dp
+
+/** Position of a mail card within a segmented MD3E list group. */
+enum class MailCardPosition {
+    SINGLE,
+    TOP,
+    MIDDLE,
+    BOTTOM,
+}
+
+/** Resolves a card's segmented position from its zero-based [index] and total item [count]. */
+fun mailCardPosition(index: Int, count: Int): MailCardPosition = when {
+    count <= 1 -> MailCardPosition.SINGLE
+    index <= 0 -> MailCardPosition.TOP
+    index >= count - 1 -> MailCardPosition.BOTTOM
+    else -> MailCardPosition.MIDDLE
+}
+
+internal data class MailCardCornerRadii(
+    val topStart: Dp,
+    val topEnd: Dp,
+    val bottomEnd: Dp,
+    val bottomStart: Dp,
+)
+
+/**
+ * Computes MD3E segmented card corner radii for [position], optionally morphing small inner corners
+ * toward [MailCardSwipeCorner] as [swipeMorphProgress] rises from `0f` (at rest) to `1f` (sliding).
+ */
+internal fun mailCardCornerRadii(
+    position: MailCardPosition,
+    swipeMorphProgress: Float = 0f,
+): MailCardCornerRadii {
+    val topRest = when (position) {
+        MailCardPosition.SINGLE, MailCardPosition.TOP -> MailCardOuterCorner
+        MailCardPosition.MIDDLE, MailCardPosition.BOTTOM -> MailCardInnerCorner
+    }
+    val bottomRest = when (position) {
+        MailCardPosition.SINGLE, MailCardPosition.BOTTOM -> MailCardOuterCorner
+        MailCardPosition.TOP, MailCardPosition.MIDDLE -> MailCardInnerCorner
+    }
+    val t = swipeMorphProgress.coerceIn(0f, 1f)
+    if (t <= 0f) {
+        return MailCardCornerRadii(topRest, topRest, bottomRest, bottomRest)
+    }
+    val top = lerp(topRest, maxOf(topRest, MailCardSwipeCorner), t)
+    val bottom = lerp(bottomRest, maxOf(bottomRest, MailCardSwipeCorner), t)
+    return MailCardCornerRadii(top, top, bottom, bottom)
+}
+
+private val SingleCardShape = RoundedCornerShape(MailCardOuterCorner)
+private val TopCardShape = RoundedCornerShape(
+    topStart = MailCardOuterCorner,
+    topEnd = MailCardOuterCorner,
+    bottomEnd = MailCardInnerCorner,
+    bottomStart = MailCardInnerCorner,
+)
+private val MiddleCardShape = RoundedCornerShape(MailCardInnerCorner)
+private val BottomCardShape = RoundedCornerShape(
+    topStart = MailCardInnerCorner,
+    topEnd = MailCardInnerCorner,
+    bottomEnd = MailCardOuterCorner,
+    bottomStart = MailCardOuterCorner,
+)
+
+private fun mailCardShape(position: MailCardPosition, swipeMorphProgress: Float): Shape {
+    if (swipeMorphProgress <= 0f) {
+        return when (position) {
+            MailCardPosition.SINGLE -> SingleCardShape
+            MailCardPosition.TOP -> TopCardShape
+            MailCardPosition.MIDDLE -> MiddleCardShape
+            MailCardPosition.BOTTOM -> BottomCardShape
+        }
+    }
+    val radii = mailCardCornerRadii(position, swipeMorphProgress)
+    return RoundedCornerShape(
+        topStart = radii.topStart,
+        topEnd = radii.topEnd,
+        bottomEnd = radii.bottomEnd,
+        bottomStart = radii.bottomStart,
+    )
+}
+
+private fun ColorScheme.isDarkTheme(): Boolean = surface.luminance() < 0.5f
+
+/**
+ * Tinted canvas behind the segmented mail list so bright mail cards have crisp, unmistakable edges
+ * in both light and dark themes (with or without dynamic color).
+ */
+@Composable
+internal fun mailListCanvasColor(): Color {
+    val scheme = MaterialTheme.colorScheme
+    return if (scheme.isDarkTheme()) scheme.surfaceContainerLowest else scheme.surfaceContainer
+}
+
+/** Contrasting card container color for each segmented mail row on top of [mailListCanvasColor]. */
+@Composable
+internal fun mailCardContainerColor(): Color {
+    val scheme = MaterialTheme.colorScheme
+    return if (scheme.isDarkTheme()) scheme.surfaceContainer else scheme.surfaceContainerLowest
+}
+
+/** Search bar pill surface color contrasting against [mailListCanvasColor]. */
+@Composable
+internal fun mailSearchBarContainerColor(): Color {
+    val scheme = MaterialTheme.colorScheme
+    return if (scheme.isDarkTheme()) scheme.surfaceContainerHigh else scheme.surfaceContainerLowest
+}
 
 /** One list entry: mail metadata, its resolved local read state and an optional cached preview. */
 data class MailRowUi(
@@ -56,6 +179,8 @@ fun MailRow(
     onMarkRead: () -> Unit,
     modifier: Modifier = Modifier,
     markReadEnabled: Boolean = true,
+    position: MailCardPosition = MailCardPosition.SINGLE,
+    horizontalInset: Dp = MailListHorizontalInset,
 ) {
     val resources = LocalResources.current
     val unread = item.read == ReadStatus.UNREAD
@@ -79,14 +204,23 @@ fun MailRow(
     )
     val attachmentUnknown = stringResource(R.string.mail_attachment_unknown)
     val state = if (mail.attachments == AttachmentPresence.UNKNOWN) "$readState，$attachmentUnknown" else readState
+    val cardColor = mailCardContainerColor()
 
-    MarkReadSwipeBox(canMark = canMark, onMarkRead = onMarkRead, modifier = modifier) { offsetModifier ->
+    MarkReadSwipeBox(
+        canMark = canMark,
+        onMarkRead = onMarkRead,
+        modifier = modifier,
+        horizontalInset = horizontalInset,
+    ) { offsetModifier, swipeMorphProgress ->
+        val cardShape = mailCardShape(position, swipeMorphProgress)
         Row(
             offsetModifier
-                .testTag("mail-row")
+                .padding(horizontal = horizontalInset)
                 .fillMaxWidth()
                 .heightIn(min = 48.dp)
-                .background(MaterialTheme.colorScheme.surface)
+                .clip(cardShape)
+                .background(cardColor)
+                .testTag("mail-row")
                 .clickable(onClickLabel = openLabel, onClick = onOpen)
                 .semantics(mergeDescendants = true) {
                     stateDescription = state
@@ -119,13 +253,15 @@ fun MailRow(
                         overflow = TextOverflow.Ellipsis,
                         style = MaterialTheme.typography.bodyLarge,
                         fontWeight = weight,
+                        color = MaterialTheme.colorScheme.onSurface,
                     )
                     Spacer(Modifier.width(8.dp))
                     Text(
                         timeLabel,
                         maxLines = 1,
                         style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        fontWeight = if (unread) FontWeight.SemiBold else FontWeight.Normal,
+                        color = if (unread) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -151,7 +287,7 @@ fun MailRow(
                     }
                 }
                 if (comfortable && !item.preview.isNullOrBlank()) {
-                    Spacer(Modifier.size(4.dp))
+                    Spacer(Modifier.height(4.dp))
                     Text(
                         item.preview,
                         modifier = Modifier.testTag("mail-preview"),

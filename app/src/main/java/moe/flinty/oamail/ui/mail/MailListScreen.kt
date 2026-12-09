@@ -4,17 +4,24 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.systemBars
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.horizontalScroll
@@ -51,6 +58,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.flow.Flow
@@ -122,6 +130,11 @@ fun MailListRoute(
     }
 }
 
+/** Floating bottom pill bar height (64dp pill + 8dp top spacing) reserved by root screens. */
+private val FloatingNavBarHeight: Dp = 72.dp
+private val FloatingNavBarMinBottomLift: Dp = 12.dp
+private val MailListBottomBreathingRoom: Dp = 12.dp
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun MailListScreen(
@@ -168,7 +181,21 @@ fun MailListScreen(
         }.distinctUntilChanged().filter { it }.collect { onLoadNext() }
     }
 
-    Scaffold(snackbarHost = { SnackbarHost(snackbar) }) { padding ->
+    val navBarBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+    val floatingBarBottomLift = maxOf(navBarBottom, FloatingNavBarMinBottomLift)
+    val snackbarBottomOffset = FloatingNavBarHeight + floatingBarBottomLift
+    val listBottomPadding = FloatingNavBarHeight + MailListBottomBreathingRoom + floatingBarBottomLift
+
+    Scaffold(
+        containerColor = mailListCanvasColor(),
+        contentWindowInsets = WindowInsets.systemBars.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Top),
+        snackbarHost = {
+            SnackbarHost(
+                hostState = snackbar,
+                modifier = Modifier.padding(bottom = snackbarBottomOffset),
+            )
+        },
+    ) { padding ->
         Column(
             Modifier
                 .fillMaxSize()
@@ -222,14 +249,17 @@ fun MailListScreen(
                                 else -> R.string.mail_empty
                             },
                         ),
+                        bottomPadding = listBottomPadding,
                     )
                     else -> LazyColumn(
                         state = listState,
+                        contentPadding = PaddingValues(top = 4.dp, bottom = listBottomPadding),
+                        verticalArrangement = Arrangement.spacedBy(MailListItemGap),
                         modifier = Modifier
                             .fillMaxSize()
                             .testTag("mail-list"),
                     ) {
-                        items(state.items, key = { it.key.id }) { mail ->
+                        itemsIndexed(state.items, key = { _, mail -> mail.key.id }) { index, mail ->
                             val flow = remember(mail.key, mail.sentAt, mail.archivedAt) { readStatus(mail.key, mail) }
                             val read by flow.collectAsStateWithLifecycle(initialValue = ReadStatus.UNKNOWN)
                             MailRow(
@@ -237,6 +267,8 @@ fun MailListScreen(
                                 density = density,
                                 onOpen = { onOpen(mail) },
                                 onMarkRead = { onMarkRead(mail) },
+                                position = mailCardPosition(index, state.items.size),
+                                horizontalInset = MailListHorizontalInset,
                             )
                         }
                         if (state.loadingMore) {
@@ -281,7 +313,7 @@ private fun MailListHeader(
         )
         Surface(
             shape = RoundedCornerShape(28.dp),
-            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+            color = mailSearchBarContainerColor(),
             modifier = Modifier
                 .fillMaxWidth()
                 .heightIn(min = 52.dp)
@@ -333,7 +365,7 @@ internal fun InlineNotice(text: String, action: String?, onAction: () -> Unit) {
         shape = RoundedCornerShape(16.dp),
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 4.dp),
+            .padding(horizontal = MailListHorizontalInset, vertical = 4.dp),
     ) {
         Row(Modifier.padding(start = 16.dp, end = 4.dp, top = 4.dp, bottom = 4.dp), verticalAlignment = Alignment.CenterVertically) {
             Text(
@@ -350,9 +382,12 @@ internal fun InlineNotice(text: String, action: String?, onAction: () -> Unit) {
 }
 
 @Composable
-internal fun EmptyList(text: String) {
+internal fun EmptyList(text: String, bottomPadding: Dp = 0.dp) {
     // Scrollable so pull-to-refresh still works on an empty result.
-    LazyColumn(Modifier.fillMaxSize()) {
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(bottom = bottomPadding),
+    ) {
         item {
             Text(
                 text,

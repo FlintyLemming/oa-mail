@@ -2,6 +2,7 @@ package moe.flinty.oamail.ui
 
 import androidx.compose.foundation.layout.width
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
@@ -149,5 +150,32 @@ class MarkReadGestureTest {
         rule.onNodeWithText("撤销").performClick()
         rule.onNodeWithText("撤销已过期", substring = true).assertExists()
         assertTrue(dependencies.primary.readStateStore.isRecorded("u2"))
+    }
+
+    @Test
+    fun midSwipeRevealsPillAlignedWithRestInsetAndGapBeforeCard() {
+        val recorder = setRow()
+        val restingBounds = rule.onNodeWithTag("mail-row").getUnclippedBoundsInRoot()
+
+        rule.onNodeWithTag("mail-row").performTouchInput {
+            down(centerLeft)
+            moveBy(androidx.compose.ui.geometry.Offset(width * 0.55f, 0f))
+        }
+        rule.waitForIdle()
+
+        val pillBounds = rule.onNodeWithTag("mail-swipe-pill", useUnmergedTree = true).getUnclippedBoundsInRoot()
+        val swipedBounds = rule.onNodeWithTag("mail-row").getUnclippedBoundsInRoot()
+        assertTrue("pill left (${pillBounds.left}) should align with resting card left (${restingBounds.left})",
+            kotlin.math.abs((pillBounds.left - restingBounds.left).value) <= 1.5f)
+        assertTrue("sliding card should move right of resting left", swipedBounds.left > restingBounds.left + 40.dp)
+        assertTrue(
+            "visible gap expected between pill right (${pillBounds.right}) and card left (${swipedBounds.left})",
+            swipedBounds.left - pillBounds.right >= 6.dp,
+        )
+
+        rule.onNodeWithTag("mail-row").performTouchInput { cancel() }
+        rule.waitForIdle()
+        assertEquals(0, recorder.marks)
+        rule.onNodeWithTag("mail-swipe-pill", useUnmergedTree = true).assertDoesNotExist()
     }
 }

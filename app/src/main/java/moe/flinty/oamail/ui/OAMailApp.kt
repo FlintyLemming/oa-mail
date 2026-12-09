@@ -6,8 +6,6 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.WindowInsets
-import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -18,11 +16,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.NavigationBar
-import androidx.compose.material3.NavigationBarItem
-import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -38,7 +32,6 @@ import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
@@ -315,63 +308,59 @@ private fun ConnectedShell(
     BackHandler(enabled = navigation.canGoBack) { navigation.back() }
 
     val current = navigation.current
-    Scaffold(
-        contentWindowInsets = WindowInsets(0, 0, 0, 0),
-        bottomBar = {
-            if (current == null) {
-                NavigationBar {
-                    RootTab.entries.forEach { tab ->
-                        val label = stringResource(if (tab == RootTab.MAIL) R.string.nav_mail else R.string.nav_settings)
-                        NavigationBarItem(
-                            selected = navigation.rootTab == tab,
-                            onClick = { navigation.selectTab(tab) },
-                            icon = {
-                                Icon(
-                                    painterResource(if (tab == RootTab.MAIL) R.drawable.ic_mail else R.drawable.ic_settings),
-                                    contentDescription = null,
-                                )
-                            },
-                            label = { Text(label) },
-                        )
+    val mailLabel = stringResource(R.string.nav_mail)
+    val settingsLabel = stringResource(R.string.nav_settings)
+    val navItems = remember(mailLabel, settingsLabel) {
+        RootTab.entries.map { tab ->
+            when (tab) {
+                RootTab.MAIL -> GoogleNavBarItem(
+                    iconRes = R.drawable.ic_mail,
+                    label = mailLabel,
+                )
+                RootTab.SETTINGS -> GoogleNavBarItem(
+                    iconRes = R.drawable.ic_settings,
+                    label = settingsLabel,
+                )
+            }
+        }
+    }
+
+    Box(Modifier.fillMaxSize()) {
+        if (current == null) {
+            holder.SaveableStateProvider("root-${navigation.rootTab.name}") {
+                CompositionLocalProvider(LocalViewModelStoreOwner provides scope) {
+                    when (navigation.rootTab) {
+                        RootTab.MAIL -> MailListRoute(dependencies, scope, navigation)
+                        RootTab.SETTINGS -> SettingsRoute(dependencies, scope, controller, navigation)
                     }
                 }
             }
-        },
-    ) { padding ->
-        Box(
-            Modifier
-                .fillMaxSize()
-                .padding(padding)
-                .consumeWindowInsets(padding),
-        ) {
-            if (current == null) {
-                holder.SaveableStateProvider("root-${navigation.rootTab.name}") {
-                    CompositionLocalProvider(LocalViewModelStoreOwner provides scope) {
-                        when (navigation.rootTab) {
-                            RootTab.MAIL -> MailListRoute(dependencies, scope, navigation)
-                            RootTab.SETTINGS -> SettingsRoute(dependencies, scope, controller, navigation)
-                        }
-                    }
-                }
-            } else {
-                EntryHost(current, scope, navigation, holder) { owner ->
-                    when (val route = current.route) {
-                        is AppRoute.MailDetail -> MailDetailRoute(dependencies, scope, owner, route.key, navigation)
-                        AppRoute.MailSearch -> MailSearchRoute(dependencies, scope, owner, navigation)
-                        is AppRoute.SettingPage -> SettingCategoryRoute(
-                            route.category, dependencies, scope, owner, controller, navigation,
-                        )
-                        AppRoute.ImagePermissions -> ImagePermissionsRoute(scope, owner, navigation)
-                        AppRoute.ConnectionEditor, AppRoute.CertificateImport -> ConnectionEditorRoute(
-                            dependencies = dependencies,
-                            owner = owner,
-                            controller = controller,
-                            currentIdentity = scope.identity,
-                            startWithCertificate = route == AppRoute.CertificateImport,
-                            onClose = { navigation.popEntry(current.id) },
-                        )
-                        is AppRoute.Root -> Unit
-                    }
+            GoogleBottomNavBar(
+                items = navItems,
+                selectedIndex = RootTab.entries.indexOf(navigation.rootTab),
+                onTabChange = { index ->
+                    RootTab.entries.getOrNull(index)?.let(navigation::selectTab)
+                },
+                modifier = Modifier.align(Alignment.BottomCenter),
+            )
+        } else {
+            EntryHost(current, scope, navigation, holder) { owner ->
+                when (val route = current.route) {
+                    is AppRoute.MailDetail -> MailDetailRoute(dependencies, scope, owner, route.key, navigation)
+                    AppRoute.MailSearch -> MailSearchRoute(dependencies, scope, owner, navigation)
+                    is AppRoute.SettingPage -> SettingCategoryRoute(
+                        route.category, dependencies, scope, owner, controller, navigation,
+                    )
+                    AppRoute.ImagePermissions -> ImagePermissionsRoute(scope, owner, navigation)
+                    AppRoute.ConnectionEditor, AppRoute.CertificateImport -> ConnectionEditorRoute(
+                        dependencies = dependencies,
+                        owner = owner,
+                        controller = controller,
+                        currentIdentity = scope.identity,
+                        startWithCertificate = route == AppRoute.CertificateImport,
+                        onClose = { navigation.popEntry(current.id) },
+                    )
+                    is AppRoute.Root -> Unit
                 }
             }
         }

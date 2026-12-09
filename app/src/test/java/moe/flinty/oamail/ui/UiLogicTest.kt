@@ -1,6 +1,7 @@
 package moe.flinty.oamail.ui
 
 import androidx.compose.runtime.saveable.SaverScope
+import androidx.compose.ui.unit.dp
 import java.time.Instant
 import moe.flinty.oamail.R
 import moe.flinty.oamail.connection.Capability
@@ -14,6 +15,14 @@ import moe.flinty.oamail.ui.connection.StageStatus
 import moe.flinty.oamail.ui.connection.TestStage
 import moe.flinty.oamail.ui.connection.stagesFor
 import moe.flinty.oamail.ui.connection.stagesForFailure
+import moe.flinty.oamail.ui.mail.MailCardCornerRadii
+import moe.flinty.oamail.ui.mail.MailCardInnerCorner
+import moe.flinty.oamail.ui.mail.MailCardOuterCorner
+import moe.flinty.oamail.ui.mail.MailCardPosition
+import moe.flinty.oamail.ui.mail.MailCardSwipeCorner
+import moe.flinty.oamail.ui.mail.computeSwipePillMetrics
+import moe.flinty.oamail.ui.mail.mailCardCornerRadii
+import moe.flinty.oamail.ui.mail.mailCardPosition
 import moe.flinty.oamail.ui.settings.SettingCategory
 import moe.flinty.oamail.ui.settings.SettingsCatalog
 import org.junit.Assert.assertEquals
@@ -113,5 +122,107 @@ class UiLogicTest {
         assertEquals(AppRoute.MailDetail(MailKey(identity, "mail:with:colons")), restored.currentRoute)
         navigation.selectTab(RootTab.MAIL)
         assertEquals(navigation.childStack.map { it.id }, restored.childStack.map { it.id })
+    }
+
+    @Test
+    fun mailCardPositionAssignsSegmentedSlotsCorrectly() {
+        assertEquals(MailCardPosition.SINGLE, mailCardPosition(0, 1))
+        assertEquals(MailCardPosition.TOP, mailCardPosition(0, 2))
+        assertEquals(MailCardPosition.BOTTOM, mailCardPosition(1, 2))
+        assertEquals(MailCardPosition.TOP, mailCardPosition(0, 4))
+        assertEquals(MailCardPosition.MIDDLE, mailCardPosition(1, 4))
+        assertEquals(MailCardPosition.MIDDLE, mailCardPosition(2, 4))
+        assertEquals(MailCardPosition.BOTTOM, mailCardPosition(3, 4))
+    }
+
+    @Test
+    fun mailCardCornerRadiiFollowSegmentsAndMorphDuringSwipe() {
+        assertEquals(
+            MailCardCornerRadii(MailCardOuterCorner, MailCardOuterCorner, MailCardOuterCorner, MailCardOuterCorner),
+            mailCardCornerRadii(MailCardPosition.SINGLE),
+        )
+        assertEquals(
+            MailCardCornerRadii(MailCardOuterCorner, MailCardOuterCorner, MailCardInnerCorner, MailCardInnerCorner),
+            mailCardCornerRadii(MailCardPosition.TOP),
+        )
+        assertEquals(
+            MailCardCornerRadii(MailCardInnerCorner, MailCardInnerCorner, MailCardInnerCorner, MailCardInnerCorner),
+            mailCardCornerRadii(MailCardPosition.MIDDLE),
+        )
+        assertEquals(
+            MailCardCornerRadii(MailCardInnerCorner, MailCardInnerCorner, MailCardOuterCorner, MailCardOuterCorner),
+            mailCardCornerRadii(MailCardPosition.BOTTOM),
+        )
+
+        val morphedTop = mailCardCornerRadii(MailCardPosition.TOP, swipeMorphProgress = 1f)
+        assertEquals(MailCardOuterCorner, morphedTop.topStart)
+        assertEquals(MailCardSwipeCorner, morphedTop.bottomStart)
+
+        val morphedMiddle = mailCardCornerRadii(MailCardPosition.MIDDLE, swipeMorphProgress = 1f)
+        assertEquals(MailCardSwipeCorner, morphedMiddle.topStart)
+        assertEquals(MailCardSwipeCorner, morphedMiddle.bottomEnd)
+
+        val morphedSingle = mailCardCornerRadii(MailCardPosition.SINGLE, swipeMorphProgress = 1f)
+        assertEquals(MailCardOuterCorner, morphedSingle.topStart)
+        assertEquals(MailCardOuterCorner, morphedSingle.bottomEnd)
+    }
+
+    @Test
+    fun swipePillMetricsPreservesGapAndExpandsFromCircleToStadium() {
+        val beforeGap = computeSwipePillMetrics(
+            offsetPx = 6f,
+            rowWidthPx = 360f,
+            rowHeightPx = 60f,
+            horizontalInsetPx = 12f,
+            gapPx = 8f,
+            morphDistancePx = 28f,
+            iconRevealStartPx = 20f,
+            iconRevealEndPx = 44f,
+        )
+        assertEquals(0f, beforeGap.widthPx, 0.001f)
+        assertEquals(0f, beforeGap.heightPx, 0.001f)
+        assertEquals(0f, beforeGap.iconAlpha, 0.001f)
+
+        val circleStage = computeSwipePillMetrics(
+            offsetPx = 40f,
+            rowWidthPx = 360f,
+            rowHeightPx = 60f,
+            horizontalInsetPx = 12f,
+            gapPx = 8f,
+            morphDistancePx = 28f,
+            iconRevealStartPx = 20f,
+            iconRevealEndPx = 44f,
+        )
+        assertEquals(32f, circleStage.widthPx, 0.001f)
+        assertEquals(32f, circleStage.heightPx, 0.001f)
+        assertEquals(0.5f, circleStage.iconAlpha, 0.001f)
+        assertEquals(1f, circleStage.morphProgress, 0.001f)
+
+        val stadiumStage = computeSwipePillMetrics(
+            offsetPx = 160f,
+            rowWidthPx = 360f,
+            rowHeightPx = 60f,
+            horizontalInsetPx = 12f,
+            gapPx = 8f,
+            morphDistancePx = 28f,
+            iconRevealStartPx = 20f,
+            iconRevealEndPx = 44f,
+        )
+        assertEquals(152f, stadiumStage.widthPx, 0.001f)
+        assertEquals(60f, stadiumStage.heightPx, 0.001f)
+        assertEquals(1f, stadiumStage.iconAlpha, 0.001f)
+
+        val maxDrag = computeSwipePillMetrics(
+            offsetPx = 360f,
+            rowWidthPx = 360f,
+            rowHeightPx = 60f,
+            horizontalInsetPx = 12f,
+            gapPx = 8f,
+            morphDistancePx = 28f,
+            iconRevealStartPx = 20f,
+            iconRevealEndPx = 44f,
+        )
+        assertEquals(336f, maxDrag.widthPx, 0.001f)
+        assertEquals(60f, maxDrag.heightPx, 0.001f)
     }
 }
