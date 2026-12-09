@@ -1,0 +1,19 @@
+From: "Archive Bot" <bot@example.test>
+To: reader@example.test
+Date: Tue, 08 Dec 2026 13:45:00 +0000
+Subject: Split Attachment With CID
+MIME-Version: 1.0
+Content-Type: multipart/related; boundary="rel-split-1"
+
+--rel-split-1
+Content-Type: text/html; charset=UTF-8
+
+<html><body><p>Attachments were split to remote storage.</p><img src="cid:badge@example.test"></body></html>
+--rel-split-1
+Content-Type: image/png
+Content-ID: <badge@example.test>
+Content-Disposition: inline; filename="badge.png"
+Content-Transfer-Encoding: base64
+
+iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aK9sAAAAASUVORK5CYII=
+--rel-split-1--

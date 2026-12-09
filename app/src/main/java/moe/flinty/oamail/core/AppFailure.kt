@@ -20,4 +20,13 @@ sealed interface AppFailure {
     data object KeyUnavailable : AppFailure
 }
 
-class AppFailureException(val failure: AppFailure) : IOException(failure.toString())
+enum class LimitCause {
+    UNSPECIFIED,
+    CONTENT_SIZE,
+    CACHE_BUDGET,
+}
+
+class AppFailureException(
+    val failure: AppFailure,
+    val limitCause: LimitCause = LimitCause.UNSPECIFIED,
+) : IOException(failure.toString())

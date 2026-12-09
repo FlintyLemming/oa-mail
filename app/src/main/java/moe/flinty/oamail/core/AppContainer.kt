@@ -1,9 +1,32 @@
 package moe.flinty.oamail.core
 
 import android.content.Context
+import androidx.work.WorkManager
+import java.time.Instant
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.withContext
+import moe.flinty.oamail.attachment.AttachmentExporter
+import moe.flinty.oamail.attachment.AttachmentRepository
+import moe.flinty.oamail.attachment.DefaultAttachmentExporter
+import moe.flinty.oamail.attachment.DefaultAttachmentRepository
+import moe.flinty.oamail.attachment.DefaultShareLeaseStore
+import moe.flinty.oamail.attachment.ShareLeaseStore
+import moe.flinty.oamail.cache.DatabaseFactory
+import moe.flinty.oamail.cache.IdentityStorageRuntime
 import moe.flinty.oamail.connection.ConnectionCoordinator
 import moe.flinty.oamail.connection.ConnectionRepository
 import moe.flinty.oamail.connection.ConnectionVerifier
@@ -12,18 +35,332 @@ import moe.flinty.oamail.connection.DefaultConnectionRepository
 import moe.flinty.oamail.connection.IdentityLifecycle
 import moe.flinty.oamail.connection.SessionNetwork
 import moe.flinty.oamail.connection.SessionRuntime
+import moe.flinty.oamail.connection.StaleSessionException
 import moe.flinty.oamail.connection.VaultRecords
+import moe.flinty.oamail.mail.DefaultMailRepository
+import moe.flinty.oamail.mail.DefaultOpenArchiverApi
+import moe.flinty.oamail.mail.DefaultSearchRepository
+import moe.flinty.oamail.mail.DownloadCoordinator
+import moe.flinty.oamail.mail.MailRepository
+import moe.flinty.oamail.mail.OpenArchiverApi
+import moe.flinty.oamail.mail.RemoteContentSource
+import moe.flinty.oamail.mail.ResourceAccessPolicy
+import moe.flinty.oamail.mail.ResourceWithdrawalExecutor
+import moe.flinty.oamail.mail.SearchRepository
+import moe.flinty.oamail.prefetch.AndroidDeviceConditionsProvider
+import moe.flinty.oamail.prefetch.AndroidNetworkEligibilityProvider
+import moe.flinty.oamail.prefetch.DefaultPrefetchScheduler
+import moe.flinty.oamail.prefetch.DeviceConditionsProvider
+import moe.flinty.oamail.prefetch.NetworkEligibilityProvider
+import moe.flinty.oamail.prefetch.OAMailWorkerFactory
+import moe.flinty.oamail.prefetch.PrefetchResult
+import moe.flinty.oamail.prefetch.PrefetchResultStore
+import moe.flinty.oamail.prefetch.PrefetchRunner
+import moe.flinty.oamail.prefetch.PrefetchScheduler
+import moe.flinty.oamail.prefetch.PrefetchStartupBootstrap
+import moe.flinty.oamail.prefetch.PrefetchStatusSnapshot
+import moe.flinty.oamail.prefetch.PrefetchWorkerDependencies
+import moe.flinty.oamail.prefetch.TriggerReason
+import moe.flinty.oamail.reader.BodyRepository
+import moe.flinty.oamail.reader.DefaultBodyRepository
+import moe.flinty.oamail.reader.ExternalImageLoader
+import moe.flinty.oamail.reader.ExternalImagePolicy
+import moe.flinty.oamail.reader.HtmlSanitizer
+import moe.flinty.oamail.state.DefaultImagePermissionStore
+import moe.flinty.oamail.state.SettingsRepository
+import moe.flinty.oamail.state.SettingsSnapshot
 
+@OptIn(ExperimentalCoroutinesApi::class)
 class AppContainer(context: Context) {
     val applicationContext: Context = context.applicationContext
     val applicationScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     val sessionRuntime = SessionRuntime()
+
+    // Startup Step 1: Create CredentialVault.
     private val credentialVault = CredentialVault(applicationContext)
+
+    // Startup Step 2: Prepare user DB / cache storage & crash recovery runtime.
+    val databaseFactory = DatabaseFactory(applicationContext, credentialVault)
+    val downloadCoordinator = DownloadCoordinator(maxDownloads = DownloadCoordinator.DEFAULT_MAX_DOWNLOADS)
+
+    val storageRuntime: IdentityStorageRuntime = IdentityStorageRuntime(
+        noBackupFilesDir = applicationContext.noBackupFilesDir,
+        databaseFactory = databaseFactory,
+        vault = credentialVault,
+        sessionRuntime = sessionRuntime,
+        onCancelWork = { identity ->
+            defaultPrefetchScheduler.cancelTransientWork(identity)
+            shareLeaseStore.revokeIdentity(identity)
+            externalImageLoader.closeIdentitySessions(identity)
+            downloadCoordinator.cancelIdentity(identity)
+        },
+        onCancelRecoveryWork = { identity ->
+            defaultPrefetchScheduler.stop(identity)
+            shareLeaseStore.revokeIdentity(identity)
+            externalImageLoader.closeIdentitySessions(identity)
+            downloadCoordinator.cancelIdentity(identity)
+        },
+        onPrefetchPolicyChanged = { identity, updatedSettings ->
+            defaultPrefetchScheduler.cancelTransientWork(identity)
+            val activeStamp = sessionRuntime.current.value?.takeIf { it.identity == identity }
+            if (activeStamp != null) {
+                defaultPrefetchScheduler.reconcile(activeStamp, updatedSettings)
+            } else if (!updatedSettings.prefetch.enabled) {
+                defaultPrefetchScheduler.cancel(identity)
+            }
+        },
+    )
+
+    val shareLeaseStore: DefaultShareLeaseStore = DefaultShareLeaseStore(
+        context = applicationContext,
+        currentStamp = { sessionRuntime.current.value ?: throw StaleSessionException() },
+        storageHandleFor = storageRuntime::getOrOpen,
+    )
+    val attachmentShareLeases: ShareLeaseStore = shareLeaseStore
+
+    private val suppressedImageEpochs = MutableStateFlow<Map<IdentityKey, Long>>(emptyMap())
+    private val suppressedAllImageUpToEpoch = MutableStateFlow(0L)
+
+    private val allowedExternalImageSenders: Flow<Set<String>> = combine(
+        sessionRuntime.current,
+        suppressedImageEpochs,
+        suppressedAllImageUpToEpoch,
+    ) { stamp, suppressed, suppressedAllEpoch ->
+        when {
+            stamp == null -> null
+            stamp.epoch <= suppressedAllEpoch -> null
+            stamp.epoch <= (suppressed[stamp.identity] ?: 0L) -> null
+            else -> stamp
+        }
+    }.distinctUntilChanged().flatMapLatest { stamp ->
+        if (stamp == null) {
+            flowOf(emptySet())
+        } else {
+            flow {
+                val handle = runCatching { storageRuntime.getOrOpen(stamp.identity) }.getOrNull()
+                if (handle == null || sessionRuntime.current.value != stamp) {
+                    emit(emptySet())
+                } else {
+                    emitAll(
+                        DefaultImagePermissionStore(stamp.identity, handle.userStateDatabase)
+                            .allowed
+                            .catch { emit(emptySet()) },
+                    )
+                }
+            }
+        }
+    }
+    val externalImagePolicy: ExternalImagePolicy = ExternalImagePolicy(
+        allowedSendersFlow = allowedExternalImageSenders,
+        scope = applicationScope,
+    )
+    val externalImageLoader: ExternalImageLoader = ExternalImageLoader(
+        policy = externalImagePolicy,
+        downloadCoordinator = downloadCoordinator,
+        stampProvider = { sessionRuntime.current.value ?: throw StaleSessionException() },
+    )
+
+    private fun suppressAndCloseExternalImages(identity: IdentityKey) {
+        val epoch = sessionRuntime.current.value?.takeIf { it.identity == identity }?.epoch
+        if (epoch != null) {
+            suppressedImageEpochs.update { map -> map + (identity to maxOf(map[identity] ?: 0L, epoch)) }
+        }
+        externalImageLoader.closeIdentitySessions(identity)
+    }
+
+    private val externalImageLifecycleParticipant = object : IdentityLifecycle.Participant {
+        override suspend fun stop(identity: IdentityKey) {
+            suppressAndCloseExternalImages(identity)
+        }
+
+        override suspend fun stopAndPurge(identity: IdentityKey) {
+            stop(identity)
+        }
+
+        override suspend fun stopAll() {
+            val epoch = sessionRuntime.current.value?.epoch
+            if (epoch != null) {
+                suppressedAllImageUpToEpoch.update { prev -> maxOf(prev, epoch) }
+            }
+            externalImageLoader.closeAllSessions()
+        }
+
+        override suspend fun stopAndPurgeAll() {
+            stopAll()
+        }
+    }
+
     private val records = VaultRecords(credentialVault)
     private val connectionCoordinator = ConnectionCoordinator(applicationScope)
     val sessionNetwork = SessionNetwork(sessionRuntime, records, applicationScope)
-    private val identityLifecycle = IdentityLifecycle(listOf(sessionNetwork))
-    val connectionRepository: ConnectionRepository = DefaultConnectionRepository(
-        records, sessionRuntime, identityLifecycle, sessionNetwork, connectionCoordinator, ConnectionVerifier()::verify,
+    val openArchiverApi: OpenArchiverApi = DefaultOpenArchiverApi(sessionNetwork)
+    val remoteContentSource = RemoteContentSource(sessionNetwork)
+    val resourceAccessPolicy = ResourceAccessPolicy()
+    val mailRepository: MailRepository = DefaultMailRepository(
+        api = openArchiverApi,
+        remoteContentSource = remoteContentSource,
+        downloadCoordinator = downloadCoordinator,
+        currentStamp = { sessionRuntime.current.value ?: throw StaleSessionException() },
+        storageHandleFor = storageRuntime::getOrOpen,
     )
+    val searchRepository: SearchRepository = DefaultSearchRepository(
+        api = openArchiverApi,
+        currentStamp = { sessionRuntime.current.value ?: throw StaleSessionException() },
+        cacheManagerFor = { identity -> storageRuntime.getOrOpen(identity).cacheManager },
+    )
+    val htmlSanitizer = HtmlSanitizer()
+    val bodyRepository: BodyRepository = DefaultBodyRepository(
+        mailRepository = mailRepository,
+        currentStamp = { sessionRuntime.current.value ?: throw StaleSessionException() },
+        storageHandleFor = storageRuntime::getOrOpen,
+        htmlSanitizer = htmlSanitizer,
+    )
+    val attachmentRepository: AttachmentRepository = DefaultAttachmentRepository(
+        remoteContentSource = remoteContentSource,
+        downloadCoordinator = downloadCoordinator,
+        currentStamp = { sessionRuntime.current.value ?: throw StaleSessionException() },
+        storageHandleFor = storageRuntime::getOrOpen,
+    )
+    val attachmentExporter: AttachmentExporter = DefaultAttachmentExporter(
+        contentResolver = applicationContext.contentResolver,
+        remoteContentSource = remoteContentSource,
+        downloadCoordinator = downloadCoordinator,
+        currentStamp = { sessionRuntime.current.value ?: throw StaleSessionException() },
+        storageHandleFor = storageRuntime::getOrOpen,
+    )
+    val networkEligibilityProvider: NetworkEligibilityProvider = AndroidNetworkEligibilityProvider(applicationContext)
+    val deviceConditionsProvider: DeviceConditionsProvider = AndroidDeviceConditionsProvider(applicationContext)
+    val prefetchRunner: PrefetchRunner = PrefetchRunner(
+        api = openArchiverApi,
+        bodyRepository = bodyRepository,
+        storageHandleFor = storageRuntime::getOrOpen,
+        currentStamp = { sessionRuntime.current.value },
+        networkProvider = networkEligibilityProvider,
+        deviceConditionsProvider = deviceConditionsProvider,
+        persistentEpochFor = sessionNetwork::persistentSessionEpoch,
+    )
+    private val defaultPrefetchScheduler: DefaultPrefetchScheduler = DefaultPrefetchScheduler(
+        workManagerProvider = { WorkManager.getInstance(applicationContext) },
+        currentStamp = { sessionRuntime.current.value },
+        storageHandleFor = storageRuntime::getOrOpen,
+        prefetchRunner = prefetchRunner,
+        persistentEpochFor = sessionNetwork::persistentSessionEpoch,
+    )
+    val prefetchScheduler: PrefetchScheduler = defaultPrefetchScheduler
+
+    private val prefetchRunnerLifecycleParticipant = object : IdentityLifecycle.Participant {
+        override suspend fun stop(identity: IdentityKey) = prefetchRunner.cancelIdentity(identity)
+        override suspend fun stopAndPurge(identity: IdentityKey) = prefetchRunner.cancelIdentity(identity)
+        override suspend fun stopAll() = prefetchRunner.cancelAll()
+        override suspend fun stopAndPurgeAll() = prefetchRunner.cancelAll()
+    }
+
+    // Startup Step 3: Register ALL IdentityLifecycle participants BEFORE ConnectionRepository / restore().
+    private val identityLifecycle = IdentityLifecycle(
+        listOf(
+            defaultPrefetchScheduler,
+            prefetchRunnerLifecycleParticipant,
+            shareLeaseStore,
+            externalImageLifecycleParticipant,
+            downloadCoordinator,
+            sessionNetwork,
+            storageRuntime,
+        ),
+    )
+
+    val connectionRepository: ConnectionRepository = DefaultConnectionRepository(
+        records,
+        sessionRuntime,
+        identityLifecycle,
+        sessionNetwork,
+        connectionCoordinator,
+        ConnectionVerifier()::verify,
+    )
+
+    // Startup Steps 4 & 5: Restore sealed session -> CacheRecovery.reconcile -> PrefetchScheduler.reconcile -> APP_START.
+    private val startupBootstrap = PrefetchStartupBootstrap(
+        currentStamp = { sessionRuntime.current.value },
+        restoreSession = {
+            val saved = connectionRepository.restore() ?: return@PrefetchStartupBootstrap null
+            sessionRuntime.current.value?.takeIf { it.identity == saved.identity }
+        },
+        isRecoveryReady = { identity ->
+            storageRuntime.getOrOpen(identity).recovery.isReady.value
+        },
+        reconcileCacheRecovery = { identity ->
+            storageRuntime.getOrOpen(identity).recovery.reconcile(identity)
+        },
+        readSettings = { identity ->
+            storageRuntime.getOrOpen(identity).settingsRepository.observe().first()
+        },
+        reconcileScheduler = { stamp, settings ->
+            defaultPrefetchScheduler.reconcile(stamp, settings)
+        },
+        triggerAppStart = { stamp ->
+            defaultPrefetchScheduler.trigger(stamp, TriggerReason.APP_START)
+        },
+    )
+
+    private val workerDependencies: PrefetchWorkerDependencies = object : PrefetchWorkerDependencies {
+        override suspend fun ensureSessionReadyForWorker(): SessionStamp? =
+            startupBootstrap.ensureReadyForWorker()
+
+        override fun currentStamp(): SessionStamp? = sessionRuntime.current.value
+
+        override suspend fun persistentSessionEpoch(stamp: SessionStamp): Long =
+            sessionNetwork.persistentSessionEpoch(stamp)
+
+        override suspend fun readSettings(identity: IdentityKey): SettingsSnapshot =
+            storageRuntime.getOrOpen(identity).settingsRepository.observe().first()
+
+        override suspend fun readCacheGeneration(identity: IdentityKey): Long {
+            val handle = storageRuntime.getOrOpen(identity)
+            return withContext(Dispatchers.IO) {
+                handle.userStateDatabase.cachePolicyDao().get()?.cacheGeneration ?: 1L
+            }
+        }
+
+        override suspend fun readPrefetchStatus(identity: IdentityKey): PrefetchStatusSnapshot =
+            storageRuntime.getOrOpen(identity).prefetchResultStore.read()
+
+        override suspend fun runPrefetch(stamp: SessionStamp, settingsRevision: Long): PrefetchResult =
+            prefetchRunner.run(stamp, settingsRevision)
+
+        override suspend fun scheduleRetry(
+            stamp: SessionStamp,
+            cacheGeneration: Long,
+            settings: SettingsSnapshot,
+            notBefore: Instant,
+        ) {
+            defaultPrefetchScheduler.scheduleRetry(stamp, cacheGeneration, settings, notBefore)
+        }
+    }
+
+    val workerFactory: OAMailWorkerFactory = OAMailWorkerFactory { workerDependencies }
+
+    suspend fun bootstrap(triggerAppStart: Boolean = true): SessionStamp? =
+        startupBootstrap.bootstrap(triggerAppStart = triggerAppStart)
+
+    suspend fun settingsRepositoryFor(identity: IdentityKey): SettingsRepository =
+        storageRuntime.getOrOpen(identity).settingsRepository
+
+    suspend fun prefetchResultStoreFor(identity: IdentityKey): PrefetchResultStore =
+        storageRuntime.getOrOpen(identity).prefetchResultStore
+
+    suspend fun resourceWithdrawalExecutorFor(identity: IdentityKey): ResourceWithdrawalExecutor {
+        val handle = storageRuntime.getOrOpen(identity)
+        return ResourceWithdrawalExecutor(
+            cacheManager = handle.cacheManager,
+            objectStore = handle.objectStore,
+            downloadCoordinator = downloadCoordinator,
+            policy = resourceAccessPolicy,
+            onInvalidatePins = { key ->
+                shareLeaseStore.revokeMail(key)
+                externalImageLoader.closeMailSessions(key)
+            },
+            onInvalidateAttachment = { key, _ ->
+                shareLeaseStore.revokeMail(key)
+            },
+        )
+    }
 }

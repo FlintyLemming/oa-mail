@@ -1,0 +1,1 @@
+{"hits":[{"id":"m1","ingestionSourceId":"s1","userEmail":"reader@example.test","from":"sender@example.test","fromName":"Sender","to":[],"cc":[],"bcc":[],"subject":"测试","body":"缓存正文","attachments":[],"timestamp":1796688000000}],"total":1,"page":1,"limit":20,"totalPages":1,"processingTimeMs":2}

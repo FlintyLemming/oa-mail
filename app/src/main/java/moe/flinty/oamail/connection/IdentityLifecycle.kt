@@ -1,5 +1,6 @@
 package moe.flinty.oamail.connection
 
+import java.security.MessageDigest
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -68,6 +69,11 @@ class SessionNetwork internal constructor(
 
     suspend fun scope(stamp: SessionStamp): CoroutineScope = runtime.barrier(stamp) { binding(stamp).scope }
 
+    suspend fun persistentSessionEpoch(stamp: SessionStamp): Long = runtime.barrier(stamp) {
+        val saved = binding(stamp).saved
+        derivePersistentSessionEpoch(saved.credentialRecord, saved.certificateRecord)
+    }
+
     suspend fun client(stamp: SessionStamp): OkHttpClient = try {
         withContext(Dispatchers.IO) {
             val binding = runtime.barrier(stamp) { binding(stamp) }
@@ -130,4 +136,15 @@ class SessionNetwork internal constructor(
         client.connectionPool.evictAll()
         client.dispatcher.executorService.shutdown()
     }
+}
+
+internal fun derivePersistentSessionEpoch(credentialRecord: String, certificateRecord: String?): Long {
+    val digest = MessageDigest.getInstance("SHA-256")
+        .digest("$credentialRecord|${certificateRecord.orEmpty()}".toByteArray(Charsets.UTF_8))
+    var value = 0L
+    for (i in 0 until 8) {
+        value = (value shl 8) or (digest[i].toLong() and 0xFFL)
+    }
+    val positive = value and Long.MAX_VALUE
+    return if (positive == 0L) 1L else positive
 }

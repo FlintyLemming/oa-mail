@@ -1,0 +1,24 @@
+From: "Finance" <finance@example.test>
+To: reader@example.test
+Date: Tue, 08 Dec 2026 12:30:00 +0000
+Subject: Retained Original Attachment
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="mix-retained-1"
+
+--mix-retained-1
+Content-Type: text/plain; charset=UTF-8
+
+Please review the retained quarterly report.
+--mix-retained-1
+Content-Type: application/pdf; name="report.pdf"
+Content-Disposition: attachment; filename="report.pdf"
+Content-Transfer-Encoding: base64
+
+JVBERi0xLjQKJUZBS0UtUERG
+--mix-retained-1
+Content-Type: text/csv; name="extra.csv"
+Content-Disposition: attachment; filename="extra.csv"
+Content-Transfer-Encoding: base64
+
+YSwgYg0KMSwgMg==
+--mix-retained-1--
