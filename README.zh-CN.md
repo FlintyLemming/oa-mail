@@ -31,19 +31,19 @@
 
 | 邮件列表（紧凑模式） | 安全阅读与外图拦截 | 首页原位快捷搜索 | 高级多条件搜索 |
 | :---: | :---: | :---: | :---: |
-| <img src="docs/screenshots/mail-list.png" width="210" alt="邮件列表" /> | <img src="docs/screenshots/mail-detail.png" width="210" alt="邮件详情与外图拦截" /> | <img src="docs/screenshots/quick-search.png" width="210" alt="原位快捷搜索" /> | <img src="docs/screenshots/advanced-search.png" width="210" alt="高级搜索" /> |
+| <img src="docs/screenshots/zh/mail-list.png" width="210" alt="邮件列表" /> | <img src="docs/screenshots/zh/mail-detail.png" width="210" alt="邮件详情与外图拦截" /> | <img src="docs/screenshots/zh/quick-search.png" width="210" alt="原位快捷搜索" /> | <img src="docs/screenshots/zh/advanced-search.png" width="210" alt="高级搜索" /> |
 
 ### 设置、mTLS 证书与离线缓存
 
 | 设置首页（Pixel Expressive） | 客户端证书（mTLS） | 存储空间与缓存上限 | 自动后台预取 |
 | :---: | :---: | :---: | :---: |
-| <img src="docs/screenshots/settings.png" width="210" alt="设置首页" /> | <img src="docs/screenshots/settings-certificate.png" width="210" alt="客户端证书" /> | <img src="docs/screenshots/settings-storage.png" width="210" alt="存储空间" /> | <img src="docs/screenshots/settings-prefetch.png" width="210" alt="自动预取" /> |
+| <img src="docs/screenshots/zh/settings.png" width="210" alt="设置首页" /> | <img src="docs/screenshots/zh/settings-certificate.png" width="210" alt="客户端证书" /> | <img src="docs/screenshots/zh/settings-storage.png" width="210" alt="存储空间" /> | <img src="docs/screenshots/zh/settings-prefetch.png" width="210" alt="自动预取" /> |
 
 ### 深色主题
 
 | 邮件列表（深色） | 安全阅读（深色） | 设置首页（深色） |
 | :---: | :---: | :---: |
-| <img src="docs/screenshots/mail-list-dark.png" width="230" alt="邮件列表深色模式" /> | <img src="docs/screenshots/mail-detail-dark.png" width="230" alt="邮件详情深色模式" /> | <img src="docs/screenshots/settings-dark.png" width="230" alt="设置首页深色模式" /> |
+| <img src="docs/screenshots/zh/mail-list-dark.png" width="230" alt="邮件列表深色模式" /> | <img src="docs/screenshots/zh/mail-detail-dark.png" width="230" alt="邮件详情深色模式" /> | <img src="docs/screenshots/zh/settings-dark.png" width="230" alt="设置首页深色模式" /> |
 
 ---
 
@@ -95,7 +95,13 @@
 - **Debug**：`moe.flinty.oamail.debug`（`OA Mail Preview`，同时提供独立的 **`OA Mail Mock`** 桌面入口）
 
 ### 无需服务端即可预览（`OA Mail Mock`）
-Debug 版本内置了由内存模拟数据驱动的 **`OA Mail Mock`** 启动入口（位于 `app/src/debug/`）。安装 Debug 包后打开 **OA Mail Mock**，即可在不连接真实 OpenArchiver 服务器的情况下体验邮件列表、安全阅读器、搜索筛选与所有设置页面。Mock 相关代码不会打包进 Release 版本。
+Debug 版本内置了由内存模拟数据驱动的 **`OA Mail Mock`** 启动入口（位于 `app/src/debug/`）。安装 Debug 包后打开 **OA Mail Mock**，即可在不连接真实 OpenArchiver 服务器的情况下体验邮件列表、安全阅读器、搜索筛选与所有设置页面。如需使用英文模拟素材预览，可通过 ADB 指定参数启动：
+
+```bash
+adb shell am start -n moe.flinty.oamail.debug/moe.flinty.oamail.debug.DebugMockActivity --es locale en
+```
+
+Mock 相关代码不会打包进 Release 版本。
 
 ### 常用构建命令
 ```bash

@@ -25,25 +25,25 @@
 
 ## Screenshots
 
-> All screenshots below are captured from the built-in **`OA Mail Mock`** debug build using in-memory sample data (the current in-app UI language is Simplified Chinese).
+> All screenshots below are captured from the built-in **`OA Mail Mock`** debug build using in-memory English sample data.
 
 ### Mail, Search & Reading
 
 | Mail List (Compact) | Safe Reader & Image Blocker | Inline Quick Search | Advanced Search |
 | :---: | :---: | :---: | :---: |
-| <img src="docs/screenshots/mail-list.png" width="210" alt="Mail List" /> | <img src="docs/screenshots/mail-detail.png" width="210" alt="Mail Detail" /> | <img src="docs/screenshots/quick-search.png" width="210" alt="Inline Quick Search" /> | <img src="docs/screenshots/advanced-search.png" width="210" alt="Advanced Search" /> |
+| <img src="docs/screenshots/en/mail-list.png" width="210" alt="Mail List" /> | <img src="docs/screenshots/en/mail-detail.png" width="210" alt="Mail Detail" /> | <img src="docs/screenshots/en/quick-search.png" width="210" alt="Inline Quick Search" /> | <img src="docs/screenshots/en/advanced-search.png" width="210" alt="Advanced Search" /> |
 
 ### Settings, mTLS & Offline Cache
 
 | Settings (Pixel Expressive) | Client Certificate (mTLS) | Storage & Cache Budget | Auto Prefetch |
 | :---: | :---: | :---: | :---: |
-| <img src="docs/screenshots/settings.png" width="210" alt="Settings Home" /> | <img src="docs/screenshots/settings-certificate.png" width="210" alt="Client Certificate" /> | <img src="docs/screenshots/settings-storage.png" width="210" alt="Storage Settings" /> | <img src="docs/screenshots/settings-prefetch.png" width="210" alt="Auto Prefetch" /> |
+| <img src="docs/screenshots/en/settings.png" width="210" alt="Settings Home" /> | <img src="docs/screenshots/en/settings-certificate.png" width="210" alt="Client Certificate" /> | <img src="docs/screenshots/en/settings-storage.png" width="210" alt="Storage Settings" /> | <img src="docs/screenshots/en/settings-prefetch.png" width="210" alt="Auto Prefetch" /> |
 
 ### Dark Theme
 
 | Mail List (Dark) | Safe Reader (Dark) | Settings (Dark) |
 | :---: | :---: | :---: |
-| <img src="docs/screenshots/mail-list-dark.png" width="230" alt="Mail List Dark" /> | <img src="docs/screenshots/mail-detail-dark.png" width="230" alt="Mail Detail Dark" /> | <img src="docs/screenshots/settings-dark.png" width="230" alt="Settings Dark" /> |
+| <img src="docs/screenshots/en/mail-list-dark.png" width="230" alt="Mail List Dark" /> | <img src="docs/screenshots/en/mail-detail-dark.png" width="230" alt="Mail Detail Dark" /> | <img src="docs/screenshots/en/settings-dark.png" width="230" alt="Settings Dark" /> |
 
 ---
 
@@ -95,7 +95,13 @@
 - **Debug**: `moe.flinty.oamail.debug` (`OA Mail Preview`, plus an extra **`OA Mail Mock`** launcher icon)
 
 ### Try Without a Server (`OA Mail Mock`)
-Debug builds include a standalone **`OA Mail Mock`** launcher entry backed by in-memory mock data (`app/src/debug/`). Install the debug build and launch **OA Mail Mock** to explore the mail list, safe reader, search, filters, and all settings screens without connecting to a live OpenArchiver server. Mock code is excluded from release builds.
+Debug builds include a standalone **`OA Mail Mock`** launcher entry backed by in-memory mock data (`app/src/debug/`). Install the debug build and launch **OA Mail Mock** to explore the mail list, safe reader, search, filters, and all settings screens without connecting to a live OpenArchiver server. You can also launch the English mock dataset via ADB:
+
+```bash
+adb shell am start -n moe.flinty.oamail.debug/moe.flinty.oamail.debug.DebugMockActivity --es locale en
+```
+
+Mock code is excluded from release builds.
 
 ### Commands
 ```bash

@@ -90,21 +90,40 @@ import moe.flinty.oamail.ui.AppDependencies
 import moe.flinty.oamail.ui.IdentityServices
 import okhttp3.HttpUrl.Companion.toHttpUrl
 
+internal enum class DebugMockLocale {
+    ZH,
+    EN,
+    ;
+
+    companion object {
+        fun fromExtra(value: String?): DebugMockLocale =
+            if (value.equals("en", ignoreCase = true)) EN else ZH
+    }
+}
+
 /**
  * Debug-only in-memory mock [AppDependencies] for visual UI inspection on an emulator.
  * Compiled only in the `debug` source set and never packaged in release builds.
  */
-internal class DebugMockDependencies : AppDependencies {
+internal class DebugMockDependencies(
+    private val locale: DebugMockLocale = DebugMockLocale.ZH,
+) : AppDependencies {
     private val now: Instant = Instant.now()
     private val baseline: Instant = now.minus(2, ChronoUnit.DAYS)
     private val mockIdentity = IdentityKey("https://archive.example.test/api/v1/", "demo-user-01")
     private val workSourceId = "11111111-2222-3333-4444-555555555551"
     private val personalSourceId = "11111111-2222-3333-4444-555555555552"
 
-    private val mockSources = listOf(
-        SourceSummary(workSourceId, "工作邮箱"),
-        SourceSummary(personalSourceId, "个人归档"),
-    )
+    private val mockSources = when (locale) {
+        DebugMockLocale.ZH -> listOf(
+            SourceSummary(workSourceId, "工作邮箱"),
+            SourceSummary(personalSourceId, "个人归档"),
+        )
+        DebugMockLocale.EN -> listOf(
+            SourceSummary(workSourceId, "Work Mail"),
+            SourceSummary(personalSourceId, "Personal Archive"),
+        )
+    }
 
     private val mockCertificate = CertificateSummary(
         subject = "CN=oa-mail-client, O=Example Studio",
@@ -113,7 +132,12 @@ internal class DebugMockDependencies : AppDependencies {
         notAfter = Instant.parse("2028-01-01T00:00:00Z"),
     )
 
-    private val mockMails: List<MockMailFixture> = listOf(
+    private val mockMails: List<MockMailFixture> = when (locale) {
+        DebugMockLocale.ZH -> chineseMockMails()
+        DebugMockLocale.EN -> englishMockMails()
+    }
+
+    private fun chineseMockMails(): List<MockMailFixture> = listOf(
         MockMailFixture(
             summary = MailSummary(
                 key = MailKey(mockIdentity, "mock-1"),
@@ -649,6 +673,558 @@ internal class DebugMockDependencies : AppDependencies {
             html = """
                 <html><body style="font-family:sans-serif;line-height:1.7;">
                 <p>附件包含年度归档容量趋势与客户端预取策略建议。</p>
+                </body></html>
+            """.trimIndent(),
+            attachments = listOf(
+                AttachmentRef.Remote(
+                    RemoteAttachment(
+                        id = "att-9",
+                        filename = "capacity-plan-2027.pdf",
+                        mimeType = "application/pdf",
+                        sizeBytes = 298_496,
+                        storagePath = "mock/att-9.pdf",
+                    ),
+                ),
+            ),
+        ),
+    )
+
+    private fun englishMockMails(): List<MockMailFixture> = listOf(
+        MockMailFixture(
+            summary = MailSummary(
+                key = MailKey(mockIdentity, "mock-1"),
+                sourceId = workSourceId,
+                subject = "Design Handoff & Weekly UI Palette Review",
+                senderAddress = "design@studio.example",
+                senderName = "Studio Design Team",
+                recipients = listOf("me@work.example", "ui@studio.example"),
+                sentAt = now.minus(18, ChronoUnit.MINUTES),
+                archivedAt = now.minus(17, ChronoUnit.MINUTES),
+                sizeBytes = 1_840_000,
+                storagePath = "mock/1.eml",
+                attachments = AttachmentPresence.YES,
+                completeness = MetadataCompleteness.LIST,
+            ),
+            preview = "Completed light and dark palette alignment for Pixel Expressive settings and mail list cards. Full spec attached.",
+            html = """
+                <html><body style="font-family:sans-serif;line-height:1.7;padding:4px 0;">
+                <h3>Design Handoff &amp; Weekly UI Palette Review</h3>
+                <p>Hi there,</p>
+                <p>We finished aligning the light and dark palettes across Settings, sub-pages, and mail list cards using high-contrast semantic category badges and clear surface elevation.</p>
+                <p><img src="https://cdn.example.test/assets/palette-preview.png" alt="Color palette preview" /></p>
+                <p>The complete specification and redlines are attached below for review.</p>
+                <p>— Studio Design Team</p>
+                </body></html>
+            """.trimIndent(),
+            attachments = listOf(
+                AttachmentRef.Remote(
+                    RemoteAttachment(
+                        id = "att-1",
+                        filename = "design-handoff-v2.pdf",
+                        mimeType = "application/pdf",
+                        sizeBytes = 1_842_112,
+                        storagePath = "mock/att-1.pdf",
+                    ),
+                ),
+            ),
+            externalImages = mapOf("img-1" to "https://cdn.example.test/assets/palette-preview.png"),
+        ),
+        MockMailFixture(
+            summary = MailSummary(
+                key = MailKey(mockIdentity, "mock-2"),
+                sourceId = workSourceId,
+                subject = "OpenArchiver 0.7.0 Monthly Archive Summary",
+                senderAddress = "ops@archive.example",
+                senderName = "Archive Ops Alerts",
+                recipients = listOf("me@work.example"),
+                sentAt = now.minus(2, ChronoUnit.HOURS),
+                archivedAt = now.minus(2, ChronoUnit.HOURS),
+                sizeBytes = 245_760,
+                storagePath = "mock/2.eml",
+                attachments = AttachmentPresence.NO,
+                completeness = MetadataCompleteness.LIST,
+            ),
+            preview = "Archived 1,428 emails this month. mTLS client certificate is healthy and object storage headroom is nominal.",
+            html = """
+                <html><body style="font-family:sans-serif;line-height:1.7;">
+                <h3>Monthly Archive Status: Healthy</h3>
+                <ul>
+                  <li>Newly archived messages: 1,428</li>
+                  <li>Index integrity: 100%</li>
+                  <li>mTLS gateway certificate expires: 2028-01-01</li>
+                </ul>
+                </body></html>
+            """.trimIndent(),
+        ),
+        MockMailFixture(
+            summary = MailSummary(
+                key = MailKey(mockIdentity, "mock-3"),
+                sourceId = personalSourceId,
+                subject = "Q4 2026 Cloud Infrastructure Invoice & Statement",
+                senderAddress = "billing@cloud.example",
+                senderName = "Cloud Billing",
+                recipients = listOf("me@personal.example"),
+                sentAt = now.minus(6, ChronoUnit.HOURS),
+                archivedAt = now.minus(6, ChronoUnit.HOURS),
+                sizeBytes = 612_000,
+                storagePath = "mock/3.eml",
+                attachments = AttachmentPresence.YES,
+                completeness = MetadataCompleteness.LIST,
+            ),
+            preview = "Your Q4 2026 cloud statement has been settled automatically. PDF invoice and usage CSV are attached.",
+            html = """
+                <html><body style="font-family:sans-serif;line-height:1.7;">
+                <p>Hello, your Q4 2026 cloud infrastructure invoice has been settled. The PDF invoice and CSV breakdown are attached.</p>
+                </body></html>
+            """.trimIndent(),
+            attachments = listOf(
+                AttachmentRef.Remote(
+                    RemoteAttachment(
+                        id = "att-2",
+                        filename = "invoice-2026-q4.pdf",
+                        mimeType = "application/pdf",
+                        sizeBytes = 418_304,
+                        storagePath = "mock/att-2.pdf",
+                    ),
+                ),
+                AttachmentRef.Remote(
+                    RemoteAttachment(
+                        id = "att-3",
+                        filename = "usage-breakdown.csv",
+                        mimeType = "text/csv",
+                        sizeBytes = 42_910,
+                        storagePath = "mock/att-3.csv",
+                    ),
+                ),
+            ),
+        ),
+        MockMailFixture(
+            summary = MailSummary(
+                key = MailKey(mockIdentity, "mock-4"),
+                sourceId = workSourceId,
+                subject = "Material 3 Expressive Motion & Gesture Sign-off",
+                senderAddress = "mobile@studio.example",
+                senderName = "Clara Lin",
+                recipients = listOf("me@work.example"),
+                sentAt = now.minus(1, ChronoUnit.DAYS),
+                archivedAt = now.minus(1, ChronoUnit.DAYS),
+                sizeBytes = 94_200,
+                storagePath = "mock/4.eml",
+                attachments = AttachmentPresence.NO,
+                completeness = MetadataCompleteness.LIST,
+            ),
+            preview = "Predictive back transitions, floating bottom bar expansion, and swipe-to-read thresholds all passed QA.",
+            html = """
+                <html><body style="font-family:sans-serif;line-height:1.7;">
+                <p>Predictive back transitions, floating bottom navigation, and swipe-to-read gestures have all been verified on Pixel 10 Pro.</p>
+                </body></html>
+            """.trimIndent(),
+        ),
+        MockMailFixture(
+            summary = MailSummary(
+                key = MailKey(mockIdentity, "mock-5"),
+                sourceId = personalSourceId,
+                subject = "Weekend Read: Offline Cache Architecture on Mobile",
+                senderAddress = "newsletter@design.example",
+                senderName = "Weekly Digest",
+                recipients = listOf("me@personal.example"),
+                sentAt = now.minus(3, ChronoUnit.DAYS),
+                archivedAt = now.minus(3, ChronoUnit.DAYS),
+                sizeBytes = 158_400,
+                storagePath = "mock/5.eml",
+                attachments = AttachmentPresence.NO,
+                completeness = MetadataCompleteness.LIST,
+            ),
+            preview = "A deep dive into encrypted SQLite budgets, LRU eviction priority, and foreground-first prefetch coordination.",
+            html = """
+                <html><body style="font-family:sans-serif;line-height:1.7;">
+                <h3>Offline Cache Architecture on Mobile</h3>
+                <p>Reserving disk budgets before writing and prioritizing foreground reading over background prefetch keep offline apps predictable.</p>
+                </body></html>
+            """.trimIndent(),
+        ),
+        MockMailFixture(
+            summary = MailSummary(
+                key = MailKey(mockIdentity, "mock-6"),
+                sourceId = workSourceId,
+                subject = "Re: mTLS Reverse Proxy Gateway Checklist",
+                senderAddress = "sec@infra.example",
+                senderName = "Security Engineering",
+                recipients = listOf("me@work.example"),
+                sentAt = now.minus(5, ChronoUnit.DAYS),
+                archivedAt = now.minus(5, ChronoUnit.DAYS),
+                sizeBytes = 51_200,
+                storagePath = "mock/6.eml",
+                attachments = AttachmentPresence.YES,
+                completeness = MetadataCompleteness.LIST,
+            ),
+            preview = "Client certificate enforcement is now enabled at the reverse proxy while preserving the public CA server chain.",
+            html = """
+                <html><body style="font-family:sans-serif;line-height:1.7;">
+                <p>Confirmed that mandatory mTLS verification is active on the gateway and all API routes remain mounted under <code>/api/v1</code>.</p>
+                </body></html>
+            """.trimIndent(),
+            attachments = listOf(
+                AttachmentRef.Remote(
+                    RemoteAttachment(
+                        id = "att-4",
+                        filename = "nginx-mtls-checklist.txt",
+                        mimeType = "text/plain",
+                        sizeBytes = 8_192,
+                        storagePath = "mock/att-4.txt",
+                    ),
+                ),
+            ),
+        ),
+        MockMailFixture(
+            summary = MailSummary(
+                key = MailKey(mockIdentity, "mock-7"),
+                sourceId = personalSourceId,
+                subject = "Your Rail E-Ticket Itinerary (Train G1234)",
+                senderAddress = "tickets@rail.example",
+                senderName = "Rail Travel Service",
+                recipients = listOf("me@personal.example"),
+                sentAt = now.minus(9, ChronoUnit.DAYS),
+                archivedAt = now.minus(9, ChronoUnit.DAYS),
+                sizeBytes = 36_400,
+                storagePath = "mock/7.eml",
+                attachments = AttachmentPresence.NO,
+                completeness = MetadataCompleteness.LIST,
+            ),
+            preview = "Train G1234 boarding closes 15 minutes prior to departure. Please arrive at the concourse early.",
+            html = """
+                <html><body style="font-family:sans-serif;line-height:1.7;">
+                <p>Itinerary reminder for Train G1234. Have a pleasant journey.</p>
+                </body></html>
+            """.trimIndent(),
+        ),
+        MockMailFixture(
+            summary = MailSummary(
+                key = MailKey(mockIdentity, "mock-8"),
+                sourceId = workSourceId,
+                subject = "Q3 Security Audit Closure Report",
+                senderAddress = "audit@company.example",
+                senderName = "Internal Audit Committee",
+                recipients = listOf("me@work.example"),
+                sentAt = now.minus(16, ChronoUnit.DAYS),
+                archivedAt = now.minus(16, ChronoUnit.DAYS),
+                sizeBytes = 980_000,
+                storagePath = "mock/8.eml",
+                attachments = AttachmentPresence.YES,
+                completeness = MetadataCompleteness.LIST,
+            ),
+            preview = "External image isolation, encrypted credential storage, and log redaction items all passed verification.",
+            html = """
+                <html><body style="font-family:sans-serif;line-height:1.7;">
+                <p>All Q3 security audit remediation items have been verified and archived.</p>
+                </body></html>
+            """.trimIndent(),
+            attachments = listOf(
+                AttachmentRef.Remote(
+                    RemoteAttachment(
+                        id = "att-5",
+                        filename = "q3-security-audit.pdf",
+                        mimeType = "application/pdf",
+                        sizeBytes = 940_032,
+                        storagePath = "mock/att-5.pdf",
+                    ),
+                ),
+            ),
+        ),
+        MockMailFixture(
+            summary = MailSummary(
+                key = MailKey(mockIdentity, "mock-9"),
+                sourceId = personalSourceId,
+                subject = "GitHub Actions Weekly CI Summary (oa-mail)",
+                senderAddress = "ci@github.example",
+                senderName = "Build Bot",
+                recipients = listOf("me@personal.example"),
+                sentAt = now.minus(19, ChronoUnit.DAYS),
+                archivedAt = now.minus(19, ChronoUnit.DAYS),
+                sizeBytes = 48_100,
+                storagePath = "mock/9.eml",
+                attachments = AttachmentPresence.NO,
+                completeness = MetadataCompleteness.LIST,
+            ),
+            preview = "42 builds and unit test runs passed this week with an average duration of 2m 18s.",
+            html = """
+                <html><body style="font-family:sans-serif;line-height:1.7;">
+                <p>CI pipelines ran cleanly this week with 100% pass rate across unit and UI regression tests.</p>
+                </body></html>
+            """.trimIndent(),
+        ),
+        MockMailFixture(
+            summary = MailSummary(
+                key = MailKey(mockIdentity, "mock-10"),
+                sourceId = workSourceId,
+                subject = "November Product Sync Notes & Next Milestones",
+                senderAddress = "pm@studio.example",
+                senderName = "David Zhou",
+                recipients = listOf("me@work.example", "ui@studio.example"),
+                sentAt = now.minus(21, ChronoUnit.DAYS),
+                archivedAt = now.minus(21, ChronoUnit.DAYS),
+                sizeBytes = 132_600,
+                storagePath = "mock/10.eml",
+                attachments = AttachmentPresence.YES,
+                completeness = MetadataCompleteness.LIST,
+            ),
+            preview = "Prioritizing inline quick search, instant cache-first startup, and refined filter controls. Notes attached.",
+            html = """
+                <html><body style="font-family:sans-serif;line-height:1.7;">
+                <p>Hi everyone, the November sync notes and milestone breakdown are attached for your review.</p>
+                </body></html>
+            """.trimIndent(),
+            attachments = listOf(
+                AttachmentRef.Remote(
+                    RemoteAttachment(
+                        id = "att-6",
+                        filename = "roadmap-nov.pdf",
+                        mimeType = "application/pdf",
+                        sizeBytes = 128_512,
+                        storagePath = "mock/att-6.pdf",
+                    ),
+                ),
+            ),
+        ),
+        MockMailFixture(
+            summary = MailSummary(
+                key = MailKey(mockIdentity, "mock-11"),
+                sourceId = personalSourceId,
+                subject = "Domain Renewal Confirmed: flinty.example (1 Year)",
+                senderAddress = "registrar@dns.example",
+                senderName = "Domain Registrar",
+                recipients = listOf("me@personal.example"),
+                sentAt = now.minus(24, ChronoUnit.DAYS),
+                archivedAt = now.minus(24, ChronoUnit.DAYS),
+                sizeBytes = 29_400,
+                storagePath = "mock/11.eml",
+                attachments = AttachmentPresence.NO,
+                completeness = MetadataCompleteness.LIST,
+            ),
+            preview = "Your domain has been auto-renewed through November 2027 with DNSSEC active.",
+            html = """
+                <html><body style="font-family:sans-serif;line-height:1.7;">
+                <p>Domain renewal completed successfully. No further action is required.</p>
+                </body></html>
+            """.trimIndent(),
+        ),
+        MockMailFixture(
+            summary = MailSummary(
+                key = MailKey(mockIdentity, "mock-12"),
+                sourceId = workSourceId,
+                subject = "PostgreSQL 17 Online Reindex Maintenance Window",
+                senderAddress = "dba@infra.example",
+                senderName = "Database Ops",
+                recipients = listOf("me@work.example"),
+                sentAt = now.minus(27, ChronoUnit.DAYS),
+                archivedAt = now.minus(27, ChronoUnit.DAYS),
+                sizeBytes = 64_200,
+                storagePath = "mock/12.eml",
+                attachments = AttachmentPresence.NO,
+                completeness = MetadataCompleteness.LIST,
+            ),
+            preview = "Concurrent REINDEX scheduled Sunday 02:00 UTC (~3 min read-only window); offline mobile readers unaffected.",
+            html = """
+                <html><body style="font-family:sans-serif;line-height:1.7;">
+                <p>Concurrent index maintenance will run without interrupting cached offline reading on clients.</p>
+                </body></html>
+            """.trimIndent(),
+        ),
+        MockMailFixture(
+            summary = MailSummary(
+                key = MailKey(mockIdentity, "mock-13"),
+                sourceId = personalSourceId,
+                subject = "E-Book Order Receipt: Kotlin Coroutines in Practice",
+                senderAddress = "orders@books.example",
+                senderName = "Cloud Books",
+                recipients = listOf("me@personal.example"),
+                sentAt = now.minus(31, ChronoUnit.DAYS),
+                archivedAt = now.minus(31, ChronoUnit.DAYS),
+                sizeBytes = 81_920,
+                storagePath = "mock/13.eml",
+                attachments = AttachmentPresence.YES,
+                completeness = MetadataCompleteness.LIST,
+            ),
+            preview = "Thank you for your purchase. Your EPUB checksum and digital receipt are attached.",
+            html = """
+                <html><body style="font-family:sans-serif;line-height:1.7;">
+                <p>Your e-book order is complete. Please find your PDF receipt attached.</p>
+                </body></html>
+            """.trimIndent(),
+            attachments = listOf(
+                AttachmentRef.Remote(
+                    RemoteAttachment(
+                        id = "att-7",
+                        filename = "receipt-202611.pdf",
+                        mimeType = "application/pdf",
+                        sizeBytes = 74_240,
+                        storagePath = "mock/att-7.pdf",
+                    ),
+                ),
+            ),
+        ),
+        MockMailFixture(
+            summary = MailSummary(
+                key = MailKey(mockIdentity, "mock-14"),
+                sourceId = workSourceId,
+                subject = "Accessibility & TalkBack Focus Audit Results",
+                senderAddress = "qa@studio.example",
+                senderName = "QA Team",
+                recipients = listOf("me@work.example"),
+                sentAt = now.minus(35, ChronoUnit.DAYS),
+                archivedAt = now.minus(35, ChronoUnit.DAYS),
+                sizeBytes = 110_500,
+                storagePath = "mock/14.eml",
+                attachments = AttachmentPresence.NO,
+                completeness = MetadataCompleteness.LIST,
+            ),
+            preview = "At 200% font scale, mail rows, filter touch targets, and settings lists all meet 48dp accessibility targets.",
+            html = """
+                <html><body style="font-family:sans-serif;line-height:1.7;">
+                <p>Accessibility verification passed; every interactive target meets or exceeds 48dp.</p>
+                </body></html>
+            """.trimIndent(),
+        ),
+        MockMailFixture(
+            summary = MailSummary(
+                key = MailKey(mockIdentity, "mock-15"),
+                sourceId = personalSourceId,
+                subject = "Camera Sensor Cleaning Appointment Confirmed",
+                senderAddress = "service@camera.example",
+                senderName = "Optics Service Center",
+                recipients = listOf("me@personal.example"),
+                sentAt = now.minus(40, ChronoUnit.DAYS),
+                archivedAt = now.minus(40, ChronoUnit.DAYS),
+                sizeBytes = 42_000,
+                storagePath = "mock/15.eml",
+                attachments = AttachmentPresence.NO,
+                completeness = MetadataCompleteness.LIST,
+            ),
+            preview = "Your sensor cleaning and lens calibration appointment (#CM-8821) is confirmed.",
+            html = """
+                <html><body style="font-family:sans-serif;line-height:1.7;">
+                <p>Booking #CM-8821 is confirmed. Please contact us 24 hours in advance to reschedule.</p>
+                </body></html>
+            """.trimIndent(),
+        ),
+        MockMailFixture(
+            summary = MailSummary(
+                key = MailKey(mockIdentity, "mock-16"),
+                sourceId = workSourceId,
+                subject = "Re: Plaintext EML & Attachment Export Notice Copy",
+                senderAddress = "legal@company.example",
+                senderName = "Compliance & Legal",
+                recipients = listOf("me@work.example"),
+                sentAt = now.minus(44, ChronoUnit.DAYS),
+                archivedAt = now.minus(44, ChronoUnit.DAYS),
+                sizeBytes = 58_900,
+                storagePath = "mock/16.eml",
+                attachments = AttachmentPresence.NO,
+                completeness = MetadataCompleteness.LIST,
+            ),
+            preview = "Approved the confirmation warning copy for exporting plaintext attachments and archived EML files.",
+            html = """
+                <html><body style="font-family:sans-serif;line-height:1.7;">
+                <p>The export warning copy is approved and clearly states that exported plaintext copies leave encrypted storage.</p>
+                </body></html>
+            """.trimIndent(),
+        ),
+        MockMailFixture(
+            summary = MailSummary(
+                key = MailKey(mockIdentity, "mock-17"),
+                sourceId = personalSourceId,
+                subject = "Monthly Digest: SQLite WAL & SQLCipher Tuning",
+                senderAddress = "digest@systems.example",
+                senderName = "Systems Monthly",
+                recipients = listOf("me@personal.example"),
+                sentAt = now.minus(49, ChronoUnit.DAYS),
+                archivedAt = now.minus(49, ChronoUnit.DAYS),
+                sizeBytes = 175_300,
+                storagePath = "mock/17.eml",
+                attachments = AttachmentPresence.NO,
+                completeness = MetadataCompleteness.LIST,
+            ),
+            preview = "Exploring SQLCipher page sizing, FTS5 indexing, and WAL checkpoint tuning for fast cold starts.",
+            html = """
+                <html><body style="font-family:sans-serif;line-height:1.7;">
+                <p>Thoughtful WAL checkpoint scheduling noticeably reduces mobile cold-start read latency.</p>
+                </body></html>
+            """.trimIndent(),
+        ),
+        MockMailFixture(
+            summary = MailSummary(
+                key = MailKey(mockIdentity, "mock-18"),
+                sourceId = workSourceId,
+                subject = "Client Certificate Rotation Drill (2026 H2)",
+                senderAddress = "pki@infra.example",
+                senderName = "PKI Administration",
+                recipients = listOf("me@work.example"),
+                sentAt = now.minus(54, ChronoUnit.DAYS),
+                archivedAt = now.minus(54, ChronoUnit.DAYS),
+                sizeBytes = 89_600,
+                storagePath = "mock/18.eml",
+                attachments = AttachmentPresence.YES,
+                completeness = MetadataCompleteness.LIST,
+            ),
+            preview = "Rotating PKCS#12 certificates for the same user identity preserved all read records and encrypted cache.",
+            html = """
+                <html><body style="font-family:sans-serif;line-height:1.7;">
+                <p>Certificate rotation completed with zero data loss and full cache retention.</p>
+                </body></html>
+            """.trimIndent(),
+            attachments = listOf(
+                AttachmentRef.Remote(
+                    RemoteAttachment(
+                        id = "att-8",
+                        filename = "mtls-rotation-report.txt",
+                        mimeType = "text/plain",
+                        sizeBytes = 12_288,
+                        storagePath = "mock/att-8.txt",
+                    ),
+                ),
+            ),
+        ),
+        MockMailFixture(
+            summary = MailSummary(
+                key = MailKey(mockIdentity, "mock-19"),
+                sourceId = personalSourceId,
+                subject = "Online Check-In Now Open (Flight MU5101)",
+                senderAddress = "checkin@airline.example",
+                senderName = "Airline Travel Desk",
+                recipients = listOf("me@personal.example"),
+                sentAt = now.minus(60, ChronoUnit.DAYS),
+                archivedAt = now.minus(60, ChronoUnit.DAYS),
+                sizeBytes = 53_100,
+                storagePath = "mock/19.eml",
+                attachments = AttachmentPresence.NO,
+                completeness = MetadataCompleteness.LIST,
+            ),
+            preview = "Online check-in is open for flight MU5101. Select your seat and view gate updates anytime.",
+            html = """
+                <html><body style="font-family:sans-serif;line-height:1.7;">
+                <p>Have a great flight! Your mobile boarding pass is ready before departure.</p>
+                </body></html>
+            """.trimIndent(),
+        ),
+        MockMailFixture(
+            summary = MailSummary(
+                key = MailKey(mockIdentity, "mock-20"),
+                sourceId = workSourceId,
+                subject = "Annual Archive Capacity Plan & Retention Policy",
+                senderAddress = "storage@archive.example",
+                senderName = "Archive Storage Team",
+                recipients = listOf("me@work.example"),
+                sentAt = now.minus(66, ChronoUnit.DAYS),
+                archivedAt = now.minus(66, ChronoUnit.DAYS),
+                sizeBytes = 312_000,
+                storagePath = "mock/20.eml",
+                attachments = AttachmentPresence.YES,
+                completeness = MetadataCompleteness.LIST,
+            ),
+            preview = "Projected 180 GB growth next year with 1.6x deduplication across cold/hot storage tiers.",
+            html = """
+                <html><body style="font-family:sans-serif;line-height:1.7;">
+                <p>Attached are the annual archive capacity forecast and recommended mobile prefetch defaults.</p>
                 </body></html>
             """.trimIndent(),
             attachments = listOf(
