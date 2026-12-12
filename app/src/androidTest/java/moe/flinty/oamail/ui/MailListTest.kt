@@ -1,5 +1,7 @@
 package moe.flinty.oamail.ui
 
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
@@ -27,14 +29,24 @@ import androidx.compose.ui.test.swipeUp
 import androidx.compose.ui.unit.dp
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import kotlin.math.abs
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.flow.flowOf
 import moe.flinty.oamail.core.AppFailure
 import moe.flinty.oamail.core.AttachmentPresence
 import moe.flinty.oamail.core.ReadStatus
+import moe.flinty.oamail.mail.ListQuery
 import moe.flinty.oamail.prefetch.TriggerReason
 import moe.flinty.oamail.state.Appearance
 import moe.flinty.oamail.state.ReadingDensity
+import moe.flinty.oamail.ui.mail.MailListScreen
+import moe.flinty.oamail.ui.mail.MailListTopPrepend
+import moe.flinty.oamail.ui.mail.MailListUiState
 import moe.flinty.oamail.ui.mail.MailRow
 import moe.flinty.oamail.ui.mail.MailRowUi
+import moe.flinty.oamail.ui.mail.MailSyncStatus
+import moe.flinty.oamail.ui.mail.SyncTriggerSource
+import moe.flinty.oamail.ui.theme.OAMailTheme
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -523,6 +535,253 @@ class MailListTest {
         assertTrue("card should be inset from list start", firstBounds.left > listBounds.left + 8.dp)
         assertTrue("card should be inset from list end", firstBounds.right < listBounds.right - 8.dp)
         assertTrue("adjacent cards must have a distinct vertical gap", secondBounds.top > firstBounds.bottom + 1.dp)
+    }
+
+    @Test
+    fun coldStartPrependSmoothlyRevealsNewTopMailsWithTransition() {
+        val cached = (1..25).map { idx ->
+            testMail("c-$idx", subject = "Cached Mail $idx", unread = false)
+        }
+        val newlyFetched = listOf(
+            testMail("n-1", subject = "New Mail 1", unread = true),
+            testMail("n-2", subject = "New Mail 2", unread = true),
+            testMail("n-3", subject = "New Mail 3", unread = true),
+        )
+        val listState = LazyListState()
+        val uiState = mutableStateOf(
+            MailListUiState(
+                items = cached,
+                initialized = true,
+                loading = false,
+                syncStatus = MailSyncStatus.Syncing(SyncTriggerSource.AUTO, lastSyncedAtMillis = 1_000L),
+            ),
+        )
+
+        rule.setContent {
+            OAMailTheme {
+                MailListScreen(
+                    state = uiState.value,
+                    density = ReadingDensity.COMPACT,
+                    readStatus = { _, mail ->
+                        flowOf(if (mail.key.id.startsWith("n-")) ReadStatus.UNREAD else ReadStatus.READ)
+                    },
+                    events = emptyFlow(),
+                    onUndo = {},
+                    onOpen = {},
+                    onMarkRead = {},
+                    onRefresh = {},
+                    onLoadNext = {},
+                    onOpenAdvancedSearch = {},
+                    onOpenFilters = {},
+                    listState = listState,
+                )
+            }
+        }
+        rule.waitForIdle()
+        assertEquals(0, listState.firstVisibleItemIndex)
+        rule.onNodeWithText("Cached Mail 1", useUnmergedTree = true).assertIsDisplayed()
+
+        // Step clock manually to verify the reveal animates smoothly rather than snapping instantly.
+        rule.mainClock.autoAdvance = false
+        try {
+            rule.runOnUiThread {
+                uiState.value = uiState.value.copy(
+                    items = newlyFetched + cached,
+                    syncStatus = MailSyncStatus.Synced(syncedAtMillis = 2_000L, recent = true),
+                    topPrepend = MailListTopPrepend(
+                        revision = 1L,
+                        prependedIds = listOf("n-1", "n-2", "n-3"),
+                        previousFirstItemId = "c-1",
+                        previousFirstItemNewIndex = 3,
+                        triggerSource = SyncTriggerSource.AUTO,
+                    ),
+                )
+            }
+            var observedMidScrollFrame = false
+            repeat(20) {
+                rule.mainClock.advanceTimeByFrame()
+                val idx = listState.firstVisibleItemIndex
+                val off = listState.firstVisibleItemScrollOffset
+                if (idx in 1..2 || off > 0) {
+                    observedMidScrollFrame = true
+                }
+            }
+            assertTrue(
+                "Expected an actual mid-scroll frame (idx in 1..2 or scrollOffset > 0) rather than an instant snap to (0, 0)",
+                observedMidScrollFrame,
+            )
+        } finally {
+            rule.mainClock.autoAdvance = true
+        }
+
+        rule.waitForIdle()
+        assertEquals(0, listState.firstVisibleItemIndex)
+        assertEquals(0, listState.firstVisibleItemScrollOffset)
+        rule.onNodeWithText("New Mail 1", useUnmergedTree = true).assertIsDisplayed()
+        rule.onNodeWithText("New Mail 2", useUnmergedTree = true).assertIsDisplayed()
+        rule.onNodeWithText("New Mail 3", useUnmergedTree = true).assertIsDisplayed()
+        rule.onNodeWithText("Cached Mail 1", useUnmergedTree = true).assertIsDisplayed()
+
+        val newTopBounds = rule.onNodeWithText("New Mail 1", useUnmergedTree = true).getUnclippedBoundsInRoot()
+        val oldTopBounds = rule.onNodeWithText("Cached Mail 1", useUnmergedTree = true).getUnclippedBoundsInRoot()
+        assertTrue(
+            "Newly prepended mail (${newTopBounds.top}) must appear above former top cached mail (${oldTopBounds.top})",
+            newTopBounds.bottom < oldTopBounds.top,
+        )
+    }
+
+    @Test
+    fun coldStartAutoRefreshRevealsNewlyFetchedMailsEndToEnd() {
+        val cached = (1..25).map { idx ->
+            testMail("c-$idx", subject = "Cached Item $idx", unread = false)
+        }
+        val remoteNew = listOf(
+            testMail("fresh-1", subject = "Fresh Arrival 1", unread = true),
+            testMail("fresh-2", subject = "Fresh Arrival 2", unread = true),
+            testMail("fresh-3", subject = "Fresh Arrival 3", unread = true),
+        )
+        val refreshGate = CompletableDeferred<Unit>()
+        val dependencies = connectedFakeDependencies(items = remoteNew + cached).apply {
+            mailRepository.allCachedItems = cached
+            mailRepository.refreshGate = refreshGate
+        }
+
+        rule.setContent { OAMailApp(dependencies = dependencies) }
+        rule.waitUntil(5_000) { rule.onAllNodesWithTextCount("Cached Item 1") == 1 }
+        rule.onNodeWithText("Cached Item 1", useUnmergedTree = true).assertIsDisplayed()
+        rule.onNodeWithText("Fresh Arrival 1", useUnmergedTree = true).assertDoesNotExist()
+
+        refreshGate.complete(Unit)
+        rule.waitUntil(5_000) { rule.onAllNodesWithTextCount("Fresh Arrival 1") == 1 }
+        rule.waitForIdle()
+
+        rule.onNodeWithText("Fresh Arrival 1", useUnmergedTree = true).assertIsDisplayed()
+        rule.onNodeWithText("Fresh Arrival 2", useUnmergedTree = true).assertIsDisplayed()
+        rule.onNodeWithText("Fresh Arrival 3", useUnmergedTree = true).assertIsDisplayed()
+        rule.onNodeWithText("Cached Item 1", useUnmergedTree = true).assertIsDisplayed()
+    }
+
+    @Test
+    fun scrolledDownPositionIsPreservedWhenSyncPrependsNewMails() {
+        val cached = (1..30).map { idx ->
+            testMail("c-$idx", subject = "Cached Row $idx", unread = false)
+        }
+        val newlyFetched = listOf(
+            testMail("n-1", subject = "Prepended Row 1", unread = true),
+            testMail("n-2", subject = "Prepended Row 2", unread = true),
+            testMail("n-3", subject = "Prepended Row 3", unread = true),
+        )
+        val listState = LazyListState(firstVisibleItemIndex = 10)
+        val uiState = mutableStateOf(
+            MailListUiState(
+                items = cached,
+                initialized = true,
+                loading = false,
+                syncStatus = MailSyncStatus.Syncing(SyncTriggerSource.AUTO, lastSyncedAtMillis = 1_000L),
+            ),
+        )
+
+        rule.setContent {
+            OAMailTheme {
+                MailListScreen(
+                    state = uiState.value,
+                    density = ReadingDensity.COMPACT,
+                    readStatus = { _, _ -> flowOf(ReadStatus.READ) },
+                    events = emptyFlow(),
+                    onUndo = {},
+                    onOpen = {},
+                    onMarkRead = {},
+                    onRefresh = {},
+                    onLoadNext = {},
+                    onOpenAdvancedSearch = {},
+                    onOpenFilters = {},
+                    listState = listState,
+                )
+            }
+        }
+        rule.waitForIdle()
+        assertEquals(10, listState.firstVisibleItemIndex)
+        rule.onNodeWithText("Cached Row 11", useUnmergedTree = true).assertIsDisplayed()
+
+        rule.runOnUiThread {
+            uiState.value = uiState.value.copy(
+                items = newlyFetched + cached,
+                syncStatus = MailSyncStatus.Synced(syncedAtMillis = 2_000L, recent = true),
+                topPrepend = MailListTopPrepend(
+                    revision = 1L,
+                    prependedIds = listOf("n-1", "n-2", "n-3"),
+                    previousFirstItemId = "c-1",
+                    previousFirstItemNewIndex = 3,
+                    triggerSource = SyncTriggerSource.AUTO,
+                ),
+            )
+        }
+        rule.waitForIdle()
+
+        assertEquals(
+            "Scrolled-down reading position must stay anchored at old item c-11 (index 13)",
+            13,
+            listState.firstVisibleItemIndex,
+        )
+        rule.onNodeWithText("Cached Row 11", useUnmergedTree = true).assertIsDisplayed()
+        rule.onNodeWithText("Prepended Row 1", useUnmergedTree = true).assertDoesNotExist()
+    }
+
+    @Test
+    fun paginationAndFilterQuerySwitchDoNotTriggerUnintendedTopReveal() {
+        val page1 = (1..25).map { idx -> testMail("p-$idx", subject = "Paged Mail $idx", unread = false) }
+        val page2 = (26..35).map { idx -> testMail("p-$idx", subject = "Paged Mail $idx", unread = false) }
+        val filtered = (1..10).map { idx -> testMail("f-$idx", subject = "Filtered Mail $idx", unread = true) }
+        val listState = LazyListState(firstVisibleItemIndex = 10)
+        val uiState = mutableStateOf(
+            MailListUiState(
+                items = page1,
+                initialized = true,
+                loading = false,
+                syncStatus = MailSyncStatus.Synced(syncedAtMillis = 1_000L, recent = false),
+            ),
+        )
+
+        rule.setContent {
+            OAMailTheme {
+                MailListScreen(
+                    state = uiState.value,
+                    density = ReadingDensity.COMPACT,
+                    readStatus = { _, _ -> flowOf(ReadStatus.READ) },
+                    events = emptyFlow(),
+                    onUndo = {},
+                    onOpen = {},
+                    onMarkRead = {},
+                    onRefresh = {},
+                    onLoadNext = {},
+                    onOpenAdvancedSearch = {},
+                    onOpenFilters = {},
+                    listState = listState,
+                )
+            }
+        }
+        rule.waitForIdle()
+        assertEquals(10, listState.firstVisibleItemIndex)
+
+        // Bottom pagination must keep the current scroll index untouched.
+        rule.runOnUiThread {
+            uiState.value = uiState.value.copy(items = page1 + page2)
+        }
+        rule.waitForIdle()
+        assertEquals(10, listState.firstVisibleItemIndex)
+        rule.onNodeWithText("Paged Mail 11", useUnmergedTree = true).assertIsDisplayed()
+
+        // Filter query switch resets scroll cleanly to index 0 with visible filtered results.
+        rule.runOnUiThread {
+            uiState.value = uiState.value.copy(
+                query = ListQuery(sourceIds = setOf(TEST_SOURCE_ID)),
+                items = filtered,
+                topPrepend = null,
+            )
+        }
+        rule.waitForIdle()
+        assertEquals(0, listState.firstVisibleItemIndex)
+        rule.onNodeWithText("Filtered Mail 1", useUnmergedTree = true).assertIsDisplayed()
     }
 
     private fun androidx.compose.ui.test.junit4.ComposeTestRule.onAllNodesWithTextCount(text: String): Int =

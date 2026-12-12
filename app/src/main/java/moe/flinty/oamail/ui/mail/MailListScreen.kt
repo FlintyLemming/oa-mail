@@ -3,6 +3,7 @@ package moe.flinty.oamail.ui.mail
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
@@ -72,8 +73,10 @@ import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -84,9 +87,11 @@ import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.layout.layout
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalResources
@@ -107,11 +112,14 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.util.lerp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filter
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import moe.flinty.oamail.R
 import moe.flinty.oamail.core.ReadStatus
@@ -225,6 +233,69 @@ fun MailListRoute(
 private val FloatingNavBarHeight: Dp = 72.dp
 private val FloatingNavBarMinBottomLift: Dp = 12.dp
 private val MailListBottomBreathingRoom: Dp = 12.dp
+private val MailArrivalStartOffsetY: Dp = (-12).dp
+private const val MailArrivalInitialScale: Float = 0.96f
+private const val MAIL_LIST_LOADING_MORE_KEY: String = "loading-more"
+private const val MAIL_LIST_LOAD_MORE_ERROR_KEY: String = "load-more-error"
+private const val MAX_ANIMATED_NEW_MAILS: Int = 20
+
+private data class ArrivalAnimationBatch(
+    val revision: Long,
+    val ids: Set<String>,
+) {
+    fun without(id: String): ArrivalAnimationBatch? {
+        if (id !in ids) return this
+        val remaining = ids - id
+        return if (remaining.isEmpty()) null else copy(ids = remaining)
+    }
+}
+
+/**
+ * Pure eligibility check for smoothly revealing newly prepended mail rows at the top of the list.
+ *
+ * Evaluated after `LazyColumn` has laid out the updated `items` so key-based scroll anchoring has
+ * already moved `firstVisibleItemIndex` to [previousFirstItemNewIndex] when the old top item
+ * remains in the window.
+ */
+internal fun shouldRevealTopPrepend(
+    firstVisibleItemIndex: Int,
+    firstVisibleItemScrollOffset: Int,
+    headerHeightOffsetPx: Float,
+    isScrollInProgress: Boolean,
+    isAutoRevealing: Boolean,
+    previousFirstItemNewIndex: Int?,
+    wasAtTopBeforeUpdate: Boolean,
+    canScrollForward: Boolean = true,
+): Boolean {
+    if (headerHeightOffsetPx < -0.5f) return false
+    if (isScrollInProgress && !isAutoRevealing) return false
+    if (isAutoRevealing) return true
+    return if (previousFirstItemNewIndex != null && previousFirstItemNewIndex > 0) {
+        (firstVisibleItemIndex == previousFirstItemNewIndex && firstVisibleItemScrollOffset == 0) ||
+            (!canScrollForward && wasAtTopBeforeUpdate && firstVisibleItemIndex in 0 until previousFirstItemNewIndex)
+    } else {
+        wasAtTopBeforeUpdate && firstVisibleItemIndex == 0 && firstVisibleItemScrollOffset == 0
+    }
+}
+
+/**
+ * Returns `true` once `LazyColumn`'s measured `visibleItemsInfo` matches [items] (guaranteeing
+ * key-based scroll anchoring has completed before prepend reveal eligibility is evaluated).
+ */
+internal fun isLazyListLayoutSynced(
+    visibleItems: List<Pair<Int, Any>>,
+    items: List<MailSummary>,
+): Boolean {
+    if (items.isEmpty()) return true
+    if (visibleItems.isEmpty()) return false
+    var checkedMailItem = false
+    for ((index, key) in visibleItems) {
+        if (key == MAIL_LIST_LOADING_MORE_KEY || key == MAIL_LIST_LOAD_MORE_ERROR_KEY) continue
+        checkedMailItem = true
+        if (items.getOrNull(index)?.key?.id != key) return false
+    }
+    return checkedMailItem
+}
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
 @Composable
@@ -261,10 +332,40 @@ fun MailListScreen(
     val focusManager = LocalFocusManager.current
     val haptic = LocalHapticFeedback.current
     val keyboardController = LocalSoftwareKeyboardController.current
+    val coroutineScope = rememberCoroutineScope()
     val snackbar = remember { SnackbarHostState() }
     var searchFocused by remember { mutableStateOf(false) }
     val quickSearch = state.quickSearch
     val quickSearchActive = quickSearch.active
+    var lastHandledPrependRevision by rememberSaveable {
+        mutableLongStateOf(state.topPrepend?.revision ?: 0L)
+    }
+    var animatingBatch by remember { mutableStateOf<ArrivalAnimationBatch?>(null) }
+    var isAutoRevealing by remember { mutableStateOf(false) }
+    var autoRevealJob by remember { mutableStateOf<Job?>(null) }
+    var autoRevealToken by remember { mutableLongStateOf(0L) }
+    var wasAtTopBeforeUpdate by remember {
+        mutableStateOf(
+            state.items.isNotEmpty() &&
+                state.topPrepend == null &&
+                listState.firstVisibleItemIndex == 0 &&
+                listState.firstVisibleItemScrollOffset == 0 &&
+                headerScrollState.heightOffsetPx >= -0.5f,
+        )
+    }
+    val currentTopPrepend by rememberUpdatedState(state.topPrepend)
+    val currentItems by rememberUpdatedState(state.items)
+    val pendingPrepend = state.topPrepend?.takeIf { prepend ->
+        val effectiveHandled = if (prepend.revision < lastHandledPrependRevision) 0L else lastHandledPrependRevision
+        !quickSearchActive &&
+            prepend.revision > effectiveHandled &&
+            wasAtTopBeforeUpdate &&
+            headerScrollState.heightOffsetPx >= -0.5f &&
+            (!listState.isScrollInProgress || isAutoRevealing)
+    }
+    val pendingArrivalIds: Set<String> = remember(pendingPrepend?.revision) {
+        pendingPrepend?.prependedIds?.take(MAX_ANIMATED_NEW_MAILS)?.toSet().orEmpty()
+    }
 
     BackHandler(enabled = isTopRoute && (searchFocused || quickSearchActive)) {
         haptic.performHapticFeedback(HapticFeedbackType.GestureThresholdActivate)
@@ -360,12 +461,122 @@ fun MailListScreen(
     LaunchedEffect(state.query) {
         if (state.query != lastQuery) {
             lastQuery = state.query
+            autoRevealToken++
+            autoRevealJob?.cancel()
+            autoRevealJob = null
+            isAutoRevealing = false
+            animatingBatch = null
             headerScrollState.resetExpanded()
             if (quickSearchActive) {
                 quickSearchListState.scrollToItem(0)
             } else {
                 listState.scrollToItem(0)
             }
+        }
+    }
+    LaunchedEffect(quickSearchActive) {
+        if (quickSearchActive) {
+            autoRevealToken++
+            autoRevealJob?.cancel()
+            autoRevealJob = null
+            isAutoRevealing = false
+            animatingBatch = null
+        }
+    }
+    LaunchedEffect(listState, headerScrollState, quickSearchActive, state.items.isNotEmpty()) {
+        if (quickSearchActive || state.items.isEmpty()) return@LaunchedEffect
+        snapshotFlow {
+            val pendingRevision = currentTopPrepend?.revision ?: 0L
+            if (pendingRevision > lastHandledPrependRevision || isAutoRevealing) {
+                null
+            } else {
+                listState.firstVisibleItemIndex == 0 &&
+                    listState.firstVisibleItemScrollOffset == 0 &&
+                    headerScrollState.heightOffsetPx >= -0.5f &&
+                    !listState.isScrollInProgress
+            }
+        }.collect { atTop ->
+            if (atTop != null) {
+                wasAtTopBeforeUpdate = atTop
+            }
+        }
+    }
+    LaunchedEffect(state.topPrepend?.revision, quickSearchActive, state.items.isNotEmpty()) {
+        val prepend = state.topPrepend
+        if (prepend == null) {
+            lastHandledPrependRevision = 0L
+            return@LaunchedEffect
+        }
+        if (prepend.revision < lastHandledPrependRevision) {
+            lastHandledPrependRevision = 0L
+        }
+        if (prepend.revision <= lastHandledPrependRevision) return@LaunchedEffect
+        if (quickSearchActive || state.items.isEmpty()) return@LaunchedEffect
+
+        // Wait until LazyColumn has measured and laid out the updated items so key-based
+        // scroll anchoring has already updated firstVisibleItemIndex before checking eligibility.
+        snapshotFlow {
+            val items = currentItems
+            val visible = listState.layoutInfo.visibleItemsInfo.map { it.index to it.key }
+            isLazyListLayoutSynced(visible, items)
+        }.first { it }
+
+        val eligible = shouldRevealTopPrepend(
+            firstVisibleItemIndex = listState.firstVisibleItemIndex,
+            firstVisibleItemScrollOffset = listState.firstVisibleItemScrollOffset,
+            headerHeightOffsetPx = headerScrollState.heightOffsetPx,
+            isScrollInProgress = listState.isScrollInProgress,
+            isAutoRevealing = isAutoRevealing,
+            previousFirstItemNewIndex = prepend.previousFirstItemNewIndex,
+            wasAtTopBeforeUpdate = wasAtTopBeforeUpdate,
+            canScrollForward = listState.canScrollForward,
+        )
+        lastHandledPrependRevision = prepend.revision
+        if (!eligible) return@LaunchedEffect
+
+        val idsToAnimate = prepend.prependedIds.take(MAX_ANIMATED_NEW_MAILS).toSet()
+        if (idsToAnimate.isNotEmpty()) {
+            animatingBatch = ArrivalAnimationBatch(
+                revision = prepend.revision,
+                ids = idsToAnimate,
+            )
+        }
+        if (listState.firstVisibleItemIndex > 0 || listState.firstVisibleItemScrollOffset > 0) {
+            val token = ++autoRevealToken
+            autoRevealJob?.cancel()
+            isAutoRevealing = true
+            autoRevealJob = coroutineScope.launch {
+                try {
+                    listState.animateScrollToItem(0)
+                } finally {
+                    if (autoRevealToken == token) {
+                        isAutoRevealing = false
+                        autoRevealJob = null
+                    }
+                }
+            }
+        }
+    }
+    LaunchedEffect(animatingBatch?.revision, quickSearchActive) {
+        val batchRevision = animatingBatch?.revision ?: return@LaunchedEffect
+        if (quickSearchActive) {
+            animatingBatch = null
+            return@LaunchedEffect
+        }
+        snapshotFlow {
+            val batch = animatingBatch
+            when {
+                batch == null || batch.revision != batchRevision -> true
+                !isAutoRevealing && listState.isScrollInProgress -> true
+                !isAutoRevealing -> {
+                    val visible = listState.layoutInfo.visibleItemsInfo
+                    visible.isNotEmpty() && visible.none { it.key in batch.ids }
+                }
+                else -> false
+            }
+        }.first { it }
+        if (animatingBatch?.revision == batchRevision) {
+            animatingBatch = null
         }
     }
     var lastSubmittedKeywords by remember { mutableStateOf(quickSearch.submittedKeywords) }
@@ -520,29 +731,47 @@ fun MailListScreen(
                             itemsIndexed(state.items, key = { _, mail -> mail.key.id }) { index, mail ->
                                 val flow = remember(mail.key, mail.sentAt, mail.archivedAt) { readStatus(mail.key, mail) }
                                 val read by flow.collectAsStateWithLifecycle(initialValue = ReadStatus.UNKNOWN)
-                                MailRow(
-                                    item = MailRowUi(mail, read, state.previews[mail.key.id]),
-                                    density = density,
-                                    onOpen = { onOpen(mail) },
-                                    onMarkRead = { onMarkRead(mail) },
-                                    position = mailCardPosition(index, state.items.size),
-                                    horizontalInset = MailListHorizontalInset,
+                                val arrivalRevision = animatingBatch?.takeIf { mail.key.id in it.ids }?.revision
+                                val pendingArrival = arrivalRevision == null && mail.key.id in pendingArrivalIds
+                                MailArrivalSlot(
+                                    arrivalRevision = arrivalRevision,
+                                    pendingArrival = pendingArrival,
+                                    onFinished = { finishedRevision ->
+                                        val current = animatingBatch
+                                        if (current != null && current.revision == finishedRevision) {
+                                            animatingBatch = current.without(mail.key.id)
+                                        }
+                                    },
                                     modifier = Modifier.animateItem(
-                                        fadeInSpec = motionScheme.defaultEffectsSpec(),
+                                        fadeInSpec = if (arrivalRevision != null || pendingArrival) {
+                                            null
+                                        } else {
+                                            motionScheme.defaultEffectsSpec()
+                                        },
                                         placementSpec = motionScheme.defaultSpatialSpec(),
                                         fadeOutSpec = motionScheme.fastEffectsSpec(),
                                     ),
-                                )
+                                ) { rowModifier ->
+                                    MailRow(
+                                        item = MailRowUi(mail, read, state.previews[mail.key.id]),
+                                        density = density,
+                                        onOpen = { onOpen(mail) },
+                                        onMarkRead = { onMarkRead(mail) },
+                                        position = mailCardPosition(index, state.items.size),
+                                        horizontalInset = MailListHorizontalInset,
+                                        modifier = rowModifier,
+                                    )
+                                }
                             }
                             if (state.loadingMore) {
-                                item(key = "loading-more") {
+                                item(key = MAIL_LIST_LOADING_MORE_KEY) {
                                     Box(Modifier.fillMaxWidth().padding(16.dp), contentAlignment = Alignment.Center) {
                                         CircularProgressIndicator(Modifier.size(24.dp), strokeWidth = 2.dp)
                                     }
                                 }
                             }
                             state.loadMoreError?.let { error ->
-                                item(key = "load-more-error") {
+                                item(key = MAIL_LIST_LOAD_MORE_ERROR_KEY) {
                                     InlineNotice(
                                         text = stringResource(error.messageRes),
                                         action = stringResource(R.string.action_retry),
@@ -560,6 +789,73 @@ fun MailListScreen(
             }
         }
     }
+}
+
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
+@Composable
+private fun MailArrivalSlot(
+    arrivalRevision: Long?,
+    pendingArrival: Boolean,
+    onFinished: (Long) -> Unit,
+    modifier: Modifier = Modifier,
+    content: @Composable (Modifier) -> Unit,
+) {
+    val effectiveModifier = if (arrivalRevision != null) {
+        val motionScheme = MaterialTheme.motionScheme
+        val startOffsetYPx = with(LocalDensity.current) { MailArrivalStartOffsetY.toPx() }
+        val alpha = remember(arrivalRevision) { Animatable(0f) }
+        val spatial = remember(arrivalRevision) { Animatable(0f) }
+        var settled by remember(arrivalRevision) { mutableStateOf(false) }
+        val currentOnFinished by rememberUpdatedState(onFinished)
+
+        LaunchedEffect(arrivalRevision) {
+            try {
+                coroutineScope {
+                    launch {
+                        alpha.animateTo(
+                            targetValue = 1f,
+                            animationSpec = motionScheme.slowEffectsSpec(),
+                        )
+                    }
+                    launch {
+                        spatial.animateTo(
+                            targetValue = 1f,
+                            animationSpec = motionScheme.defaultSpatialSpec(),
+                        )
+                    }
+                }
+            } finally {
+                settled = true
+                currentOnFinished(arrivalRevision)
+            }
+        }
+
+        if (settled) {
+            modifier
+        } else {
+            modifier.graphicsLayer {
+                val progress = spatial.value
+                this.alpha = alpha.value.coerceIn(0f, 1f)
+                val scale = lerp(MailArrivalInitialScale, 1f, progress)
+                scaleX = scale
+                scaleY = scale
+                translationY = lerp(startOffsetYPx, 0f, progress)
+            }
+        }
+    } else if (pendingArrival) {
+        val startOffsetYPx = with(LocalDensity.current) { MailArrivalStartOffsetY.toPx() }
+        modifier.graphicsLayer {
+            alpha = 0f
+            scaleX = MailArrivalInitialScale
+            scaleY = MailArrivalInitialScale
+            translationY = startOffsetYPx
+        }
+    } else {
+        modifier
+    }
+
+    // Single content invocation preserves MailRow/MarkReadSwipeBox/SegmentedListItem state across transitions.
+    content(effectiveModifier)
 }
 
 @Composable

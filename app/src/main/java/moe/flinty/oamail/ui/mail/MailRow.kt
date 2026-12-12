@@ -1,6 +1,7 @@
 package moe.flinty.oamail.ui.mail
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.expandHorizontally
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -25,6 +26,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.SegmentedListItem
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -142,6 +144,30 @@ private fun mailCardShape(position: MailCardPosition, swipeMorphProgress: Float)
     )
 }
 
+private fun animatedMailCardShape(
+    position: MailCardPosition,
+    topRest: Dp,
+    bottomRest: Dp,
+    targetTopRest: Dp,
+    targetBottomRest: Dp,
+    swipeMorphProgress: Float,
+): Shape {
+    if (swipeMorphProgress <= 0f && topRest == targetTopRest && bottomRest == targetBottomRest) {
+        return mailCardShape(position, 0f)
+    }
+    val clampedTop = topRest.coerceAtLeast(0.dp)
+    val clampedBottom = bottomRest.coerceAtLeast(0.dp)
+    val t = swipeMorphProgress.coerceIn(0f, 1f)
+    val top = if (t <= 0f) clampedTop else lerp(clampedTop, maxOf(clampedTop, MailCardSwipeCorner), t)
+    val bottom = if (t <= 0f) clampedBottom else lerp(clampedBottom, maxOf(clampedBottom, MailCardSwipeCorner), t)
+    return RoundedCornerShape(
+        topStart = top,
+        topEnd = top,
+        bottomEnd = bottom,
+        bottomStart = bottom,
+    )
+}
+
 private fun ColorScheme.isDarkTheme(): Boolean = surface.luminance() < 0.5f
 
 /**
@@ -216,6 +242,24 @@ fun MailRow(
     val attachmentUnknown = stringResource(R.string.mail_attachment_unknown)
     val state = if (mail.attachments == AttachmentPresence.UNKNOWN) "$readState，$attachmentUnknown" else readState
     val cardColor = mailCardContainerColor()
+    val targetTopRest = when (position) {
+        MailCardPosition.SINGLE, MailCardPosition.TOP -> MailCardOuterCorner
+        MailCardPosition.MIDDLE, MailCardPosition.BOTTOM -> MailCardInnerCorner
+    }
+    val targetBottomRest = when (position) {
+        MailCardPosition.SINGLE, MailCardPosition.BOTTOM -> MailCardOuterCorner
+        MailCardPosition.TOP, MailCardPosition.MIDDLE -> MailCardInnerCorner
+    }
+    val animatedTopRest by animateDpAsState(
+        targetValue = targetTopRest,
+        animationSpec = motionScheme.fastSpatialSpec(),
+        label = "mail-card-top-corner",
+    )
+    val animatedBottomRest by animateDpAsState(
+        targetValue = targetBottomRest,
+        animationSpec = motionScheme.fastSpatialSpec(),
+        label = "mail-card-bottom-corner",
+    )
 
     MarkReadSwipeBox(
         canMark = markReadEnabled,
@@ -224,7 +268,14 @@ fun MailRow(
         horizontalInset = horizontalInset,
         action = swipeAction,
     ) { offsetModifier, swipeMorphProgress ->
-        val cardShape = mailCardShape(position, swipeMorphProgress)
+        val cardShape = animatedMailCardShape(
+            position = position,
+            topRest = animatedTopRest,
+            bottomRest = animatedBottomRest,
+            targetTopRest = targetTopRest,
+            targetBottomRest = targetBottomRest,
+            swipeMorphProgress = swipeMorphProgress,
+        )
         val cardShapes = ListItemDefaults.shapes(
             shape = cardShape,
             pressedShape = MailCardPressedShape,

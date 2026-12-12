@@ -1,5 +1,6 @@
 package moe.flinty.oamail.ui.mail
 
+import androidx.compose.runtime.Immutable
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.CancellationException
@@ -40,6 +41,37 @@ import moe.flinty.oamail.state.normalizeSenderAddress
 import moe.flinty.oamail.ui.UiError
 import moe.flinty.oamail.ui.toUiError
 
+@Immutable
+data class MailListTopPrepend(
+    val revision: Long,
+    val prependedIds: List<String>,
+    val previousFirstItemId: String?,
+    val previousFirstItemNewIndex: Int?,
+    val triggerSource: SyncTriggerSource,
+)
+
+/**
+ * Returns the leading prefix of mail IDs in [updated] that were not present anywhere in [previous].
+ *
+ * Returns an empty list when [previous] or [updated] is empty (initial cold-start cache load,
+ * empty-cache first connect, or filter reset) and stops at the first previously seen ID so bottom
+ * pagination, unchanged refreshes, deletions, and mid-list merges never trigger top-prepend reveals.
+ */
+internal fun detectPrependedMailIds(
+    previous: List<MailSummary>,
+    updated: List<MailSummary>,
+): List<String> {
+    if (previous.isEmpty() || updated.isEmpty()) return emptyList()
+    val previousIds = previous.mapTo(HashSet(previous.size * 2)) { it.key.id }
+    val prepended = ArrayList<String>()
+    for (mail in updated) {
+        val id = mail.key.id
+        if (id in previousIds) break
+        prepended.add(id)
+    }
+    return prepended
+}
+
 data class MailListUiState(
     val items: List<MailSummary> = emptyList(),
     val previews: Map<String, String> = emptyMap(),
@@ -56,6 +88,7 @@ data class MailListUiState(
     val syncStatus: MailSyncStatus = MailSyncStatus.Syncing(SyncTriggerSource.AUTO, lastSyncedAtMillis = null),
     val loadMoreError: UiError? = null,
     val quickSearch: QuickSearchState = QuickSearchState(),
+    val topPrepend: MailListTopPrepend? = null,
 )
 
 sealed interface MailListEvent {
@@ -129,6 +162,8 @@ class MailListViewModel(
     private var queryGeneration: Long = 0L
     private var syncGeneration: Long = 0L
     private var quickSearchGeneration: Long = 0L
+    private var topPrependRevision: Long = 0L
+    private var activeSyncUpdates: Int = 0
 
     private var syncJob: Job? = null
     private var loadMoreJob: Job? = null
@@ -204,6 +239,7 @@ class MailListViewModel(
                 error = null,
                 offline = false,
                 syncStatus = MailSyncStatus.Syncing(SyncTriggerSource.AUTO, lastKnownSyncedAtMillis),
+                topPrepend = null,
             )
         }
         startQueryLoad(query, readPersistedSyncTime = false)
@@ -395,6 +431,7 @@ class MailListViewModel(
                     error = null,
                     offline = false,
                     syncStatus = MailSyncStatus.Syncing(SyncTriggerSource.AUTO, lastKnownSyncedAtMillis),
+                    topPrepend = null,
                 )
             }
             startQueryLoad(currentQuery, readPersistedSyncTime = false)
@@ -620,23 +657,61 @@ class MailListViewModel(
             )
         }
         try {
-            val flow = mailRepository.list(query)
-            mailRepository.refresh()
-            if (expectedQueryGen != queryGeneration || expectedSyncGen != syncGeneration) return
-            val window = flow.first()
-            if (expectedQueryGen != queryGeneration || expectedSyncGen != syncGeneration) return
+            val flow: Flow<MailWindow>
+            val window: MailWindow
+            val nextStatus: MailSyncStatus
+            val needsCollectorAttach: Boolean
+            activeSyncUpdates++
+            try {
+                flow = mailRepository.list(query)
+                mailRepository.refresh()
+                if (expectedQueryGen != queryGeneration || expectedSyncGen != syncGeneration) return
+                window = flow.first()
+                if (expectedQueryGen != queryGeneration || expectedSyncGen != syncGeneration) return
 
-            if (usingCachedPaging) {
-                loadMoreJob?.cancel()
-                loadMoreJob = null
-                usingCachedPaging = false
-                cachedOffset = 0
+                if (usingCachedPaging) {
+                    loadMoreJob?.cancel()
+                    loadMoreJob = null
+                    usingCachedPaging = false
+                    cachedOffset = 0
+                }
+
+                needsCollectorAttach = flow !== displayedFlow
+                if (needsCollectorAttach) {
+                    collectJob?.cancel()
+                    displayedFlow = flow
+                }
+                displayedQuery = query
+
+                nextStatus = if (window.failedSources.isNotEmpty()) {
+                    MailSyncStatus.PartialFailure(window.failedSources.size, lastKnownSyncedAtMillis)
+                } else {
+                    val now = clockMillis()
+                    lastKnownSyncedAtMillis = now
+                    MailSyncStatus.Synced(syncedAtMillis = now, recent = true)
+                }
+                stateFlow.update { current ->
+                    val nextTopPrepend = computeTopPrepend(current, window.items, source)
+                    current.copy(
+                        items = window.items,
+                        partialSources = window.failedSources,
+                        orderingComplete = window.orderingComplete,
+                        endReached = window.endReached,
+                        loading = false,
+                        loadingMore = false,
+                        initialized = true,
+                        error = null,
+                        loadMoreError = null,
+                        offline = false,
+                        syncStatus = nextStatus,
+                        topPrepend = nextTopPrepend,
+                    )
+                }
+            } finally {
+                activeSyncUpdates--
             }
 
-            if (flow !== displayedFlow) {
-                collectJob?.cancel()
-                displayedQuery = query
-                displayedFlow = flow
+            if (needsCollectorAttach) {
                 collectJob = viewModelScope.launch {
                     flow.distinctUntilChanged().collect { nextWindow ->
                         if (expectedQueryGen == queryGeneration && displayedFlow === flow) {
@@ -644,31 +719,6 @@ class MailListViewModel(
                         }
                     }
                 }
-            } else {
-                displayedQuery = query
-            }
-
-            val nextStatus = if (window.failedSources.isNotEmpty()) {
-                MailSyncStatus.PartialFailure(window.failedSources.size, lastKnownSyncedAtMillis)
-            } else {
-                val now = clockMillis()
-                lastKnownSyncedAtMillis = now
-                MailSyncStatus.Synced(syncedAtMillis = now, recent = true)
-            }
-            stateFlow.update { current ->
-                current.copy(
-                    items = window.items,
-                    partialSources = window.failedSources,
-                    orderingComplete = window.orderingComplete,
-                    endReached = window.endReached,
-                    loading = false,
-                    loadingMore = false,
-                    initialized = true,
-                    error = null,
-                    loadMoreError = null,
-                    offline = false,
-                    syncStatus = nextStatus,
-                )
             }
             if (nextStatus is MailSyncStatus.Synced) {
                 scheduleRecentBadgeDecay(nextStatus.syncedAtMillis)
@@ -726,27 +776,36 @@ class MailListViewModel(
                 )
             }
             try {
-                mailRepository.retryFailed()
-                if (qGen != queryGeneration || sGen != syncGeneration) return@launch
-                val window = flow.first()
-                if (qGen != queryGeneration || sGen != syncGeneration) return@launch
-                val nextStatus = if (window.failedSources.isNotEmpty()) {
-                    MailSyncStatus.PartialFailure(window.failedSources.size, lastKnownSyncedAtMillis)
-                } else {
-                    val now = clockMillis()
-                    lastKnownSyncedAtMillis = now
-                    MailSyncStatus.Synced(syncedAtMillis = now, recent = true)
-                }
-                stateFlow.update { current ->
-                    current.copy(
-                        items = window.items,
-                        partialSources = window.failedSources,
-                        orderingComplete = window.orderingComplete,
-                        endReached = window.endReached,
-                        error = null,
-                        offline = false,
-                        syncStatus = nextStatus,
-                    )
+                val window: MailWindow
+                val nextStatus: MailSyncStatus
+                activeSyncUpdates++
+                try {
+                    mailRepository.retryFailed()
+                    if (qGen != queryGeneration || sGen != syncGeneration) return@launch
+                    window = flow.first()
+                    if (qGen != queryGeneration || sGen != syncGeneration) return@launch
+                    nextStatus = if (window.failedSources.isNotEmpty()) {
+                        MailSyncStatus.PartialFailure(window.failedSources.size, lastKnownSyncedAtMillis)
+                    } else {
+                        val now = clockMillis()
+                        lastKnownSyncedAtMillis = now
+                        MailSyncStatus.Synced(syncedAtMillis = now, recent = true)
+                    }
+                    stateFlow.update { current ->
+                        val nextTopPrepend = computeTopPrepend(current, window.items, source)
+                        current.copy(
+                            items = window.items,
+                            partialSources = window.failedSources,
+                            orderingComplete = window.orderingComplete,
+                            endReached = window.endReached,
+                            error = null,
+                            offline = false,
+                            syncStatus = nextStatus,
+                            topPrepend = nextTopPrepend,
+                        )
+                    }
+                } finally {
+                    activeSyncUpdates--
                 }
                 if (nextStatus is MailSyncStatus.Synced) {
                     scheduleRecentBadgeDecay(nextStatus.syncedAtMillis)
@@ -998,19 +1057,51 @@ class MailListViewModel(
         }
     }
 
+    private fun computeTopPrepend(
+        current: MailListUiState,
+        updatedItems: List<MailSummary>,
+        triggerSource: SyncTriggerSource,
+    ): MailListTopPrepend? {
+        if (!current.initialized || current.items.isEmpty()) return current.topPrepend
+        val prependedIds = detectPrependedMailIds(current.items, updatedItems)
+        if (prependedIds.isEmpty()) return current.topPrepend
+        val previousFirstId = current.items.firstOrNull()?.key?.id
+        val previousFirstNewIndex = previousFirstId?.let { id ->
+            updatedItems.indexOfFirst { it.key.id == id }.takeIf { it >= 0 }
+        }
+        return MailListTopPrepend(
+            revision = ++topPrependRevision,
+            prependedIds = prependedIds,
+            previousFirstItemId = previousFirstId,
+            previousFirstItemNewIndex = previousFirstNewIndex,
+            triggerSource = triggerSource,
+        )
+    }
+
     private suspend fun onOnlineWindow(window: MailWindow) {
+        if (activeSyncUpdates > 0) return
         stateFlow.update { current ->
             val nextStatus = if (window.failedSources.isNotEmpty() && current.syncStatus !is MailSyncStatus.Syncing) {
                 MailSyncStatus.PartialFailure(window.failedSources.size, lastKnownSyncedAtMillis)
             } else {
                 current.syncStatus
             }
+            if (current.items == window.items &&
+                current.partialSources == window.failedSources &&
+                current.orderingComplete == window.orderingComplete &&
+                current.endReached == window.endReached &&
+                current.syncStatus == nextStatus
+            ) {
+                return@update current
+            }
+            val nextTopPrepend = computeTopPrepend(current, window.items, SyncTriggerSource.AUTO)
             current.copy(
                 items = window.items,
                 partialSources = window.failedSources,
                 orderingComplete = window.orderingComplete,
                 endReached = window.endReached,
                 syncStatus = nextStatus,
+                topPrepend = nextTopPrepend,
             )
         }
         if (previewsWanted) updatePreviews(window.items)

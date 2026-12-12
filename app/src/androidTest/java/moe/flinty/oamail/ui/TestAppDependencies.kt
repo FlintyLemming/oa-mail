@@ -5,6 +5,7 @@ import java.io.ByteArrayInputStream
 import java.io.InputStream
 import java.time.Instant
 import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -208,6 +209,7 @@ class FakeMailRepository(
     var allCachedItems: List<MailSummary>? = null
     var lastSyncedAtMillisValue: Long? = null
     var refreshFailure: AppFailure? = null
+    var refreshGate: CompletableDeferred<Unit>? = null
     var failedSources: Set<String> = emptySet()
     val refreshCalls = AtomicInteger()
     val retryFailedCalls = AtomicInteger()
@@ -229,6 +231,7 @@ class FakeMailRepository(
 
     override suspend fun refresh() {
         refreshCalls.incrementAndGet()
+        refreshGate?.await()
         val query = active
         if (!query.cachedOnly) refreshFailure?.let { throw AppFailureException(it) }
         val source = if (query.cachedOnly) cachedItems else items

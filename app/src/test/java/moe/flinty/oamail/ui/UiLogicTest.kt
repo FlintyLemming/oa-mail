@@ -21,9 +21,12 @@ import moe.flinty.oamail.connection.Capability
 import moe.flinty.oamail.connection.ConnectionCapabilities
 import moe.flinty.oamail.connection.VerifiedConnection
 import moe.flinty.oamail.core.AppFailure
+import moe.flinty.oamail.core.AttachmentPresence
 import moe.flinty.oamail.core.IdentityKey
 import moe.flinty.oamail.core.MailKey
 import moe.flinty.oamail.mail.ListQuery
+import moe.flinty.oamail.mail.MailSummary
+import moe.flinty.oamail.mail.MetadataCompleteness
 import moe.flinty.oamail.mail.SourceSummary
 import moe.flinty.oamail.mail.cachedBodyPreview
 import moe.flinty.oamail.prefetch.PrefetchStatusSnapshot
@@ -46,11 +49,13 @@ import moe.flinty.oamail.ui.mail.SearchForm
 import moe.flinty.oamail.ui.mail.SyncTriggerSource
 import moe.flinty.oamail.ui.mail.computeSwipePillMetrics
 import moe.flinty.oamail.ui.mail.hasActiveFilters
+import moe.flinty.oamail.ui.mail.isLazyListLayoutSynced
 import moe.flinty.oamail.ui.mail.mailCardCornerRadii
 import moe.flinty.oamail.ui.mail.mailCardPosition
 import moe.flinty.oamail.ui.mail.resolveHeaderSnapTarget
 import moe.flinty.oamail.ui.mail.resolveSwipeDragAxis
 import moe.flinty.oamail.ui.mail.shouldCommitSwipe
+import moe.flinty.oamail.ui.mail.shouldRevealTopPrepend
 import moe.flinty.oamail.ui.mail.syncStatusBadgeColors
 import moe.flinty.oamail.ui.settings.SettingCategory
 import moe.flinty.oamail.ui.settings.SettingsCatalog
@@ -439,6 +444,219 @@ class UiLogicTest {
         val saved = with(saver) { SaverScope { true }.save(navigation) }!!
         assertFalse(saved.any { it.contains("confidential-quarterly-audit") || it.contains("alice@mail.example") })
         scope.clear()
+    }
+
+    @Test
+    fun shouldRevealTopPrependRespectsAnchorPositionHeaderScrollAndTabReturn() {
+        // Untouched at top before sync -> post-anchor index matches previousFirstItemNewIndex -> reveal!
+        assertTrue(
+            shouldRevealTopPrepend(
+                firstVisibleItemIndex = 3,
+                firstVisibleItemScrollOffset = 0,
+                headerHeightOffsetPx = 0f,
+                isScrollInProgress = false,
+                isAutoRevealing = false,
+                previousFirstItemNewIndex = 3,
+                wasAtTopBeforeUpdate = true,
+            ),
+        )
+        // Tiny sub-pixel header jitter within -0.5px tolerance still reveals.
+        assertTrue(
+            shouldRevealTopPrepend(
+                firstVisibleItemIndex = 2,
+                firstVisibleItemScrollOffset = 0,
+                headerHeightOffsetPx = -0.4f,
+                isScrollInProgress = false,
+                isAutoRevealing = false,
+                previousFirstItemNewIndex = 2,
+                wasAtTopBeforeUpdate = true,
+            ),
+        )
+        // Header partially collapsed -> user started scrolling up -> do NOT yank.
+        assertFalse(
+            shouldRevealTopPrepend(
+                firstVisibleItemIndex = 3,
+                firstVisibleItemScrollOffset = 0,
+                headerHeightOffsetPx = -10f,
+                isScrollInProgress = false,
+                isAutoRevealing = false,
+                previousFirstItemNewIndex = 3,
+                wasAtTopBeforeUpdate = true,
+            ),
+        )
+        // User scrolled down before refresh -> post-anchor index > previousFirstItemNewIndex -> preserve position.
+        assertFalse(
+            shouldRevealTopPrepend(
+                firstVisibleItemIndex = 8,
+                firstVisibleItemScrollOffset = 0,
+                headerHeightOffsetPx = 0f,
+                isScrollInProgress = false,
+                isAutoRevealing = false,
+                previousFirstItemNewIndex = 3,
+                wasAtTopBeforeUpdate = false,
+            ),
+        )
+        // User scrolled slightly into first item (offset > 0) -> preserve position.
+        assertFalse(
+            shouldRevealTopPrepend(
+                firstVisibleItemIndex = 3,
+                firstVisibleItemScrollOffset = 24,
+                headerHeightOffsetPx = 0f,
+                isScrollInProgress = false,
+                isAutoRevealing = false,
+                previousFirstItemNewIndex = 3,
+                wasAtTopBeforeUpdate = false,
+            ),
+        )
+        // User actively dragging -> never fight user gesture.
+        assertFalse(
+            shouldRevealTopPrepend(
+                firstVisibleItemIndex = 3,
+                firstVisibleItemScrollOffset = 0,
+                headerHeightOffsetPx = 0f,
+                isScrollInProgress = true,
+                isAutoRevealing = false,
+                previousFirstItemNewIndex = 3,
+                wasAtTopBeforeUpdate = true,
+            ),
+        )
+        // Incremental prepend arriving mid-auto-reveal -> continue revealing smoothly,
+        // including when re-anchored index exceeds the second prepend's count or is disjoint.
+        assertTrue(
+            shouldRevealTopPrepend(
+                firstVisibleItemIndex = 2,
+                firstVisibleItemScrollOffset = 16,
+                headerHeightOffsetPx = 0f,
+                isScrollInProgress = true,
+                isAutoRevealing = true,
+                previousFirstItemNewIndex = 3,
+                wasAtTopBeforeUpdate = true,
+            ),
+        )
+        assertTrue(
+            shouldRevealTopPrepend(
+                firstVisibleItemIndex = 3,
+                firstVisibleItemScrollOffset = 0,
+                headerHeightOffsetPx = 0f,
+                isScrollInProgress = true,
+                isAutoRevealing = true,
+                previousFirstItemNewIndex = 1,
+                wasAtTopBeforeUpdate = true,
+            ),
+        )
+        assertTrue(
+            shouldRevealTopPrepend(
+                firstVisibleItemIndex = 2,
+                firstVisibleItemScrollOffset = 0,
+                headerHeightOffsetPx = 0f,
+                isScrollInProgress = true,
+                isAutoRevealing = true,
+                previousFirstItemNewIndex = null,
+                wasAtTopBeforeUpdate = true,
+            ),
+        )
+        // Returning from another tab where LazyListState.Saver restored (0, 0) -> do NOT replay.
+        assertFalse(
+            shouldRevealTopPrepend(
+                firstVisibleItemIndex = 0,
+                firstVisibleItemScrollOffset = 0,
+                headerHeightOffsetPx = 0f,
+                isScrollInProgress = false,
+                isAutoRevealing = false,
+                previousFirstItemNewIndex = 3,
+                wasAtTopBeforeUpdate = false,
+                canScrollForward = true,
+            ),
+        )
+        // Short non-scrollable list where LazyColumn clamped back to 0 while user was live at top -> animate!
+        assertTrue(
+            shouldRevealTopPrepend(
+                firstVisibleItemIndex = 0,
+                firstVisibleItemScrollOffset = 0,
+                headerHeightOffsetPx = 0f,
+                isScrollInProgress = false,
+                isAutoRevealing = false,
+                previousFirstItemNewIndex = 2,
+                wasAtTopBeforeUpdate = true,
+                canScrollForward = false,
+            ),
+        )
+        // Short list after tab return (wasAtTopBeforeUpdate = false) -> do NOT replay.
+        assertFalse(
+            shouldRevealTopPrepend(
+                firstVisibleItemIndex = 0,
+                firstVisibleItemScrollOffset = 0,
+                headerHeightOffsetPx = 0f,
+                isScrollInProgress = false,
+                isAutoRevealing = false,
+                previousFirstItemNewIndex = 2,
+                wasAtTopBeforeUpdate = false,
+                canScrollForward = false,
+            ),
+        )
+        // Disjoint >50 refresh or old top item deleted (previousFirstItemNewIndex = null):
+        assertTrue(
+            shouldRevealTopPrepend(
+                firstVisibleItemIndex = 0,
+                firstVisibleItemScrollOffset = 0,
+                headerHeightOffsetPx = 0f,
+                isScrollInProgress = false,
+                isAutoRevealing = false,
+                previousFirstItemNewIndex = null,
+                wasAtTopBeforeUpdate = true,
+            ),
+        )
+        assertFalse(
+            shouldRevealTopPrepend(
+                firstVisibleItemIndex = 0,
+                firstVisibleItemScrollOffset = 0,
+                headerHeightOffsetPx = 0f,
+                isScrollInProgress = false,
+                isAutoRevealing = false,
+                previousFirstItemNewIndex = null,
+                wasAtTopBeforeUpdate = false,
+            ),
+        )
+        assertFalse(
+            shouldRevealTopPrepend(
+                firstVisibleItemIndex = 1,
+                firstVisibleItemScrollOffset = 0,
+                headerHeightOffsetPx = 0f,
+                isScrollInProgress = false,
+                isAutoRevealing = false,
+                previousFirstItemNewIndex = null,
+                wasAtTopBeforeUpdate = true,
+            ),
+        )
+    }
+
+    @Test
+    fun isLazyListLayoutSyncedDetectsStaleVsUpdatedVisibleItems() {
+        fun sampleMail(id: String) = MailSummary(
+            key = MailKey(identity, id),
+            sourceId = "src-1",
+            subject = "Subject $id",
+            senderAddress = "alice@mail.example",
+            senderName = "Alice",
+            recipients = listOf("me@mail.example"),
+            sentAt = Instant.EPOCH,
+            archivedAt = Instant.EPOCH,
+            sizeBytes = 512L,
+            storagePath = null,
+            attachments = AttachmentPresence.NO,
+            completeness = MetadataCompleteness.LIST,
+        )
+
+        val updated = listOf(sampleMail("new-1"), sampleMail("new-2"), sampleMail("old-1"), sampleMail("old-2"))
+        assertTrue(isLazyListLayoutSynced(emptyList(), emptyList()))
+        assertFalse(isLazyListLayoutSynced(emptyList(), updated))
+        // Pre-layout stale indices (old-1 still at 0) -> not synced yet.
+        assertFalse(isLazyListLayoutSynced(listOf(0 to "old-1", 1 to "old-2"), updated))
+        // Post-layout anchored indices (old-1 shifted to 2) -> synced!
+        assertTrue(isLazyListLayoutSynced(listOf(2 to "old-1", 3 to "old-2"), updated))
+        // Footer items like loading-more are ignored when checking mail keys.
+        assertTrue(isLazyListLayoutSynced(listOf(2 to "old-1", 3 to "old-2", 4 to "loading-more"), updated))
+        assertFalse(isLazyListLayoutSynced(listOf(4 to "loading-more"), updated))
     }
 
     private fun stubIdentityServices(id: IdentityKey): IdentityServices = object : IdentityServices {

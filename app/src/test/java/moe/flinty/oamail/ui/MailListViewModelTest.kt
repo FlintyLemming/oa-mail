@@ -16,6 +16,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.resetMain
@@ -72,12 +73,15 @@ import moe.flinty.oamail.state.SettingsRepository
 import moe.flinty.oamail.state.SettingsSnapshot
 import moe.flinty.oamail.state.ThemeMode
 import moe.flinty.oamail.state.UndoReadToken
+import moe.flinty.oamail.ui.mail.MailListTopPrepend
+import moe.flinty.oamail.ui.mail.MailListUiState
 import moe.flinty.oamail.ui.mail.MailListViewModel
 import moe.flinty.oamail.ui.mail.MailSearchViewModel
 import moe.flinty.oamail.ui.mail.MailSyncStatus
 import moe.flinty.oamail.ui.mail.QuickSearchFallbackReason
 import moe.flinty.oamail.ui.mail.SearchForm
 import moe.flinty.oamail.ui.mail.SyncTriggerSource
+import moe.flinty.oamail.ui.mail.detectPrependedMailIds
 import moe.flinty.oamail.ui.mail.isEligibleForNetworkAutoRetry
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -1095,6 +1099,239 @@ class MailListViewModelTest {
         assertEquals(preloadedAppearance, lateVm.appearance.value)
     }
 
+    @Test
+    fun detectPrependedMailIdsSeparatesPrependsFromEmptyPaginationDeletionsAndMiddleMerges() {
+        val old1 = mail("old-1", sentSeconds = 300)
+        val old2 = mail("old-2", sentSeconds = 200)
+        val old3 = mail("old-3", sentSeconds = 100)
+        val new1 = mail("new-1", sentSeconds = 500)
+        val new2 = mail("new-2", sentSeconds = 400)
+        val mid = mail("mid-1", sentSeconds = 250)
+        val older = mail("older-1", sentSeconds = 50)
+
+        assertEquals(emptyList<String>(), detectPrependedMailIds(emptyList(), listOf(new1, old1)))
+        assertEquals(emptyList<String>(), detectPrependedMailIds(listOf(old1, old2), emptyList()))
+        assertEquals(
+            listOf("new-1", "new-2"),
+            detectPrependedMailIds(listOf(old1, old2), listOf(new1, new2, old1, old2)),
+        )
+        // Top deletion + prepend still detects only the newly prepended prefix.
+        assertEquals(
+            listOf("new-1", "new-2"),
+            detectPrependedMailIds(listOf(old1, old2, old3), listOf(new1, new2, old2, old3)),
+        )
+        // Disjoint >50 replacement returns the entire updated prefix.
+        assertEquals(
+            listOf("new-1", "new-2"),
+            detectPrependedMailIds(listOf(old1, old2), listOf(new1, new2)),
+        )
+        // Unchanged refresh, deletion-only, bottom pagination, and mid-list merges return empty.
+        assertEquals(emptyList<String>(), detectPrependedMailIds(listOf(old1, old2), listOf(old1, old2)))
+        assertEquals(emptyList<String>(), detectPrependedMailIds(listOf(old1, old2, old3), listOf(old2, old3)))
+        assertEquals(emptyList<String>(), detectPrependedMailIds(listOf(old1, old2), listOf(old1, old2, older)))
+        assertEquals(emptyList<String>(), detectPrependedMailIds(listOf(old1, old2), listOf(old1, mid, old2)))
+        // Prepend combined with mid-list merge captures only the top prefix before old-1.
+        assertEquals(
+            listOf("new-1"),
+            detectPrependedMailIds(listOf(old1, old2), listOf(new1, old1, mid, old2)),
+        )
+    }
+
+    @Test
+    fun coldStartPrewarmAndFallbackSyncEmitTopPrependAtomicallyWithSyncedStatus() = runTest(testDispatcher) {
+        val prewarmGate = CompletableDeferred<Unit>()
+        val cached = listOf(mail("old-1", sentSeconds = 200), mail("old-2", sentSeconds = 100))
+        val remote = listOf(
+            mail("new-1", sentSeconds = 400),
+            mail("new-2", sentSeconds = 300),
+            mail("old-1", sentSeconds = 200),
+            mail("old-2", sentSeconds = 100),
+        )
+        val persistedSyncAt = 1_700_000_005_000L
+        var nowMillis = 1_700_000_100_000L
+
+        // 1) Prewarmed cold start path.
+        val prewarmRepo = FakeUnitMailRepository(
+            cachedItems = cached,
+            onlineItems = remote,
+            persistedLastSyncedAtMillis = persistedSyncAt,
+            refreshGate = prewarmGate,
+            preloadedInitialPage = PreloadedCachedPage(
+                query = ListQuery(),
+                window = MailWindow(cached, emptySet(), endReached = false, orderingComplete = true),
+                lastSyncedAtMillis = persistedSyncAt,
+            ),
+        )
+        val prewarmVm = createMailListVm(mailRepository = prewarmRepo, clockMillis = { nowMillis })
+        val prewarmEmissions = mutableListOf<MailListUiState>()
+        val prewarmCollectJob = launch { prewarmVm.state.collect { prewarmEmissions += it } }
+        runCurrent()
+
+        assertNull(prewarmVm.state.value.topPrepend)
+        prewarmEmissions.clear()
+        prewarmGate.complete(Unit)
+        runCurrent()
+
+        assertTrue(
+            "Refresh must not emit an intermediate state with new items while still Syncing",
+            prewarmEmissions.none { it.items.firstOrNull()?.key?.id == "new-1" && it.syncStatus is MailSyncStatus.Syncing },
+        )
+        assertEquals(
+            MailListTopPrepend(
+                revision = 1L,
+                prependedIds = listOf("new-1", "new-2"),
+                previousFirstItemId = "old-1",
+                previousFirstItemNewIndex = 2,
+                triggerSource = SyncTriggerSource.AUTO,
+            ),
+            prewarmVm.state.value.topPrepend,
+        )
+        assertEquals(MailSyncStatus.Synced(nowMillis, recent = true), prewarmVm.state.value.syncStatus)
+
+        // Subsequent manual refresh with another prepend emits atomically with revision = 2 and MANUAL source.
+        prewarmRepo.refreshGate = null
+        prewarmRepo.onlineItems = listOf(mail("new-0", sentSeconds = 500)) + remote
+        nowMillis += 10_000L
+        prewarmEmissions.clear()
+        prewarmVm.refresh()
+        runCurrent()
+
+        assertTrue(
+            "Manual refresh must not emit new items before clearing loading and setting Synced",
+            prewarmEmissions.none { it.items.firstOrNull()?.key?.id == "new-0" && (it.loading || it.syncStatus is MailSyncStatus.Syncing) },
+        )
+        assertEquals(
+            MailListTopPrepend(
+                revision = 2L,
+                prependedIds = listOf("new-0"),
+                previousFirstItemId = "new-1",
+                previousFirstItemNewIndex = 1,
+                triggerSource = SyncTriggerSource.MANUAL,
+            ),
+            prewarmVm.state.value.topPrepend,
+        )
+
+        // Unchanged refresh preserves the existing topPrepend revision without bumping it.
+        val beforeUnchanged = prewarmVm.state.value.topPrepend
+        prewarmVm.refresh()
+        runCurrent()
+        assertEquals(beforeUnchanged, prewarmVm.state.value.topPrepend)
+        prewarmCollectJob.cancel()
+
+        // 2) Non-prewarm fallback cold-start path.
+        val fallbackGate = CompletableDeferred<Unit>()
+        val fallbackRepo = FakeUnitMailRepository(
+            cachedItems = cached,
+            onlineItems = remote,
+            persistedLastSyncedAtMillis = persistedSyncAt,
+            refreshGate = fallbackGate,
+        )
+        val fallbackVm = createMailListVm(mailRepository = fallbackRepo, clockMillis = { nowMillis })
+        val fallbackEmissions = mutableListOf<MailListUiState>()
+        val fallbackCollectJob = launch { fallbackVm.state.collect { fallbackEmissions += it } }
+        runCurrent()
+
+        assertEquals(listOf("old-1", "old-2"), fallbackVm.state.value.items.map { it.key.id })
+        assertNull(fallbackVm.state.value.topPrepend)
+        fallbackEmissions.clear()
+        fallbackGate.complete(Unit)
+        runCurrent()
+
+        assertTrue(
+            "Fallback cold-start sync must update items and syncStatus atomically",
+            fallbackEmissions.none { it.items.firstOrNull()?.key?.id == "new-1" && it.syncStatus is MailSyncStatus.Syncing },
+        )
+        assertEquals(
+            MailListTopPrepend(
+                revision = 1L,
+                prependedIds = listOf("new-1", "new-2"),
+                previousFirstItemId = "old-1",
+                previousFirstItemNewIndex = 2,
+                triggerSource = SyncTriggerSource.AUTO,
+            ),
+            fallbackVm.state.value.topPrepend,
+        )
+        fallbackCollectJob.cancel()
+    }
+
+    @Test
+    fun emptyCacheLoadNextSetQueryAndRetryFailedHandleTopPrependCorrectly() = runTest(testDispatcher) {
+        val gate = CompletableDeferred<Unit>()
+        val repo = FakeUnitMailRepository(
+            cachedItems = emptyList(),
+            onlineItems = listOf(mail("m-2", sentSeconds = 200), mail("m-3", sentSeconds = 100)),
+            failedSources = setOf("src-2"),
+            endReached = false,
+            refreshGate = gate,
+        )
+        val vm = createMailListVm(mailRepository = repo)
+        val emissions = mutableListOf<MailListUiState>()
+        val collectJob = launch { vm.state.collect { emissions += it } }
+        runCurrent()
+
+        // Empty-cache first connect must NOT emit a topPrepend.
+        gate.complete(Unit)
+        runCurrent()
+        assertEquals(listOf("m-2", "m-3"), vm.state.value.items.map { it.key.id })
+        assertNull("First connect from empty cache must never set topPrepend", vm.state.value.topPrepend)
+
+        // Online loadNext appending at bottom must NOT set topPrepend.
+        repo.loadNextAppendedItems = listOf(mail("m-4", sentSeconds = 50))
+        vm.loadNext()
+        runCurrent()
+        assertEquals(listOf("m-2", "m-3", "m-4"), vm.state.value.items.map { it.key.id })
+        assertNull("Bottom pagination must never set topPrepend", vm.state.value.topPrepend)
+
+        // retryFailedSources() prepending newer top mail updates atomically with topPrepend.
+        repo.failedSources = emptySet()
+        repo.onlineItems = listOf(
+            mail("m-1", sentSeconds = 300),
+            mail("m-2", sentSeconds = 200),
+            mail("m-3", sentSeconds = 100),
+            mail("m-4", sentSeconds = 50),
+        )
+        emissions.clear()
+        vm.retryFailedSources()
+        runCurrent()
+
+        assertTrue(
+            "retryFailedSources must update items and syncStatus atomically",
+            emissions.none { it.items.firstOrNull()?.key?.id == "m-1" && it.syncStatus is MailSyncStatus.Syncing },
+        )
+        assertEquals(
+            MailListTopPrepend(
+                revision = 1L,
+                prependedIds = listOf("m-1"),
+                previousFirstItemId = "m-2",
+                previousFirstItemNewIndex = 1,
+                triggerSource = SyncTriggerSource.MANUAL,
+            ),
+            vm.state.value.topPrepend,
+        )
+        assertTrue(vm.state.value.syncStatus is MailSyncStatus.Synced)
+
+        // setQuery() must clear topPrepend and must not emit one for initial filtered load.
+        repo.refreshGate = null
+        repo.cachedItems = emptyList()
+        repo.onlineItems = listOf(mail("filtered-1", sourceId = "src-9", sentSeconds = 200))
+        vm.setQuery(ListQuery(sourceIds = setOf("src-9")))
+        runCurrent()
+        assertNull("Filter switch must clear topPrepend", vm.state.value.topPrepend)
+        assertEquals(listOf("filtered-1"), vm.state.value.items.map { it.key.id })
+
+        // Prepending on the filtered query bumps monotonic revision to 2.
+        repo.onlineItems = listOf(
+            mail("filtered-0", sourceId = "src-9", sentSeconds = 300),
+            mail("filtered-1", sourceId = "src-9", sentSeconds = 200),
+        )
+        vm.refresh()
+        runCurrent()
+        assertEquals(2L, vm.state.value.topPrepend?.revision)
+        assertEquals(listOf("filtered-0"), vm.state.value.topPrepend?.prependedIds)
+        assertEquals(1, vm.state.value.topPrepend?.previousFirstItemNewIndex)
+        collectJob.cancel()
+    }
+
     private fun createAppVm(dependencies: AppDependencies): AppViewModel {
         val factory = object : ViewModelProvider.Factory {
             @Suppress("UNCHECKED_CAST")
@@ -1113,6 +1350,7 @@ class MailListViewModelTest {
         var endReached: Boolean = true,
         var refreshGate: CompletableDeferred<Unit>? = null,
         var preloadedInitialPage: PreloadedCachedPage? = null,
+        var loadNextAppendedItems: List<MailSummary> = emptyList(),
     ) : MailRepository {
         val refreshCalls = AtomicInteger()
         val retryFailedCalls = AtomicInteger()
@@ -1134,6 +1372,19 @@ class MailListViewModelTest {
         override suspend fun loadNext() {
             loadNextCalls.incrementAndGet()
             loadNextFailure?.let { throw AppFailureException(it) }
+            if (loadNextAppendedItems.isNotEmpty()) {
+                val query = activeQuery
+                val flow = flows.getOrPut(query) {
+                    MutableStateFlow(MailWindow(emptyList(), emptySet(), endReached = false, orderingComplete = true))
+                }
+                val current = flow.value
+                val appended = loadNextAppendedItems
+                loadNextAppendedItems = emptyList()
+                flow.value = current.copy(
+                    items = current.items + appended,
+                    endReached = true,
+                )
+            }
         }
 
         override suspend fun refresh() {
