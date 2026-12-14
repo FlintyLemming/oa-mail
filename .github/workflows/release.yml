@@ -20,7 +20,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
@@ -125,13 +125,10 @@ jobs:
           echo "All 4 required release signing secrets are present."
 
       - name: Set up JDK 21
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: '21'
-
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
 
       - name: Install Android SDK packages (API 37.2 and Build-Tools 36.0.0)
         shell: bash
@@ -144,8 +141,15 @@ jobs:
 
           SDKMANAGER="${SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager"
           if [ ! -x "$SDKMANAGER" ]; then
-            SDKMANAGER="$(command -v sdkmanager)"
+            SDKMANAGER="$(command -v sdkmanager || true)"
           fi
+          if [ -z "$SDKMANAGER" ] || [ ! -x "$SDKMANAGER" ]; then
+            echo "::error::Could not locate executable sdkmanager under ${SDK_ROOT}/cmdline-tools/latest/bin or PATH."
+            exit 1
+          fi
+
+          echo "Using sdkmanager: ${SDKMANAGER}"
+          "$SDKMANAGER" --version
 
           # Upgrade cmdline-tools first so minor API levels (platforms;android-37.2) resolve cleanly.
           set +o pipefail
@@ -159,6 +163,8 @@ jobs:
           if [ -x "${SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager" ]; then
             SDKMANAGER="${SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager"
           fi
+          echo "Active sdkmanager after upgrade check: ${SDKMANAGER}"
+          "$SDKMANAGER" --version
 
           # Accept SDK licenses and install compileSdk 37.2 + AGP 9.2.1 default build-tools 36.0.0.
           set +o pipefail
@@ -177,8 +183,13 @@ jobs:
             printf 'ANDROID_SDK_ROOT=%s\n' "$SDK_ROOT"
           } >> "$GITHUB_ENV"
 
+          {
+            printf '%s\n' "${SDK_ROOT}/cmdline-tools/latest/bin"
+            printf '%s\n' "${SDK_ROOT}/platform-tools"
+          } >> "$GITHUB_PATH"
+
       - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@v4
+        uses: gradle/actions/setup-gradle@v6
 
       - name: Run unit tests
         run: ./gradlew testDebugUnitTest --stacktrace
@@ -273,7 +284,7 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
       - name: Upload R8 ProGuard mapping
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: proguard-mapping-${{ steps.version.outputs.tag }}
           path: app/build/outputs/mapping/release/mapping.txt
