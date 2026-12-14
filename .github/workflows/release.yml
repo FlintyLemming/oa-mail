@@ -252,11 +252,11 @@ jobs:
           printf '%s\n' "$VERIFY_OUTPUT"
 
           CERT_SHA256="$(printf '%s\n' "$VERIFY_OUTPUT" \
-            | awk -F': ' '/^Signer #1 certificate SHA-256 digest: / { print $2; exit }' \
-            | tr -d '\r' \
+            | awk -F': ' '/^(Signer #1 |V[1-4](\.[0-9]+)? Signer: )certificate SHA-256 digest: / { print $NF; exit }' \
+            | tr -d '\r[:space:]' \
             | tr '[:upper:]' '[:lower:]')"
           if [[ ! "$CERT_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
-            echo "::error::Failed to parse Signer #1 certificate SHA-256 digest from apksigner output."
+            echo "::error::Failed to parse signer certificate SHA-256 digest from apksigner output."
             exit 1
           fi
 
