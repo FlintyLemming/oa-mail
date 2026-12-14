@@ -114,9 +114,73 @@ Mock 相关代码不会打包进 Release 版本。
 # 运行单元测试
 ./gradlew testDebugUnitTest
 
-# 构建签名 Release APK（需先配置 keystore.properties）
+# 构建签名 Release APK（需配置 keystore.properties 或 ANDROID_KEYSTORE_* 环境变量）
 ./gradlew assembleRelease
 ```
 
 ### Release 签名配置
-将仓库根目录下的 `keystore.properties.example` 复制为 `keystore.properties`，并指向仓库目录外的本地签名密钥库文件。`keystore.properties` 已被 `.gitignore` 忽略，不会被提交。
+Release 签名支持以下两种模式（本地配置文件优先于环境变量）：
+
+- **本地构建**：将仓库根目录下的 `keystore.properties.example` 复制为 `keystore.properties`，并将 `storeFile` 指向仓库目录外的本地签名密钥库文件。`keystore.properties` 已被 `.gitignore` 忽略，不会被提交。
+- **CI / 无头构建**：当不存在 `keystore.properties` 时，可通过环境变量提供 `ANDROID_KEYSTORE_PATH`、`ANDROID_KEYSTORE_PASSWORD`、`ANDROID_KEY_ALIAS` 与 `ANDROID_KEY_PASSWORD`。
+
+---
+
+## 正式发布与 CI
+
+### 版本号管理
+仓库根目录下的 [`version.properties`](version.properties) 是应用版本号的唯一事实来源，统一定义 `VERSION_NAME`（严格 SemVer，如 `0.1.0` 或 `0.2.0-rc.1`）与 `VERSION_CODE`（正整数）。`app/build.gradle.kts` 与单元测试 `AppIdentityTest` 均直接读取并校验该文件。
+
+### Tag 触发的 GitHub Actions 自动发布
+推送符合 `v[0-9]*` 规则的 SemVer 标签（如 `v0.1.0`、`v0.2.0`、`v0.2.0-rc.1`）后，会自动触发 [`.github/workflows/release.yml`](.github/workflows/release.yml)：
+
+1. 校验标签是否符合严格 SemVer 规范，并核对 `version.properties` 中的 `v${VERSION_NAME}` 与推送标签完全一致。
+2. 在下载 Android SDK（`platforms;android-37.2`、`build-tools;36.0.0`）前优先检查必需的签名 Secrets 是否齐全。
+3. 执行 `./gradlew testDebugUnitTest` 单元测试，并通过 `./gradlew assembleRelease` 构建签名 Release APK。
+4. 使用 `apksigner` 校验 APK 签名，生成 `oa-mail-<tag>.apk` 与 `oa-mail-<tag>.apk.sha256`，并将 R8 ProGuard `mapping.txt` 上传为 Workflow Artifact 留存。
+5. 自动创建或更新 GitHub Release（含 `-` 的标签自动标记为 Pre-release），附带按提交类型分组的更新说明、校验和以及签名证书 SHA-256 指纹。
+
+#### 必需的 GitHub Repository Secrets
+请在仓库 **Settings → Secrets and variables → Actions** 中配置以下 4 个 Secrets（发布 GitHub Release 直接使用内置 `GITHUB_TOKEN` 与 `contents: write` 权限，无需额外 PAT）：
+
+| Secret 名称 | 说明 |
+| :--- | :--- |
+| `ANDROID_KEYSTORE_BASE64` | Release 密钥库文件的 Base64 编码内容 |
+| `ANDROID_KEYSTORE_PASSWORD` | 密钥库密码 |
+| `ANDROID_KEY_ALIAS` | 签名密钥别名 |
+| `ANDROID_KEY_PASSWORD` | 签名密钥密码 |
+
+在 Windows PowerShell 中可将密钥库的 Base64 编码直接复制到剪贴板，避免在终端回显敏感内容：
+
+```powershell
+[Convert]::ToBase64String([IO.File]::ReadAllBytes("C:\path\to\oamail-release.jks")) | Set-Clipboard
+```
+
+### 执行正式发版
+
+#### 使用 Windows 发版辅助脚本（`scripts/release.ps1`）
+[`scripts/release.ps1`](scripts/release.ps1) 会自动检查工作区是否干净、本地及远端是否已存在同名标签，在版本升级时更新 `version.properties`（升级 `VERSION_NAME` 时自动递增 `VERSION_CODE`；为当前版本打首个标签时默认保持 `VERSION_CODE` 不变），运行 `.\gradlew.bat testDebugUnitTest`，提交 `chore(release): v<Version>`（如有变更）并创建附注标签：
+
+```powershell
+# 预检并预览发版步骤，不修改任何文件或 Git 状态
+.\scripts\release.ps1 -Version 0.2.0 -DryRun
+
+# 在本地完成版本号更新、测试、提交并创建附注标签（默认不自动推送）
+.\scripts\release.ps1 -Version 0.2.0
+
+# 可选参数：-VersionCode <整数>、-SkipTests，或显式传入 -Push 立即推送
+.\scripts\release.ps1 -Version 0.2.0 -Push
+```
+
+#### 手动 Git 发版步骤
+```bash
+# 1. 如需升级版本，更新 version.properties 中的 VERSION_NAME 与 VERSION_CODE
+# 2. 运行单元测试
+./gradlew testDebugUnitTest
+# 3. 提交 version.properties（如有变更）并创建附注标签
+git add version.properties
+git commit -m "chore(release): v0.2.0"
+git tag -a v0.2.0 -m "Release v0.2.0"
+# 4. 推送分支与标签，触发 GitHub Actions 自动构建并发布
+git push origin main v0.2.0
+```

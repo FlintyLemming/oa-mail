@@ -1,0 +1,423 @@
+name: Release APK
+
+on:
+  push:
+    tags:
+      - 'v[0-9]*'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Build & Publish Signed Release APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Validate tag and version.properties
+        id: version
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          TAG="${GITHUB_REF_NAME:-}"
+          TAG_REGEX='^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
+          if [[ ! "$TAG" =~ $TAG_REGEX ]]; then
+            echo "::error::Tag '${TAG}' does not match strict SemVer format vX.Y.Z or vX.Y.Z-prerelease."
+            exit 1
+          fi
+
+          if [ ! -f version.properties ]; then
+            echo "::error::Missing repository-root version.properties."
+            exit 1
+          fi
+
+          VERSION_NAME=""
+          VERSION_CODE=""
+          while IFS= read -r raw_line || [ -n "$raw_line" ]; do
+            line="${raw_line%$'\r'}"
+            line="${line#"${line%%[![:space:]]*}"}"
+            case "$line" in
+              ""|\#*|\!*) continue ;;
+            esac
+            if [[ "$line" != *=* ]]; then
+              continue
+            fi
+            key="${line%%=*}"
+            val="${line#*=}"
+            key="${key%"${key##*[![:space:]]}"}"
+            val="${val#"${val%%[![:space:]]*}"}"
+            val="${val%"${val##*[![:space:]]}"}"
+            case "$key" in
+              VERSION_NAME) VERSION_NAME="$val" ;;
+              VERSION_CODE) VERSION_CODE="$val" ;;
+            esac
+          done < <(sed '1s/^\xef\xbb\xbf//' version.properties)
+
+          if [ -z "$VERSION_NAME" ] || [ -z "$VERSION_CODE" ]; then
+            echo "::error::version.properties must define non-empty VERSION_NAME and VERSION_CODE."
+            exit 1
+          fi
+
+          EXPECTED_TAG="v${VERSION_NAME}"
+          if [ "$EXPECTED_TAG" != "$TAG" ]; then
+            echo "::error::Tag mismatch: pushed tag is '${TAG}', but version.properties has VERSION_NAME='${VERSION_NAME}' (expected tag '${EXPECTED_TAG}')."
+            exit 1
+          fi
+
+          if [[ ! "$VERSION_CODE" =~ ^[1-9][0-9]*$ ]] || [ "$VERSION_CODE" -gt 2147483647 ]; then
+            echo "::error::Invalid VERSION_CODE '${VERSION_CODE}' in version.properties. Expected a positive 32-bit integer."
+            exit 1
+          fi
+
+          if [[ "$TAG" == *-* ]]; then
+            IS_PRERELEASE="true"
+          else
+            IS_PRERELEASE="false"
+          fi
+
+          {
+            printf 'tag=%s\n' "$TAG"
+            printf 'version_name=%s\n' "$VERSION_NAME"
+            printf 'version_code=%s\n' "$VERSION_CODE"
+            printf 'is_prerelease=%s\n' "$IS_PRERELEASE"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "Validated tag ${TAG} (VERSION_NAME=${VERSION_NAME}, VERSION_CODE=${VERSION_CODE}, prerelease=${IS_PRERELEASE})."
+
+      - name: Validate release signing secrets
+        shell: bash
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+
+          missing=()
+          for secret_name in \
+            ANDROID_KEYSTORE_BASE64 \
+            ANDROID_KEYSTORE_PASSWORD \
+            ANDROID_KEY_ALIAS \
+            ANDROID_KEY_PASSWORD; do
+            value="${!secret_name:-}"
+            if [ -z "$value" ] || [ -z "${value//[[:space:]]/}" ]; then
+              missing+=("$secret_name")
+            fi
+          done
+
+          if [ "${#missing[@]}" -gt 0 ]; then
+            echo "::error::Missing or blank required GitHub repository secret(s): ${missing[*]}"
+            exit 1
+          fi
+
+          echo "All 4 required release signing secrets are present."
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK packages (API 37.2 and Build-Tools 36.0.0)
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          export ANDROID_HOME="$SDK_ROOT"
+          export ANDROID_SDK_ROOT="$SDK_ROOT"
+
+          SDKMANAGER="${SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$SDKMANAGER" ]; then
+            SDKMANAGER="$(command -v sdkmanager)"
+          fi
+
+          # Upgrade cmdline-tools first so minor API levels (platforms;android-37.2) resolve cleanly.
+          set +o pipefail
+          yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --install "cmdline-tools;latest"
+          set -o pipefail
+
+          if [ -d "${SDK_ROOT}/cmdline-tools/latest-2" ]; then
+            rm -rf "${SDK_ROOT}/cmdline-tools/latest"
+            mv "${SDK_ROOT}/cmdline-tools/latest-2" "${SDK_ROOT}/cmdline-tools/latest"
+          fi
+          if [ -x "${SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager" ]; then
+            SDKMANAGER="${SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager"
+          fi
+
+          # Accept SDK licenses and install compileSdk 37.2 + AGP 9.2.1 default build-tools 36.0.0.
+          set +o pipefail
+          yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null
+          yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" \
+            "platforms;android-37.2" \
+            "build-tools;36.0.0" \
+            "platform-tools"
+          set -o pipefail
+
+          test -f "${SDK_ROOT}/platforms/android-37.2/android.jar"
+          test -x "${SDK_ROOT}/build-tools/36.0.0/apksigner"
+
+          {
+            printf 'ANDROID_HOME=%s\n' "$SDK_ROOT"
+            printf 'ANDROID_SDK_ROOT=%s\n' "$SDK_ROOT"
+          } >> "$GITHUB_ENV"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Run unit tests
+        run: ./gradlew testDebugUnitTest --stacktrace
+
+      - name: Decode and verify release keystore
+        shell: bash
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+        run: |
+          set -euo pipefail
+
+          KEYSTORE_PATH="${RUNNER_TEMP}/oamail-release.jks"
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 --decode > "$KEYSTORE_PATH"
+          chmod 600 "$KEYSTORE_PATH"
+
+          if [ ! -s "$KEYSTORE_PATH" ]; then
+            echo "::error::Decoded release keystore is empty."
+            exit 1
+          fi
+
+          keytool -list \
+            -keystore "$KEYSTORE_PATH" \
+            -alias "$ANDROID_KEY_ALIAS" \
+            -storepass:env ANDROID_KEYSTORE_PASSWORD >/dev/null
+
+          echo "Release keystore decoded and key alias verified."
+
+      - name: Build signed release APK
+        env:
+          ANDROID_KEYSTORE_PATH: ${{ runner.temp }}/oamail-release.jks
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: ./gradlew assembleRelease --stacktrace
+
+      - name: Verify APK signature and prepare release assets
+        id: artifact
+        shell: bash
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          set -euo pipefail
+
+          APK_SOURCE="app/build/outputs/apk/release/app-release.apk"
+          if [ ! -f "$APK_SOURCE" ]; then
+            echo "::error::Expected release APK not found at ${APK_SOURCE}."
+            exit 1
+          fi
+
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          APKSIGNER="$(find "${SDK_ROOT}/build-tools" -maxdepth 2 -type f -name apksigner | sort -V | tail -n 1)"
+          if [ -z "$APKSIGNER" ] || [ ! -x "$APKSIGNER" ]; then
+            echo "::error::Could not locate apksigner under ${SDK_ROOT}/build-tools."
+            exit 1
+          fi
+
+          VERIFY_OUTPUT="$("$APKSIGNER" verify --verbose --print-certs "$APK_SOURCE")"
+          printf '%s\n' "$VERIFY_OUTPUT"
+
+          CERT_SHA256="$(printf '%s\n' "$VERIFY_OUTPUT" \
+            | awk -F': ' '/^Signer #1 certificate SHA-256 digest: / { print $2; exit }' \
+            | tr -d '\r' \
+            | tr '[:upper:]' '[:lower:]')"
+          if [[ ! "$CERT_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::Failed to parse Signer #1 certificate SHA-256 digest from apksigner output."
+            exit 1
+          fi
+
+          APK_NAME="oa-mail-${TAG}.apk"
+          SHA_NAME="${APK_NAME}.sha256"
+          mkdir -p dist
+          cp "$APK_SOURCE" "dist/${APK_NAME}"
+          (
+            cd dist
+            sha256sum "$APK_NAME" > "$SHA_NAME"
+            sha256sum -c "$SHA_NAME"
+          )
+
+          APK_SHA256="$(awk '{ print $1 }' "dist/${SHA_NAME}")"
+          if [[ ! "$APK_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::Failed to parse SHA-256 checksum for ${APK_NAME}."
+            exit 1
+          fi
+
+          {
+            printf 'apk_name=%s\n' "$APK_NAME"
+            printf 'sha_name=%s\n' "$SHA_NAME"
+            printf 'apk_sha256=%s\n' "$APK_SHA256"
+            printf 'cert_sha256=%s\n' "$CERT_SHA256"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Upload R8 ProGuard mapping
+        uses: actions/upload-artifact@v4
+        with:
+          name: proguard-mapping-${{ steps.version.outputs.tag }}
+          path: app/build/outputs/mapping/release/mapping.txt
+          if-no-files-found: ignore
+          retention-days: 90
+
+      - name: Clean up temporary keystore
+        if: always()
+        shell: bash
+        run: rm -f "${RUNNER_TEMP}/oamail-release.jks"
+
+      - name: Generate release notes and publish GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.version.outputs.tag }}
+          VERSION_NAME: ${{ steps.version.outputs.version_name }}
+          VERSION_CODE: ${{ steps.version.outputs.version_code }}
+          IS_PRERELEASE: ${{ steps.version.outputs.is_prerelease }}
+          APK_NAME: ${{ steps.artifact.outputs.apk_name }}
+          SHA_NAME: ${{ steps.artifact.outputs.sha_name }}
+          APK_SHA256: ${{ steps.artifact.outputs.apk_sha256 }}
+          CERT_SHA256: ${{ steps.artifact.outputs.cert_sha256 }}
+        run: |
+          set -euo pipefail
+
+          PREV_TAG="$(git describe --tags --abbrev=0 --match 'v[0-9]*' "${TAG}^" 2>/dev/null || true)"
+          if [ -n "$PREV_TAG" ]; then
+            LOG_RANGE="${PREV_TAG}..${TAG}"
+          else
+            LOG_RANGE="${TAG}"
+          fi
+
+          features=()
+          fixes=()
+          perf=()
+          other=()
+
+          RELEASE_COMMIT_RE='^chore\(release\):'
+          FEAT_RE='^feat(\([^)]+\))?!?:[[:space:]]*'
+          FIX_RE='^fix(\([^)]+\))?!?:[[:space:]]*'
+          PERF_RE='^perf(\([^)]+\))?!?:[[:space:]]*'
+
+          while IFS=$'\t' read -r short_sha subject; do
+            [ -z "$short_sha" ] && continue
+            if [[ "$subject" =~ $RELEASE_COMMIT_RE ]]; then
+              continue
+            fi
+            entry="- ${subject} (\`${short_sha}\`)"
+            if [[ "$subject" =~ $FEAT_RE ]]; then
+              features+=("$entry")
+            elif [[ "$subject" =~ $FIX_RE ]]; then
+              fixes+=("$entry")
+            elif [[ "$subject" =~ $PERF_RE ]]; then
+              perf+=("$entry")
+            else
+              other+=("$entry")
+            fi
+          done < <(git log --no-merges --format='%h%x09%s' "$LOG_RANGE")
+
+          NOTES_FILE="${RUNNER_TEMP}/release-notes-${TAG}.md"
+          {
+            printf '## What'\''s Changed\n\n'
+
+            if [ "${#features[@]}" -gt 0 ]; then
+              printf '### Features\n'
+              printf '%s\n' "${features[@]}"
+              printf '\n'
+            fi
+
+            if [ "${#fixes[@]}" -gt 0 ]; then
+              printf '### Fixes\n'
+              printf '%s\n' "${fixes[@]}"
+              printf '\n'
+            fi
+
+            if [ "${#perf[@]}" -gt 0 ]; then
+              printf '### Performance\n'
+              printf '%s\n' "${perf[@]}"
+              printf '\n'
+            fi
+
+            if [ "${#other[@]}" -gt 0 ]; then
+              printf '### Other Changes\n'
+              printf '%s\n' "${other[@]}"
+              printf '\n'
+            fi
+
+            if [ "${#features[@]}" -eq 0 ] && [ "${#fixes[@]}" -eq 0 ] && [ "${#perf[@]}" -eq 0 ] && [ "${#other[@]}" -eq 0 ]; then
+              printf -- '- Maintenance release.\n\n'
+            fi
+
+            if [ -n "$PREV_TAG" ]; then
+              printf '**Full Changelog**: https://github.com/%s/compare/%s...%s\n\n' \
+                "$GITHUB_REPOSITORY" "$PREV_TAG" "$TAG"
+            fi
+
+            cat <<EOF
+          ## Artifact & Verification
+
+          | Field | Value |
+          | :--- | :--- |
+          | Version Name | \`${VERSION_NAME}\` |
+          | Version Code | \`${VERSION_CODE}\` |
+          | APK | \`${APK_NAME}\` |
+          | APK SHA-256 | \`${APK_SHA256}\` |
+          | Signing Certificate SHA-256 | \`${CERT_SHA256}\` |
+
+          Verify the downloaded APK checksum:
+
+          \`\`\`bash
+          sha256sum -c ${SHA_NAME}
+          \`\`\`
+          EOF
+          } > "$NOTES_FILE"
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "GitHub Release ${TAG} already exists; updating assets and release notes..."
+            gh release upload "$TAG" \
+              "dist/${APK_NAME}" \
+              "dist/${SHA_NAME}" \
+              --clobber
+            if [ "$IS_PRERELEASE" = "true" ]; then
+              gh release edit "$TAG" \
+                --title "OA Mail ${TAG}" \
+                --notes-file "$NOTES_FILE" \
+                --prerelease
+            else
+              gh release edit "$TAG" \
+                --title "OA Mail ${TAG}" \
+                --notes-file "$NOTES_FILE" \
+                --prerelease=false
+            fi
+          else
+            CREATE_ARGS=(
+              "$TAG"
+              "dist/${APK_NAME}"
+              "dist/${SHA_NAME}"
+              --verify-tag
+              --title "OA Mail ${TAG}"
+              --notes-file "$NOTES_FILE"
+            )
+            if [ "$IS_PRERELEASE" = "true" ]; then
+              CREATE_ARGS+=(--prerelease)
+            fi
+            gh release create "${CREATE_ARGS[@]}"
+          fi

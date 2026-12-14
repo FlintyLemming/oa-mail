@@ -114,9 +114,73 @@ Mock code is excluded from release builds.
 # Run unit tests
 ./gradlew testDebugUnitTest
 
-# Build signed release APK (requires keystore.properties)
+# Build signed release APK (requires keystore.properties or ANDROID_KEYSTORE_* env vars)
 ./gradlew assembleRelease
 ```
 
 ### Release Signing
-Copy `keystore.properties.example` to `keystore.properties` at the repository root and point it to your local release keystore outside the repository. `keystore.properties` is ignored by Git.
+Release signing supports two modes (local file takes precedence over environment variables):
+
+- **Local builds**: Copy `keystore.properties.example` to `keystore.properties` at the repository root and point `storeFile` to a release keystore outside the repository. `keystore.properties` is ignored by Git.
+- **CI / headless builds**: When `keystore.properties` is absent, set `ANDROID_KEYSTORE_PATH`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, and `ANDROID_KEY_PASSWORD` in the environment.
+
+---
+
+## Release & CI
+
+### Versioning
+Repository-root [`version.properties`](version.properties) is the single source of truth for both `VERSION_NAME` (strict SemVer, e.g. `0.1.0` or `0.2.0-rc.1`) and `VERSION_CODE` (positive integer). Both `app/build.gradle.kts` and `AppIdentityTest` validate these values directly.
+
+### Tag-Triggered GitHub Actions Release
+Pushing a SemVer tag matching `v[0-9]*` (such as `v0.1.0`, `v0.2.0`, or `v0.2.0-rc.1`) runs [`.github/workflows/release.yml`](.github/workflows/release.yml):
+
+1. Validates strict SemVer tag syntax and verifies `v${VERSION_NAME}` matches the pushed tag in `version.properties`.
+2. Checks that all signing secrets are configured before downloading Android SDK packages (`platforms;android-37.2`, `build-tools;36.0.0`).
+3. Runs `./gradlew testDebugUnitTest` and builds the signed release APK via `./gradlew assembleRelease`.
+4. Verifies the APK signature with `apksigner`, generates `oa-mail-<tag>.apk` + `oa-mail-<tag>.apk.sha256`, and retains the R8 ProGuard `mapping.txt` as a workflow artifact.
+5. Creates or updates the GitHub Release (marking tags containing `-` as prereleases) with grouped commit notes, checksums, and signing certificate SHA-256.
+
+#### Required GitHub Repository Secrets
+Configure these four repository secrets under **Settings → Secrets and variables → Actions** (GitHub Release publishing uses the built-in `GITHUB_TOKEN` with `contents: write`; no PAT is required):
+
+| Secret | Description |
+| :--- | :--- |
+| `ANDROID_KEYSTORE_BASE64` | Base64-encoded contents of your release keystore file |
+| `ANDROID_KEYSTORE_PASSWORD` | Release keystore password |
+| `ANDROID_KEY_ALIAS` | Signing key alias inside the keystore |
+| `ANDROID_KEY_PASSWORD` | Signing key password |
+
+On Windows PowerShell, you can copy the Base64 keystore directly to the clipboard without printing it to the terminal:
+
+```powershell
+[Convert]::ToBase64String([IO.File]::ReadAllBytes("C:\path\to\oamail-release.jks")) | Set-Clipboard
+```
+
+### Cutting a Formal Release
+
+#### Using the Windows Release Helper (`scripts/release.ps1`)
+[`scripts/release.ps1`](scripts/release.ps1) validates a clean Git working tree, checks for existing local/remote tags, updates `version.properties` (auto-incrementing `VERSION_CODE` when bumping `VERSION_NAME`, or keeping `VERSION_CODE` when tagging the current version), runs `.\gradlew.bat testDebugUnitTest`, commits `chore(release): v<Version>` if changed, and creates an annotated tag:
+
+```powershell
+# Preview checks and actions without modifying files or Git state
+.\scripts\release.ps1 -Version 0.2.0 -DryRun
+
+# Prepare release commit and annotated tag locally (does not push)
+.\scripts\release.ps1 -Version 0.2.0
+
+# Optional flags: -VersionCode <int>, -SkipTests, or -Push to push immediately
+.\scripts\release.ps1 -Version 0.2.0 -Push
+```
+
+#### Manual Git Release Steps
+```bash
+# 1. Update VERSION_NAME and VERSION_CODE in version.properties (if bumping)
+# 2. Run unit tests
+./gradlew testDebugUnitTest
+# 3. Commit version.properties (if changed) and create an annotated tag
+git add version.properties
+git commit -m "chore(release): v0.2.0"
+git tag -a v0.2.0 -m "Release v0.2.0"
+# 4. Push branch and tag to trigger the Release APK workflow
+git push origin main v0.2.0
+```
