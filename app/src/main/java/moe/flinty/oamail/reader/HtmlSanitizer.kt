@@ -29,11 +29,13 @@ data class SanitizedHtml(
 class HtmlSanitizer(
     private val maxHtmlBytes: Int = MAX_HTML_BYTES,
     private val maxRawTagOpeners: Int = MAX_RAW_TAG_OPENERS,
+    private val maxOutputNodes: Int = MAX_OUTPUT_NODES,
     private val random: SecureRandom = SecureRandom(),
 ) {
     init {
         require(maxHtmlBytes > 0) { "maxHtmlBytes must be positive" }
         require(maxRawTagOpeners >= 0) { "maxRawTagOpeners must be non-negative" }
+        require(maxOutputNodes >= 0) { "maxOutputNodes must be non-negative" }
     }
 
     fun sanitize(html: String, cidIds: Set<String>): SanitizedHtml {
@@ -83,7 +85,13 @@ class HtmlSanitizer(
                 is TextNode -> {
                     val text = node.wholeText
                     if (text.isNotEmpty()) {
-                        if (++emittedNodes > MAX_OUTPUT_NODES) throw HtmlComplexityLimitException()
+                        // Drop pure indentation whitespace directly inside structural table containers
+                        // where HTML ignores inter-tag whitespace, preventing table-heavy emails from
+                        // inflating DOM node count and serialized output size.
+                        if (text.isBlank() && frame.targetParent.tagName() in TABLE_STRUCTURAL_CONTAINERS) {
+                            continue
+                        }
+                        if (++emittedNodes > maxOutputNodes) throw HtmlComplexityLimitException()
                         frame.targetParent.appendChild(TextNode(text))
                     }
                 }
@@ -105,7 +113,7 @@ class HtmlSanitizer(
                             onBlockedHttp = { blockedHttpImages++ },
                         ) ?: continue
 
-                        if (++emittedNodes > MAX_OUTPUT_NODES) throw HtmlComplexityLimitException()
+                        if (++emittedNodes > maxOutputNodes) throw HtmlComplexityLimitException()
                         val cleanImg = Element(Tag.valueOf("img"), "")
                         cleanImg.attr("src", resolvedSrc)
                         copyBoundedPlainAttr(node, cleanImg, "alt", MAX_TEXT_ATTR_CHARS)
@@ -118,7 +126,7 @@ class HtmlSanitizer(
                     }
 
                     if (tag in ALLOWED_ELEMENTS) {
-                        if (++emittedNodes > MAX_OUTPUT_NODES) throw HtmlComplexityLimitException()
+                        if (++emittedNodes > maxOutputNodes) throw HtmlComplexityLimitException()
                         val cleanEl = Element(Tag.valueOf(tag), "")
                         copyGlobalAllowedAttrs(node, cleanEl)
                         when (tag) {
@@ -329,13 +337,16 @@ class HtmlSanitizer(
 
     companion object {
         const val MAX_HTML_BYTES: Int = 4 * MIB.toInt()
-        const val MAX_RAW_TAG_OPENERS: Int = 20_000
+        const val MAX_RAW_TAG_OPENERS: Int = 100_000
         const val EXPECTED_CSP: String =
             "default-src 'none'; script-src 'none'; connect-src 'none'; img-src 'self'; " +
                 "style-src 'unsafe-inline'; font-src 'none'; media-src 'none'; frame-src 'none'; " +
                 "object-src 'none'; base-uri 'none'; form-action 'none'"
 
-        private const val MAX_OUTPUT_NODES = 25_000
+        internal const val MAX_OUTPUT_NODES = 125_000
+        private val TABLE_STRUCTURAL_CONTAINERS = setOf(
+            "table", "thead", "tbody", "tfoot", "tr", "colgroup",
+        )
         private const val MAX_TEXT_ATTR_CHARS = 512
         private const val MAX_IMAGE_DIMENSION_ATTR = 4_096
         private const val MAX_TABLE_SPAN_ATTR = 100

@@ -140,7 +140,7 @@ plainSearchText 同样受4 MB解码正文上限约束，不引入额外未说明
 
 BodyRepository执行 fetchMime → parse → sanitize → CacheCommitter.commit，所有正文和CID引用同事务READY；plainSearchText完整写入加密索引，为单封正文事务单独预留DB增长/WAL。失败保留旧READY并回收新staging，成功才修正附件UNKNOWN。该流程有独立集成测试验证没有sanitize就不能提交READY。
 
-在jsoup建DOM前先执行4 MB输入字节上限，并以原始`<`字符计数≤20,000作为保守节点上界，超出明确报复杂度超限；避免4MB极短标签产生百万DOM节点。净化输出也限4MB。只允许正文文本、段落、列表、引用、表格、基本字体强调和图片。移除 script / form / iframe / object / embed / svg / math / canvas / video / audio / link / base / meta、所有 on* / srcset / ping / download 属性。`a.href` 只保存 HTTP/HTTPS，图片 src 改成相对路径 `cid/<opaque>` 或 `image/<opaque>`（不以斜线开头，保留base URL中的session前缀），远程原 URL 只在应用 map，data / file / content / intent / javascript URL 全部去除。
+在jsoup建DOM前先执行4 MB输入字节上限，并以原始`<`字符计数≤100,000、净化输出节点≤125,000作为保守节点上界，超出明确报复杂度超限；避免4MB极短标签产生百万DOM节点。净化输出也限4MB。只允许正文文本、段落、列表、引用、表格、基本字体强调和图片。移除 script / form / iframe / object / embed / svg / math / canvas / video / audio / link / base / meta、所有 on* / srcset / ping / download 属性。`a.href` 只保存 HTTP/HTTPS，图片 src 改成相对路径 `cid/<opaque>` 或 `image/<opaque>`（不以斜线开头，保留base URL中的session前缀），远程原 URL 只在应用 map，data / file / content / intent / javascript URL 全部去除。
 
 样式只保留小型可解析白名单：color、background-color 的标准色 / hex、font-weight 数字或 normal/bold、font-style normal/italic、text-align、white-space、border 的有界纯值；禁止反斜线、注释、函数、url、var、@import 与远程字体，删除 style 标签。可牺牲复杂邮件排版换取明确隔离，不能用正则删 `url(` 后保留任意 CSS。
 

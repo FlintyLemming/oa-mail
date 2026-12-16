@@ -1044,19 +1044,19 @@ class BodySecurityIntegrationTest {
             sanitizer.sanitize("x".repeat(bodyCap - shellBytes + 1), emptySet())
         }
 
-        // 5. Raw '<' count (20,000) at boundary-1 / boundary / boundary+1.
+        // 5. Raw '<' count (100,000) at boundary-1 / boundary / boundary+1.
         val tagCap = HtmlSanitizer.MAX_RAW_TAG_OPENERS
-        assertEquals(20_000, tagCap)
-        val tags19999 = "<b></b>".repeat(9_999) + "<"
-        assertEquals(19_999, tags19999.count { it == '<' })
-        assertNotNull(sanitizer.sanitize(tags19999, emptySet()))
-        val tags20000 = "<b></b>".repeat(10_000)
-        assertEquals(20_000, tags20000.count { it == '<' })
-        assertNotNull(sanitizer.sanitize(tags20000, emptySet()))
-        val tags20001 = "<b></b>".repeat(10_000) + "<"
-        assertEquals(20_001, tags20001.count { it == '<' })
+        assertEquals(100_000, tagCap)
+        val tagsAtMinus1 = "<b></b>".repeat((tagCap / 2) - 1) + "<"
+        assertEquals(tagCap - 1, tagsAtMinus1.count { it == '<' })
+        assertNotNull(sanitizer.sanitize(tagsAtMinus1, emptySet()))
+        val tagsAtCap = "<b></b>".repeat(tagCap / 2)
+        assertEquals(tagCap, tagsAtCap.count { it == '<' })
+        assertNotNull(sanitizer.sanitize(tagsAtCap, emptySet()))
+        val tagsOverCap = "<b></b>".repeat(tagCap / 2) + "<"
+        assertEquals(tagCap + 1, tagsOverCap.count { it == '<' })
         assertThrows(HtmlComplexityLimitException::class.java) {
-            sanitizer.sanitize(tags20001, emptySet())
+            sanitizer.sanitize(tagsOverCap, emptySet())
         }
 
         // 6. Huge raw integer array & gzip bomb via DetailStreamDecoder and RemoteContentSource.
@@ -1180,7 +1180,7 @@ class BodySecurityIntegrationTest {
             Triple("m-deep-17", deepAsset, AppFailure.Limit),
             Triple(
                 "m-tag-bomb",
-                ("From: a@example.test\r\nSubject: Bomb\r\nContent-Type: text/html; charset=UTF-8\r\n\r\n" + tags20001)
+                ("From: a@example.test\r\nSubject: Bomb\r\nContent-Type: text/html; charset=UTF-8\r\n\r\n" + tagsOverCap)
                     .toByteArray(StandardCharsets.UTF_8),
                 AppFailure.Limit,
             ),

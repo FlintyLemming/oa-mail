@@ -399,7 +399,7 @@ class BodyPipelineTest {
     fun sanitizerFailureBlocksReadyCommitCleansStagingAndPreservesPriorReadyVersion() = runTest {
         val backend = FakeBodyStorageBackend(identity)
 
-        // Case 1: Fresh mail with HTML exceeding 20,000 '<' complexity limit must NEVER become READY.
+        // Case 1: Fresh mail with HTML exceeding MAX_RAW_TAG_OPENERS complexity limit must NEVER become READY.
         val bombKey = MailKey(identity, "m-bomb")
         backend.seedMail(bombKey.id, AttachmentPresence.UNKNOWN)
         val bombHtml = "<b>".repeat(HtmlSanitizer.MAX_RAW_TAG_OPENERS + 1)

@@ -184,15 +184,16 @@ class HtmlSanitizerTest {
     fun enforcesRawTagOpenerBoundInputAndOutputByteBoundsAndHandlesDeepNesting() {
         val sanitizer = HtmlSanitizer()
 
-        // > 20,000 raw '<' characters rejected BEFORE building DOM.
+        // > MAX_RAW_TAG_OPENERS (100,000) raw '<' characters rejected BEFORE building DOM.
+        assertEquals(100_000, HtmlSanitizer.MAX_RAW_TAG_OPENERS)
         val tagBomb = "<b>".repeat(HtmlSanitizer.MAX_RAW_TAG_OPENERS + 1)
         assertThrows(HtmlComplexityLimitException::class.java) {
             sanitizer.sanitize(tagBomb, emptySet())
         }
 
-        // Exactly 20,000 raw '<' (10,000 <b></b> pairs = 20,000 '<') is allowed if within byte bound.
-        val atLimit = "<b></b>".repeat(10_000)
-        assertEquals(20_000, atLimit.count { it == '<' })
+        // Exactly MAX_RAW_TAG_OPENERS raw '<' (50,000 <b></b> pairs = 100,000 '<') is allowed if within byte bound.
+        val atLimit = "<b></b>".repeat(HtmlSanitizer.MAX_RAW_TAG_OPENERS / 2)
+        assertEquals(HtmlSanitizer.MAX_RAW_TAG_OPENERS, atLimit.count { it == '<' })
         val atLimitResult = sanitizer.sanitize(atLimit, emptySet())
         assertTrue(atLimitResult.document.contains("<b></b>"))
 
@@ -209,9 +210,47 @@ class HtmlSanitizerTest {
             tightSanitizer.sanitize(inputUnderLimit, emptySet())
         }
 
+        // Output node budget enforced independently of raw '<' cap.
+        val nodeTightSanitizer = HtmlSanitizer(maxOutputNodes = 10)
+        assertThrows(HtmlComplexityLimitException::class.java) {
+            nodeTightSanitizer.sanitize("<p>a</p>".repeat(6), emptySet()) // 12 nodes > 10
+        }
+
         // Deeply nested elements (2,000 levels) must not StackOverflowError.
         val deepHtml = "<div>".repeat(2_000) + "deep-leaf" + "</div>".repeat(2_000)
         val deepResult = sanitizer.sanitize(deepHtml, emptySet())
         assertTrue(deepResult.document.contains("deep-leaf"))
+    }
+
+    @Test
+    fun handlesComplexTableStatementHtmlAbove25kTagsAndPrunesTableStructuralWhitespaceOnly() {
+        val sanitizer = HtmlSanitizer()
+        // Realistic bank-statement style HTML: ~26,000 raw '<' with indented table markup and inline spans.
+        val row = """
+            <tr>
+                <td><font><span>12/15</span></font></td>
+                <td><span>Merchant</span> <span>Name</span></td>
+                <td><b>100.00</b></td>
+            </tr>
+        """.trimIndent()
+        // Each row has 16 raw '<' (tr, 3*td, font, 3*span, b = 9 pairs -> 18 '<'); 1,500 rows -> ~27,000 '<'.
+        val statementHtml = buildString {
+            append("<html><body><table><tbody>\n")
+            repeat(1_500) {
+                append(row).append('\n')
+            }
+            append("</tbody></table></body></html>")
+        }
+        val rawLtCount = statementHtml.count { it == '<' }
+        assertTrue("Expected > 25,000 raw '<' like real CMB statements, got $rawLtCount", rawLtCount > 25_000)
+
+        val result = sanitizer.sanitize(statementHtml, emptySet())
+        val doc = Jsoup.parse(result.document)
+        assertEquals(1_500, doc.select("tr").size)
+        // Inline whitespace between sibling spans inside <td> must be preserved.
+        assertEquals("Merchant Name", doc.select("tr").first()!!.select("td")[1].text())
+        // Pure indentation whitespace directly inside <tbody>/<tr> is pruned to keep DOM compact.
+        assertFalse(result.document.contains("<tbody>\n"))
+        assertFalse(result.document.contains("<tr>\n"))
     }
 }

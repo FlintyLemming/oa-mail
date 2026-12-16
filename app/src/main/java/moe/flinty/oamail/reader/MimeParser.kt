@@ -884,7 +884,7 @@ class MimeParser internal constructor(
     companion object {
         private const val DECODE_BUFFER_BYTES = 8_192
         private const val MAX_MIME4J_HEADER_COUNT = 4_096
-        private const val MAX_HTML_SEARCH_TAG_OPENERS = 20_000
+        private const val MAX_HTML_SEARCH_TAG_OPENERS = HtmlSanitizer.MAX_RAW_TAG_OPENERS
         private const val MIN_RAW_INPUT_CEILING_BYTES = 256L * KIB
         private val HEX_CHARS = charArrayOf(
             '0', '1', '2', '3', '4', '5', '6', '7',

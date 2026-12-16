@@ -577,4 +577,26 @@ class MimeParserTest {
         assertEquals("report.html", htmlAtt.filename)
         assertEquals("text/html", htmlAtt.mimeType)
     }
+
+    @Test
+    fun htmlOnlyEmailAbove20kTagsStillExtractsPlainSearchTextUpToSanitizerCap() = runTest {
+        val htmlBody = "<table><tbody>" +
+            "<tr><td><span>Item</span></td></tr>".repeat(4_500) + // 27,000+ raw '<', within 100,000 cap
+            "<tr><td><span>CMB_STATEMENT_SEARCH_MARKER</span></td></tr>" +
+            "</tbody></table>"
+        assertTrue(htmlBody.count { it == '<' } > 25_000)
+        val mime = (
+            "From: bank@example.test\r\n" +
+                "Subject: Statement\r\n" +
+                "MIME-Version: 1.0\r\n" +
+                "Content-Type: text/html; charset=UTF-8\r\n\r\n" +
+                htmlBody
+            ).toByteArray(Charsets.UTF_8)
+        val parsed = parserFor(FakeObjectSink()).parse(ByteArrayInputStream(mime), ticket, emptyList())
+        assertNotNull(parsed.html)
+        assertTrue(
+            "plainSearchText should still be extracted for valid complex HTML emails",
+            parsed.plainSearchText.contains("CMB_STATEMENT_SEARCH_MARKER"),
+        )
+    }
 }

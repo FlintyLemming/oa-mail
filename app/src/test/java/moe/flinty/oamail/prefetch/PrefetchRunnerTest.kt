@@ -440,9 +440,9 @@ class PrefetchRunnerTest {
                     .setBody(gzipBomb),
             )
 
-            // 4. HTML complexity parser over-limit (> 20,000 '<' tags) -> skipped!
+            // 4. HTML complexity parser over-limit (> MAX_RAW_TAG_OPENERS '<' tags) -> skipped!
             val htmlBomb = "From: a@example.test\r\nSubject: Bomb\r\nContent-Type: text/html; charset=UTF-8\r\n\r\n" +
-                "<b>".repeat(21_000)
+                "<b>".repeat(HtmlSanitizer.MAX_RAW_TAG_OPENERS + 1)
             server.enqueue(
                 MockResponse()
                     .setHeader("Content-Type", "application/json")
