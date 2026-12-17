@@ -1,0 +1,149 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>OA Mail — Android Read-Only Email Archive Client for OpenArchiver</title>
+  <meta name="description" content="OA Mail is a native Android read-only email archive client for self-hosted OpenArchiver instances with encrypted offline caching and optional mTLS." />
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #f6f8fc;
+      --surface: #ffffff;
+      --text: #181c24;
+      --muted: #525b6c;
+      --border: #dce3f0;
+      --accent: #2563eb;
+      --accent-hover: #1d4ed8;
+      --accent-soft: #e0ebff;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0f1218;
+        --surface: #171c25;
+        --text: #eef2f8;
+        --muted: #9aa5b8;
+        --border: #2a3344;
+        --accent: #60a5fa;
+        --accent-hover: #93c5fd;
+        --accent-soft: #1b2e4d;
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      display: grid;
+      place-items: center;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Noto Sans SC", "PingFang SC", "Microsoft YaHei", sans-serif;
+      padding: 24px;
+    }
+    main {
+      max-width: 640px;
+      width: 100%;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 24px;
+      padding: 36px 32px;
+      text-align: center;
+    }
+    .logo {
+      width: 76px;
+      height: 76px;
+      margin: 0 auto 18px;
+      border-radius: 18px;
+      background: #ffffff;
+      border: 1px solid var(--border);
+      display: grid;
+      place-items: center;
+    }
+    h1 {
+      margin: 0 0 8px;
+      font-size: 2rem;
+      letter-spacing: -0.02em;
+    }
+    p {
+      margin: 0 0 14px;
+      color: var(--muted);
+      line-height: 1.65;
+    }
+    .actions {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: center;
+      gap: 12px;
+      margin-top: 24px;
+    }
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      padding: 11px 20px;
+      border-radius: 999px;
+      font-weight: 600;
+      font-size: 0.95rem;
+      text-decoration: none;
+      border: 1px solid var(--border);
+      color: var(--text);
+      background: var(--surface);
+    }
+    .btn.primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #ffffff;
+    }
+    .btn.primary:hover { background: var(--accent-hover); }
+    .btn:hover { border-color: var(--accent); }
+    .meta {
+      margin-top: 26px;
+      font-size: 0.85rem;
+      color: var(--muted);
+    }
+    .meta a { color: var(--accent); text-decoration: none; }
+    .meta a:hover { text-decoration: underline; }
+  </style>
+</head>
+<body>
+  <main>
+    <div class="logo" aria-hidden="true">
+      <svg viewBox="0 0 108 108" width="58" height="58" xmlns="http://www.w3.org/2000/svg">
+        <defs>
+          <linearGradient id="gDrawer" x1="0%" y1="0%" x2="100%" y2="100%">
+            <stop offset="0%" stop-color="#3b6ef6" />
+            <stop offset="100%" stop-color="#2272ff" />
+          </linearGradient>
+          <linearGradient id="gCard1" x1="0%" y1="0%" x2="100%" y2="100%">
+            <stop offset="0%" stop-color="#cfe4ff" />
+            <stop offset="100%" stop-color="#9dc6ff" />
+          </linearGradient>
+          <linearGradient id="gCard2" x1="0%" y1="0%" x2="100%" y2="100%">
+            <stop offset="0%" stop-color="#9ac1ff" />
+            <stop offset="100%" stop-color="#76a8ff" />
+          </linearGradient>
+        </defs>
+        <path fill="url(#gCard2)" d="M 34.1,47.19 L 34.1,40.64 Q 34.1,37.04 37.22,35.24 L 53.04,26.1 Q 56.16,24.3 56.16,27.9 L 56.16,28.67 L 40.88,37.49 Q 38.11,39.09 38.11,42.29 L 38.11,49.5 Z" />
+        <path fill="url(#gCard2)" d="M 39.96,50.57 L 39.96,43.76 Q 39.96,40.16 43.08,38.36 L 58.9,29.22 Q 62.02,27.42 62.02,31.02 L 62.02,31.79 L 46.74,40.61 Q 43.97,42.21 43.97,45.41 L 43.97,52.88 Z" />
+        <path fill="url(#gCard1)" d="M 45.82,53.95 L 45.82,46.88 Q 45.82,43.28 48.94,41.48 L 64.76,32.34 Q 67.88,30.54 67.88,34.14 L 67.88,34.91 L 52.6,43.73 Q 49.83,45.33 49.83,48.53 L 49.83,56.27 Z" />
+        <path fill="url(#gCard1)" d="M 51.68,57.34 L 51.68,50 Q 51.68,46.4 54.8,44.6 L 70.62,35.46 Q 73.74,33.66 73.74,37.26 L 73.74,46.13 L 53.00,58.1 Z" />
+        <path fill="url(#gDrawer)" fill-rule="evenodd" d="M 30.40,48.05 Q 30.40,47.20 31.14,47.62 L 50.92,59.05 Q 53.00,60.25 55.08,59.05 L 76.86,46.47 Q 77.60,46.05 77.60,46.9 L 77.60,64.65 Q 77.60,67.85 74.83,69.45 L 55.77,80.45 Q 53.00,82.05 50.23,80.45 L 33.17,70.6 Q 30.40,69.00 30.40,65.8 Z M 61.06,67.02 L 72.15,60.62 Q 72.71,60.3 72.71,60.95 L 72.71,62.6 Q 72.71,63.25 72.15,63.58 L 61.06,69.97 Q 60.5,70.3 60.5,69.65 L 60.5,68 Q 60.5,67.35 61.06,67.02 Z" />
+      </svg>
+    </div>
+    <h1>OA Mail</h1>
+    <p>A native Android read-only email archive client for self-hosted OpenArchiver instances — fast cache-first reading, strict privacy, optional mTLS, and encrypted offline access.</p>
+    <p lang="zh-CN">面向自托管 OpenArchiver 的原生 Android 只读邮件归档客户端 —— 缓存优先流畅阅读、严格隐私防护、可选 mTLS 与加密离线缓存。</p>
+
+    <div class="actions">
+      <a class="btn primary" href="./privacy-policy.html">Privacy Policy / 隐私政策</a>
+      <a class="btn" href="https://github.com/FlintyLemming/oa-mail" rel="noopener noreferrer">GitHub Repository</a>
+      <a class="btn" href="https://github.com/FlintyLemming/oa-mail/releases" rel="noopener noreferrer">Releases</a>
+    </div>
+
+    <div class="meta">
+      Package <code>moe.flinty.oamail</code> · Flinty Software ·
+      <a href="mailto:admin@flinty.moe">admin@flinty.moe</a>
+    </div>
+  </main>
+</body>
+</html>

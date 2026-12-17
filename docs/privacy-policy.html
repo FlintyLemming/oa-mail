@@ -1,0 +1,390 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Privacy Policy — OA Mail</title>
+  <meta name="description" content="Privacy Policy for OA Mail (moe.flinty.oamail), a native Android read-only email archive client for self-hosted OpenArchiver instances." />
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #f6f8fc;
+      --surface: #ffffff;
+      --surface-alt: #eef3fb;
+      --text: #181c24;
+      --muted: #525b6c;
+      --border: #dce3f0;
+      --accent: #2563eb;
+      --accent-soft: #e0ebff;
+      --accent-text: #1d4ed8;
+      --radius: 20px;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0f1218;
+        --surface: #171c25;
+        --surface-alt: #1f2633;
+        --text: #eef2f8;
+        --muted: #9aa5b8;
+        --border: #2a3344;
+        --accent: #60a5fa;
+        --accent-soft: #1b2e4d;
+        --accent-text: #93c5fd;
+      }
+    }
+    * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Noto Sans SC", "PingFang SC", "Microsoft YaHei", sans-serif;
+      line-height: 1.7;
+      font-size: 16px;
+    }
+    .wrap {
+      max-width: 860px;
+      margin: 0 auto;
+      padding: 32px 20px 64px;
+    }
+    header.hero {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 28px 28px 24px;
+      margin-bottom: 24px;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 16px;
+      margin-bottom: 16px;
+    }
+    .logo {
+      width: 56px;
+      height: 56px;
+      border-radius: 14px;
+      background: #ffffff;
+      border: 1px solid var(--border);
+      display: grid;
+      place-items: center;
+      flex: none;
+    }
+    h1 {
+      margin: 0;
+      font-size: 1.75rem;
+      line-height: 1.25;
+      letter-spacing: -0.02em;
+    }
+    .subtitle {
+      margin: 4px 0 0;
+      color: var(--muted);
+      font-size: 0.95rem;
+    }
+    .meta-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+      gap: 10px 18px;
+      background: var(--surface-alt);
+      border-radius: 14px;
+      padding: 14px 16px;
+      font-size: 0.9rem;
+      margin: 16px 0 18px;
+    }
+    .meta-grid strong {
+      display: block;
+      font-size: 0.78rem;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--muted);
+    }
+    .lang-bar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      align-items: center;
+      justify-content: space-between;
+    }
+    .pills {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      padding: 7px 14px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text);
+      text-decoration: none;
+      font-size: 0.9rem;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .pill.active, .pill:hover {
+      background: var(--accent-soft);
+      border-color: var(--accent);
+      color: var(--accent-text);
+    }
+    .nav-links {
+      display: flex;
+      gap: 16px;
+      font-size: 0.9rem;
+    }
+    a {
+      color: var(--accent);
+      text-decoration: none;
+    }
+    a:hover { text-decoration: underline; }
+    section.card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 28px;
+      margin-bottom: 24px;
+    }
+    section.card[hidden] { display: none; }
+    h2 {
+      margin: 0 0 12px;
+      font-size: 1.45rem;
+      letter-spacing: -0.015em;
+    }
+    h3 {
+      margin: 24px 0 8px;
+      font-size: 1.08rem;
+    }
+    p { margin: 0 0 12px; }
+    ul {
+      margin: 0 0 14px;
+      padding-left: 22px;
+    }
+    li { margin-bottom: 8px; }
+    code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 0.88em;
+      background: var(--surface-alt);
+      padding: 2px 6px;
+      border-radius: 6px;
+    }
+    .summary-box {
+      background: var(--surface-alt);
+      border-left: 4px solid var(--accent);
+      border-radius: 10px;
+      padding: 14px 16px;
+      margin: 14px 0 20px;
+      font-size: 0.95rem;
+    }
+    footer {
+      text-align: center;
+      color: var(--muted);
+      font-size: 0.88rem;
+      margin-top: 8px;
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header class="hero">
+      <div class="brand">
+        <div class="logo" aria-hidden="true">
+          <svg viewBox="0 0 108 108" width="42" height="42" xmlns="http://www.w3.org/2000/svg">
+            <defs>
+              <linearGradient id="gDrawer" x1="0%" y1="0%" x2="100%" y2="100%">
+                <stop offset="0%" stop-color="#3b6ef6" />
+                <stop offset="100%" stop-color="#2272ff" />
+              </linearGradient>
+              <linearGradient id="gCard1" x1="0%" y1="0%" x2="100%" y2="100%">
+                <stop offset="0%" stop-color="#cfe4ff" />
+                <stop offset="100%" stop-color="#9dc6ff" />
+              </linearGradient>
+              <linearGradient id="gCard2" x1="0%" y1="0%" x2="100%" y2="100%">
+                <stop offset="0%" stop-color="#9ac1ff" />
+                <stop offset="100%" stop-color="#76a8ff" />
+              </linearGradient>
+            </defs>
+            <path fill="url(#gCard2)" d="M 34.1,47.19 L 34.1,40.64 Q 34.1,37.04 37.22,35.24 L 53.04,26.1 Q 56.16,24.3 56.16,27.9 L 56.16,28.67 L 40.88,37.49 Q 38.11,39.09 38.11,42.29 L 38.11,49.5 Z" />
+            <path fill="url(#gCard2)" d="M 39.96,50.57 L 39.96,43.76 Q 39.96,40.16 43.08,38.36 L 58.9,29.22 Q 62.02,27.42 62.02,31.02 L 62.02,31.79 L 46.74,40.61 Q 43.97,42.21 43.97,45.41 L 43.97,52.88 Z" />
+            <path fill="url(#gCard1)" d="M 45.82,53.95 L 45.82,46.88 Q 45.82,43.28 48.94,41.48 L 64.76,32.34 Q 67.88,30.54 67.88,34.14 L 67.88,34.91 L 52.6,43.73 Q 49.83,45.33 49.83,48.53 L 49.83,56.27 Z" />
+            <path fill="url(#gCard1)" d="M 51.68,57.34 L 51.68,50 Q 51.68,46.4 54.8,44.6 L 70.62,35.46 Q 73.74,33.66 73.74,37.26 L 73.74,46.13 L 53.00,58.1 Z" />
+            <path fill="url(#gDrawer)" fill-rule="evenodd" d="M 30.40,48.05 Q 30.40,47.20 31.14,47.62 L 50.92,59.05 Q 53.00,60.25 55.08,59.05 L 76.86,46.47 Q 77.60,46.05 77.60,46.9 L 77.60,64.65 Q 77.60,67.85 74.83,69.45 L 55.77,80.45 Q 53.00,82.05 50.23,80.45 L 33.17,70.6 Q 30.40,69.00 30.40,65.8 Z M 61.06,67.02 L 72.15,60.62 Q 72.71,60.3 72.71,60.95 L 72.71,62.6 Q 72.71,63.25 72.15,63.58 L 61.06,69.97 Q 60.5,70.3 60.5,69.65 L 60.5,68 Q 60.5,67.35 61.06,67.02 Z" />
+          </svg>
+        </div>
+        <div>
+          <h1>OA Mail Privacy Policy</h1>
+          <p class="subtitle">隐私政策 · Native Android Read-Only Email Archive Client for OpenArchiver</p>
+        </div>
+      </div>
+
+      <div class="meta-grid">
+        <div><strong>Application</strong>OA Mail (<code>moe.flinty.oamail</code>)</div>
+        <div><strong>Developer</strong>Flinty Software (FlintyLemming)</div>
+        <div><strong>Effective Date</strong>December 17, 2026</div>
+        <div><strong>Contact</strong><a href="mailto:admin@flinty.moe">admin@flinty.moe</a></div>
+      </div>
+
+      <div class="lang-bar">
+        <div class="pills" role="group" aria-label="Language filter">
+          <a class="pill active" href="#en" data-lang="both">English &amp; 中文</a>
+          <a class="pill" href="#en" data-lang="en">English only</a>
+          <a class="pill" href="#zh-cn" data-lang="zh">仅显示简体中文</a>
+        </div>
+        <div class="nav-links">
+          <a href="./index.html">Home</a>
+          <a href="https://github.com/FlintyLemming/oa-mail" rel="noopener noreferrer">GitHub</a>
+        </div>
+      </div>
+    </header>
+
+    <main>
+      <section class="card" id="en" lang="en">
+        <h2>Privacy Policy (English)</h2>
+        <div class="summary-box">
+          <strong>Summary:</strong> OA Mail connects directly to your self-hosted OpenArchiver server or runs completely offline in Demo Mode. The developer operates no backend servers, collects or shares zero personal data, and includes no ads, analytics, tracking, or crash-reporting SDKs.
+        </div>
+
+        <h3>1. Overview</h3>
+        <p>OA Mail is a read-only Android email archive client designed to connect to a self-hosted <strong>OpenArchiver</strong> instance that you own or are authorized to access. Flinty Software (FlintyLemming) does not operate any relay or backend servers for OA Mail and does not collect, sell, or share your personal information.</p>
+
+        <h3>2. Offline Demo Mode</h3>
+        <p>OA Mail includes an optional, strictly offline <strong>Demo Mode</strong> that allows you to explore the app using bundled in-memory sample archive emails without connecting to a server. Demo Mode performs zero network requests, never writes credentials to secure storage, and never touches your real server configuration or local mail cache.</p>
+
+        <h3>3. Information Processed on Your Device</h3>
+        <p>When you configure a connection to your OpenArchiver instance, OA Mail processes only the data required for the client to function on your device:</p>
+        <ul>
+          <li><strong>Server Connection Details &amp; Credentials:</strong> Your OpenArchiver HTTPS URL, <code>X-API-Key</code> token, and (when mutual TLS is enabled) the client certificate and private key imported from a <code>.p12</code> / <code>.pfx</code> file. Certificate import passwords are used only in memory during import and are never stored.</li>
+          <li><strong>Archived Email Content:</strong> Email metadata, message bodies, and attachments fetched from your configured OpenArchiver instance for browsing, searching, and optional offline caching.</li>
+          <li><strong>Local Preferences &amp; State:</strong> Local read/unread markers, theme and display density settings, storage limit and background prefetch preferences, and per-sender external HTTPS image permissions.</li>
+        </ul>
+
+        <h3>4. Network Connections &amp; Data Transmission</h3>
+        <ul>
+          <li><strong>Direct HTTPS to Your Server:</strong> All email API requests travel directly between your device and the HTTPS URL you configure, enforcing standard Android system CA and hostname verification (cleartext HTTP and certificate verification bypasses are disabled). Browsing, reading, searching, or background-prefetching emails may generate <code>READ</code> or <code>SEARCH</code> audit logs on your OpenArchiver server according to your server's policies.</li>
+          <li><strong>Opt-In External Images:</strong> Remote images inside HTML emails are blocked by default, and plaintext HTTP images are always blocked. Only when you explicitly choose <strong>Show once</strong> or <strong>Always allow this sender</strong> does OA Mail fetch HTTPS images directly from the third-party image hosts referenced in the email via an isolated, credential-free client (sending no API key, client certificate, cookies, or <code>Referer</code> header, blocking private/local IP addresses, and keeping images strictly in session RAM). Allowing external images exposes your device IP address and request time to those third-party image hosts. You can revoke sender permissions anytime in <strong>Settings &rarr; Appearance &amp; reading &rarr; External image permissions</strong>.</li>
+        </ul>
+
+        <h3>5. On-Device Encryption, Backups &amp; File Exports</h3>
+        <ul>
+          <li>Cached email metadata is stored locally in a <strong>Room + SQLCipher</strong> encrypted database.</li>
+          <li>Cached message bodies, MIME content, and downloaded attachments are encrypted at rest with <strong>AES-GCM</strong> using keys protected by the <strong>Android Keystore</strong>.</li>
+          <li>API tokens and mTLS private keys/certificates are stored encrypted in app-private storage protected by the Android Keystore.</li>
+          <li>Android cloud backups and device-to-device data transfers are disabled (<code>allowBackup="false"</code> and full exclusions in <code>data_extraction_rules.xml</code>).</li>
+          <li><strong>External Viewers &amp; Exports:</strong> Opening an attachment shares a temporary, scoped, read-only URI with the viewer app you pick. Saving an attachment or archived <code>.eml</code> file writes a plaintext copy to the folder you select via the system file picker, outside OA Mail's encryption and automatic cleanup scope.</li>
+        </ul>
+
+        <h3>6. Permissions &amp; Third-Party Services</h3>
+        <p>OA Mail does <strong>not</strong> include third-party advertising networks, analytics tools, user tracking libraries, or crash-reporting SDKs. The app requests only standard network permissions (<code>INTERNET</code> and <code>ACCESS_NETWORK_STATE</code>) necessary to communicate with your configured server and detect network connectivity.</p>
+
+        <h3>7. Data Retention &amp; Deletion</h3>
+        <p>The developer holds no user data on external servers. All locally stored data stays on your device and can be deleted at any time:</p>
+        <ul>
+          <li><strong>Clear Cached Mail:</strong> Open <strong>Settings &rarr; Storage &rarr; Clear all mail cache</strong> (or <strong>Clear attachment cache</strong>).</li>
+          <li><strong>Erase All Local Credentials &amp; Data:</strong> Open <strong>Settings &rarr; Server connection &rarr; Remove connection</strong> to permanently delete your saved server URL, API token, client certificate, cached emails, local read records, and external image permissions, or clear app data / uninstall OA Mail in Android system settings.</li>
+          <li><strong>Server-Side Archives:</strong> OA Mail is strictly read-only and never modifies or deletes emails on your OpenArchiver server. Server-side retention is managed solely by your OpenArchiver administrator.</li>
+        </ul>
+
+        <h3>8. Children's Privacy</h3>
+        <p>OA Mail is a utility for accessing self-hosted email archives and is not directed to children under 13. The developer does not knowingly collect personal information from children.</p>
+
+        <h3>9. Changes to This Policy</h3>
+        <p>We may update this Privacy Policy from time to time to reflect app updates or legal requirements. Any updates will be published at this URL with an updated effective date.</p>
+
+        <h3>10. Contact Us</h3>
+        <p>If you have any questions about this Privacy Policy, please reach out:</p>
+        <ul>
+          <li><strong>Email:</strong> <a href="mailto:admin@flinty.moe">admin@flinty.moe</a></li>
+          <li><strong>GitHub:</strong> <a href="https://github.com/FlintyLemming/oa-mail" rel="noopener noreferrer">https://github.com/FlintyLemming/oa-mail</a></li>
+        </ul>
+      </section>
+
+      <section class="card" id="zh-cn" lang="zh-CN">
+        <h2>隐私政策（简体中文）</h2>
+        <div class="summary-box">
+          <strong>核心说明：</strong>OA Mail 仅直接连接你自托管的 OpenArchiver 服务器，或在离线演示模式下运行。开发者不运营任何后端服务器，不收集或共享任何个人数据，且应用内不含任何广告、统计分析、行为追踪或崩溃上报 SDK。
+        </div>
+
+        <h3>1. 概述</h3>
+        <p>OA Mail 是一款面向你自行托管或获授权访问的 <strong>OpenArchiver</strong> 实例的原生 Android 只读邮件归档客户端。Flinty Software（FlintyLemming）不为本应用运营任何中转或后端服务器，亦不会收集、出售或共享你的个人信息。</p>
+
+        <h3>2. 离线演示模式</h3>
+        <p>OA Mail 提供可选且严格离线的<strong>演示模式</strong>，让你在无需配置真实服务器的情况下使用内置内存示例邮件体验界面与功能。演示模式不发起任何网络请求，不会将任何凭据写入加密存储，也不会接触你的真实服务器配置或本地邮件缓存。</p>
+
+        <h3>3. 本机处理的信息</h3>
+        <p>当你连接到自己的 OpenArchiver 服务器时，OA Mail 仅在设备本地处理实现客户端功能所必需的信息：</p>
+        <ul>
+          <li><strong>服务器连接信息与凭据：</strong>你填写的 OpenArchiver HTTPS 地址、<code>X-API-Key</code> 认证 Token，以及开启 mTLS 双向认证时从 <code>.p12</code> / <code>.pfx</code> 文件导入的客户端证书与私钥。证书导入密码仅在导入解析期间短暂存在于内存，绝不持久化保存。</li>
+          <li><strong>归档邮件内容：</strong>从你配置的 OpenArchiver 实例获取的邮件元数据、正文与附件，用于阅读、搜索及可选的本地离线缓存。</li>
+          <li><strong>本地偏好与状态：</strong>本地已读/未读记录、主题与列表密度设置、缓存上限与后台自动预取配置，以及按精确发件人地址记录的外部 HTTPS 图片许可。</li>
+        </ul>
+
+        <h3>4. 网络连接与数据传输</h3>
+        <ul>
+          <li><strong>直连你的 OpenArchiver 服务器：</strong>所有邮件 API 请求均在你的设备与你配置的 HTTPS 地址之间直接传输，强制执行 Android 系统可信 CA 与主机名校验（禁用明文 HTTP 与跳过证书校验）。浏览、阅读、搜索或后台预取邮件可能会依据你的服务端策略在 OpenArchiver 上产生 <code>READ</code> 或 <code>SEARCH</code> 审计日志。</li>
+          <li><strong>按需授权加载外部图片：</strong>HTML 邮件中的外部图片默认全部阻止，明文 HTTP 图片始终阻止。仅当你主动选择<strong>本次显示</strong>或<strong>始终允许此发件人</strong>时，OA Mail 才会通过独立的匿名无认证 HTTP 客户端直接向第三方图片服务器请求 HTTPS 图片（不携带 API Token、客户端证书、Cookie 或 <code>Referer</code> 头，阻止私网/内网 IP，且图片仅驻留会话内存）。允许加载外部图片时，第三方图片服务器将获悉你的设备 IP 地址与访问时间。你可随时在<strong>设置 &rarr; 外观与阅读 &rarr; 外部图片许可</strong>中撤销许可。</li>
+        </ul>
+
+        <h3>5. 本地加密存储、备份与文件导出</h3>
+        <ul>
+          <li>本机缓存的邮件元数据存储于 <strong>Room + SQLCipher</strong> 加密数据库。</li>
+          <li>本机缓存的邮件正文、MIME 原文与已下载附件均采用 <strong>AES-GCM</strong> 静态加密落盘，密钥由 <strong>Android Keystore</strong> 保护。</li>
+          <li>API Token 与 mTLS 客户端私钥/证书链经 Android Keystore 保护加密存放于应用私有目录。</li>
+          <li>应用已明确禁用 Android 云端备份与设备迁移提取（<code>allowBackup="false"</code>，并在 <code>data_extraction_rules.xml</code> 中排除全部域）。</li>
+          <li><strong>外部应用查看与导出：</strong>打开附件时仅向你选择的查看应用授予临时、限定范围的只读 URI；当你通过系统文件选择器保存附件或归档 <code>.eml</code> 时，导出的明文副本将脱离 OA Mail 的加密与自动清理保护范围。</li>
+        </ul>
+
+        <h3>6. 权限与第三方服务</h3>
+        <p>OA Mail <strong>未集成</strong>任何第三方广告网络、数据分析库、用户追踪工具或自动崩溃收集 SDK。应用仅申请与你配置的服务器通信及监听网络状态所必需的基础权限（<code>INTERNET</code> 与 <code>ACCESS_NETWORK_STATE</code>）。</p>
+
+        <h3>7. 数据留存与删除</h3>
+        <p>开发者不在外部服务器上保存任何用户数据，设备本地的全部数据完全受你控制，可随时彻底删除：</p>
+        <ul>
+          <li><strong>清理邮件缓存：</strong>前往<strong>设置 &rarr; 存储空间 &rarr; 清理全部邮件缓存</strong>（或<strong>清理附件缓存</strong>）。</li>
+          <li><strong>彻底删除本机凭据与数据：</strong>前往<strong>设置 &rarr; 服务器连接 &rarr; 移除连接</strong>，即可永久清除服务器地址、API Token、客户端证书、邮件缓存、本地已读记录及外部图片许可；也可通过 Android 系统设置清除应用数据或卸载应用。</li>
+          <li><strong>服务端归档数据：</strong>OA Mail 严格只读，绝不修改或删除 OpenArchiver 服务器上的邮件。服务端归档数据的保留与删除由你的 OpenArchiver 管理员负责。</li>
+        </ul>
+
+        <h3>8. 未成年人隐私</h3>
+        <p>OA Mail 是用于访问自托管邮件归档的工具应用，不面向 13 周岁以下儿童设计，开发者不会有意收集儿童的个人信息。</p>
+
+        <h3>9. 政策更新</h3>
+        <p>我们可能随应用更新或合规要求修订本隐私政策。更新后的内容将在本页面公布并更新生效日期。</p>
+
+        <h3>10. 联系我们</h3>
+        <p>如对本隐私政策有任何疑问，请通过以下方式联系我们：</p>
+        <ul>
+          <li><strong>电子邮箱：</strong><a href="mailto:admin@flinty.moe">admin@flinty.moe</a></li>
+          <li><strong>GitHub 仓库：</strong><a href="https://github.com/FlintyLemming/oa-mail" rel="noopener noreferrer">https://github.com/FlintyLemming/oa-mail</a></li>
+        </ul>
+      </section>
+    </main>
+
+    <footer>
+      OA Mail (<code>moe.flinty.oamail</code>) · Flinty Software ·
+      <a href="./index.html">Project Home</a> ·
+      <a href="https://github.com/FlintyLemming/oa-mail" rel="noopener noreferrer">GitHub</a>
+    </footer>
+  </div>
+
+  <script>
+    (function () {
+      var pills = document.querySelectorAll('.pill[data-lang]');
+      var en = document.getElementById('en');
+      var zh = document.getElementById('zh-cn');
+      function apply(mode) {
+        en.hidden = mode === 'zh';
+        zh.hidden = mode === 'en';
+        pills.forEach(function (p) {
+          p.classList.toggle('active', p.getAttribute('data-lang') === mode);
+        });
+      }
+      pills.forEach(function (p) {
+        p.addEventListener('click', function (e) {
+          e.preventDefault();
+          apply(p.getAttribute('data-lang'));
+        });
+      });
+    })();
+  </script>
+</body>
+</html>
