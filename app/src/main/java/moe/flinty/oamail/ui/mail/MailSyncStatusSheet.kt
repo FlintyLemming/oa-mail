@@ -239,21 +239,35 @@ internal fun MailSyncStatusSheet(
     onRetryFailedSources: () -> Unit,
     onOpenConnectionSettings: () -> Unit,
     onDismiss: () -> Unit,
+    isDemoMode: Boolean = false,
+    onExitDemo: (() -> Unit)? = null,
 ) {
     val resources = LocalResources.current
     val badgeColors = syncStatusBadgeColors(status, MaterialTheme.colorScheme)
-    val title = stringResource(syncStatusTitleRes(status))
-    val lastSyncedText = stringResource(
-        R.string.sync_last_time_label,
-        formatRelativeSyncTime(resources, status.lastSyncedAtMillis),
-    )
-    val detailText = when (status) {
-        is MailSyncStatus.Syncing -> stringResource(R.string.sync_detail_syncing)
-        is MailSyncStatus.Synced -> stringResource(R.string.sync_detail_synced)
-        is MailSyncStatus.PartialFailure -> stringResource(R.string.sync_detail_partial_failure, status.failedCount)
-        is MailSyncStatus.Offline -> stringResource(R.string.sync_detail_offline)
-        is MailSyncStatus.AuthRequired -> stringResource(R.string.sync_detail_auth_required)
-        is MailSyncStatus.Error -> stringResource(status.error.messageRes)
+    val title = if (isDemoMode) {
+        stringResource(R.string.demo_sync_title)
+    } else {
+        stringResource(syncStatusTitleRes(status))
+    }
+    val lastSyncedText = if (isDemoMode) {
+        stringResource(R.string.demo_sync_subtitle)
+    } else {
+        stringResource(
+            R.string.sync_last_time_label,
+            formatRelativeSyncTime(resources, status.lastSyncedAtMillis),
+        )
+    }
+    val detailText = if (isDemoMode) {
+        stringResource(R.string.demo_sync_detail)
+    } else {
+        when (status) {
+            is MailSyncStatus.Syncing -> stringResource(R.string.sync_detail_syncing)
+            is MailSyncStatus.Synced -> stringResource(R.string.sync_detail_synced)
+            is MailSyncStatus.PartialFailure -> stringResource(R.string.sync_detail_partial_failure, status.failedCount)
+            is MailSyncStatus.Offline -> stringResource(R.string.sync_detail_offline)
+            is MailSyncStatus.AuthRequired -> stringResource(R.string.sync_detail_auth_required)
+            is MailSyncStatus.Error -> stringResource(status.error.messageRes)
+        }
     }
 
     ModalBottomSheet(
@@ -324,90 +338,107 @@ internal fun MailSyncStatusSheet(
                     .padding(top = 4.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                when (status) {
-                    is MailSyncStatus.PartialFailure -> {
+                if (isDemoMode) {
+                    if (onExitDemo != null) {
                         Button(
                             onClick = {
-                                onRetryFailedSources()
                                 onDismiss()
+                                onExitDemo()
                             },
                             shapes = ButtonDefaults.shapes(),
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .heightIn(min = 48.dp),
                         ) {
-                            Text(stringResource(R.string.sync_action_retry_failed_sources))
-                        }
-                        OutlinedButton(
-                            onClick = {
-                                onSyncNow()
-                                onDismiss()
-                            },
-                            shapes = ButtonDefaults.shapes(),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(min = 48.dp),
-                        ) {
-                            Text(stringResource(R.string.sync_action_resync_all))
+                            Text(stringResource(R.string.demo_settings_exit_connect))
                         }
                     }
-                    is MailSyncStatus.AuthRequired -> {
-                        Button(
-                            onClick = {
-                                onDismiss()
-                                onOpenConnectionSettings()
-                            },
-                            shapes = ButtonDefaults.shapes(),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(min = 48.dp),
-                        ) {
-                            Text(stringResource(R.string.sync_action_open_connection_settings))
+                } else {
+                    when (status) {
+                        is MailSyncStatus.PartialFailure -> {
+                            Button(
+                                onClick = {
+                                    onRetryFailedSources()
+                                    onDismiss()
+                                },
+                                shapes = ButtonDefaults.shapes(),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp),
+                            ) {
+                                Text(stringResource(R.string.sync_action_retry_failed_sources))
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    onSyncNow()
+                                    onDismiss()
+                                },
+                                shapes = ButtonDefaults.shapes(),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp),
+                            ) {
+                                Text(stringResource(R.string.sync_action_resync_all))
+                            }
                         }
-                        OutlinedButton(
-                            onClick = {
-                                onSyncNow()
-                                onDismiss()
-                            },
-                            shapes = ButtonDefaults.shapes(),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(min = 48.dp),
-                        ) {
-                            Text(stringResource(R.string.action_retry))
+                        is MailSyncStatus.AuthRequired -> {
+                            Button(
+                                onClick = {
+                                    onDismiss()
+                                    onOpenConnectionSettings()
+                                },
+                                shapes = ButtonDefaults.shapes(),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp),
+                            ) {
+                                Text(stringResource(R.string.sync_action_open_connection_settings))
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    onSyncNow()
+                                    onDismiss()
+                                },
+                                shapes = ButtonDefaults.shapes(),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp),
+                            ) {
+                                Text(stringResource(R.string.action_retry))
+                            }
                         }
-                    }
-                    is MailSyncStatus.Syncing -> {
-                        Button(
-                            onClick = {},
-                            enabled = false,
-                            shapes = ButtonDefaults.shapes(),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(min = 48.dp),
-                        ) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(16.dp),
-                                strokeWidth = 2.dp,
-                            )
-                            Spacer(Modifier.width(8.dp))
-                            Text(stringResource(R.string.sync_action_syncing))
+                        is MailSyncStatus.Syncing -> {
+                            Button(
+                                onClick = {},
+                                enabled = false,
+                                shapes = ButtonDefaults.shapes(),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp),
+                            ) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(16.dp),
+                                    strokeWidth = 2.dp,
+                                )
+                                Spacer(Modifier.width(8.dp))
+                                Text(stringResource(R.string.sync_action_syncing))
+                            }
                         }
-                    }
-                    is MailSyncStatus.Synced,
-                    is MailSyncStatus.Offline,
-                    is MailSyncStatus.Error -> {
-                        Button(
-                            onClick = {
-                                onSyncNow()
-                                onDismiss()
-                            },
-                            shapes = ButtonDefaults.shapes(),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(min = 48.dp),
-                        ) {
-                            Text(stringResource(R.string.sync_action_sync_now))
+                        is MailSyncStatus.Synced,
+                        is MailSyncStatus.Offline,
+                        is MailSyncStatus.Error -> {
+                            Button(
+                                onClick = {
+                                    onSyncNow()
+                                    onDismiss()
+                                },
+                                shapes = ButtonDefaults.shapes(),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp),
+                            ) {
+                                Text(stringResource(R.string.sync_action_sync_now))
+                            }
                         }
                     }
                 }

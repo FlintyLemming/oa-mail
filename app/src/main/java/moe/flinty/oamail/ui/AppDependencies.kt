@@ -12,6 +12,7 @@ import moe.flinty.oamail.core.AppFailure
 import moe.flinty.oamail.core.IdentityKey
 import moe.flinty.oamail.core.MailKey
 import moe.flinty.oamail.core.SessionStamp
+import moe.flinty.oamail.demo.DemoAttachmentPreview
 import moe.flinty.oamail.mail.MailRepository
 import moe.flinty.oamail.mail.MailWindow
 import moe.flinty.oamail.mail.SearchRepository
@@ -19,6 +20,7 @@ import moe.flinty.oamail.mail.SourceSummary
 import moe.flinty.oamail.prefetch.NetworkEligibilityProvider
 import moe.flinty.oamail.prefetch.PrefetchScheduler
 import moe.flinty.oamail.prefetch.PrefetchStatusSnapshot
+import moe.flinty.oamail.reader.AttachmentRef
 import moe.flinty.oamail.reader.BodyRepository
 import moe.flinty.oamail.reader.ExternalImagePolicy
 import moe.flinty.oamail.reader.ReadingSession
@@ -78,6 +80,12 @@ interface AppDependencies {
 
     /** Returns the completed cold-start preload snapshot for the current session, or `null`. */
     fun peekColdStartPreload(): ColdStartPreload? = null
+
+    /** True when this dependencies graph is backed strictly by offline in-memory demo fixtures. */
+    val isDemoMode: Boolean get() = false
+
+    /** Returns an offline sample attachment preview in Demo Mode, or `null` in live mode. */
+    fun demoAttachmentPreview(key: MailKey, ref: AttachmentRef): DemoAttachmentPreview? = null
 }
 
 interface IdentityServices {

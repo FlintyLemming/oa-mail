@@ -28,6 +28,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
@@ -46,6 +47,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -58,6 +60,7 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -73,14 +76,17 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.ViewModelStoreOwner
 import androidx.lifecycle.compose.LifecycleStartEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import moe.flinty.oamail.R
 import moe.flinty.oamail.core.MailKey
+import moe.flinty.oamail.demo.DemoAttachmentPreview
 import moe.flinty.oamail.mail.MailSummary
 import moe.flinty.oamail.reader.AttachmentRef
 import moe.flinty.oamail.reader.BodyRenderTheme
@@ -93,6 +99,7 @@ import moe.flinty.oamail.ui.AppNavigationState
 import moe.flinty.oamail.ui.AppRoute
 import moe.flinty.oamail.ui.RootTab
 import moe.flinty.oamail.ui.SessionScope
+import moe.flinty.oamail.ui.formatBytes
 import moe.flinty.oamail.ui.formatFullTime
 import moe.flinty.oamail.ui.scopedViewModel
 import moe.flinty.oamail.ui.settings.SettingCategory
@@ -126,6 +133,12 @@ fun MailDetailRoute(
         onIncreaseCacheLimit = {
             navigation.push(AppRoute.SettingPage(SettingCategory.STORAGE), tab = RootTab.SETTINGS)
         },
+        isDemoMode = dependencies.isDemoMode,
+        onLookupDemoAttachment = if (dependencies.isDemoMode) {
+            { ref -> dependencies.demoAttachmentPreview(key, ref) }
+        } else {
+            null
+        },
     )
 }
 
@@ -135,9 +148,12 @@ fun MailDetailScreen(
     viewModel: MailDetailViewModel,
     onBack: (() -> Unit)? = null,
     onIncreaseCacheLimit: () -> Unit = {},
+    isDemoMode: Boolean = false,
+    onLookupDemoAttachment: ((AttachmentRef) -> DemoAttachmentPreview?)? = null,
 ) {
     val context = LocalContext.current
     val resources = LocalResources.current
+    val coroutineScope = rememberCoroutineScope()
     val surfaceColor = MaterialTheme.colorScheme.surface
     val state by viewModel.state.collectAsStateWithLifecycle()
     val busy by viewModel.busyAttachments.collectAsStateWithLifecycle()
@@ -149,6 +165,7 @@ fun MailDetailScreen(
     var confirmEml by rememberSaveable { mutableStateOf(false) }
     var consentFor by rememberSaveable { mutableStateOf<String?>(null) }
     var noViewer by remember { mutableStateOf<AttachmentRef?>(null) }
+    var demoAttachmentPreview by remember { mutableStateOf<DemoAttachmentPreview?>(null) }
     var menuOpen by remember { mutableStateOf(false) }
 
     val saveLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
@@ -211,7 +228,13 @@ fun MailDetailScreen(
                                 text = { Text(stringResource(R.string.detail_save_eml)) },
                                 onClick = {
                                     menuOpen = false
-                                    confirmEml = true
+                                    if (isDemoMode) {
+                                        coroutineScope.launch {
+                                            snackbar.showSnackbar(resources.getString(R.string.demo_export_unavailable))
+                                        }
+                                    } else {
+                                        confirmEml = true
+                                    }
                                 },
                             )
                         }
@@ -264,8 +287,29 @@ fun MailDetailScreen(
                     busy = busy,
                     onShowOnce = viewModel::allowImagesOnce,
                     onAllowSender = { consentFor = current.images.uniqueSender },
-                    onOpenAttachment = viewModel::openAttachment,
-                    onSaveAttachment = { confirmSave = it },
+                    onOpenAttachment = { ref ->
+                        if (isDemoMode) {
+                            val preview = onLookupDemoAttachment?.invoke(ref)
+                            if (preview != null) {
+                                demoAttachmentPreview = preview
+                            } else {
+                                coroutineScope.launch {
+                                    snackbar.showSnackbar(resources.getString(R.string.demo_export_unavailable))
+                                }
+                            }
+                        } else {
+                            viewModel.openAttachment(ref)
+                        }
+                    },
+                    onSaveAttachment = { ref ->
+                        if (isDemoMode) {
+                            coroutineScope.launch {
+                                snackbar.showSnackbar(resources.getString(R.string.demo_export_unavailable))
+                            }
+                        } else {
+                            confirmSave = ref
+                        }
+                    },
                     onExternalLink = { uri ->
                         try {
                             context.startActivity(Intent(Intent.ACTION_VIEW, uri).addCategory(Intent.CATEGORY_BROWSABLE))
@@ -357,6 +401,66 @@ fun MailDetailScreen(
             },
         )
     }
+    demoAttachmentPreview?.let { preview ->
+        DemoAttachmentPreviewDialog(
+            preview = preview,
+            onDismiss = { demoAttachmentPreview = null },
+        )
+    }
+}
+
+@Composable
+private fun DemoAttachmentPreviewDialog(
+    preview: DemoAttachmentPreview,
+    onDismiss: () -> Unit,
+) {
+    val resources = LocalResources.current
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(preview.filename) },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    text = "${preview.mimeType} · ${formatBytes(resources, preview.sizeBytes)}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Text(
+                    text = stringResource(R.string.demo_attachment_preview_badge),
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    SelectionContainer {
+                        Text(
+                            text = preview.content,
+                            style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                            modifier = Modifier
+                                .padding(12.dp)
+                                .testTag("demo-attachment-preview-content"),
+                        )
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = onDismiss,
+                shapes = ButtonDefaults.shapes(),
+            ) {
+                Text(stringResource(R.string.action_ok))
+            }
+        },
+    )
 }
 
 @Composable
@@ -634,8 +738,9 @@ private fun HeadersBlock(headers: MailHeaders, summary: MailSummary?) {
 @Composable
 private fun RecipientLine(label: Int, boxes: List<Mailbox>) {
     if (boxes.isEmpty()) return
+    val separator = stringResource(R.string.list_separator)
     Text(
-        stringResource(label, boxes.joinToString("，") { it.display() }),
+        stringResource(label, boxes.joinToString(separator) { it.display() }),
         style = MaterialTheme.typography.bodySmall,
         color = MaterialTheme.colorScheme.onSurfaceVariant,
     )

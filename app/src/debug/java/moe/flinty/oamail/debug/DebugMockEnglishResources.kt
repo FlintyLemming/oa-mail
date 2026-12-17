@@ -176,6 +176,7 @@ internal class DebugMockEnglishResources(
             R.string.action_apply to "Apply",
             R.string.action_clear to "Clear",
             R.string.action_continue to "Continue",
+            R.string.list_separator to ", ",
 
             // Errors
             R.string.error_network to "Network unavailable or connection timed out. Please try again later.",
@@ -199,6 +200,7 @@ internal class DebugMockEnglishResources(
             R.string.error_confirmation_required to "Confirmation is required before continuing.",
             R.string.error_invalid_input to "Invalid input. Please check and try again.",
             R.string.error_unknown to "Action failed. Please try again.",
+            R.string.error_no_browser to "No browser app found to open this link.",
 
             // Connection wizard
             R.string.connection_title_wizard to "Connect to OpenArchiver",
@@ -236,6 +238,22 @@ internal class DebugMockEnglishResources(
             R.string.stage_skipped to "Skipped",
             R.string.stage_unverified to "This capability could not be verified.",
             R.string.stage_no_mail to "No messages available to verify per-message read access.",
+
+            // Demo mode
+            R.string.demo_entry_title to "Explore without a server",
+            R.string.demo_entry_helper to "Try OA Mail offline using built-in sample archive data. No credentials are saved and no network calls are made.",
+            R.string.demo_entry_action to "Try Demo Mode",
+            R.string.demo_banner_label to "Demo Mode · Sample offline archive",
+            R.string.demo_exit_action to "Exit Demo",
+            R.string.demo_sync_title to "Demo Mode (Offline)",
+            R.string.demo_sync_subtitle to "Built-in sample archive",
+            R.string.demo_sync_detail to "You are exploring built-in offline sample emails. No network connection or server credentials are used.",
+            R.string.demo_settings_title to "Demo Mode",
+            R.string.demo_settings_body to "You are browsing offline sample data. Any changes made here stay in memory and are cleared when you exit.",
+            R.string.demo_settings_connection_note to "Demo Mode uses built-in offline sample archive data. Exit Demo Mode to connect your own OpenArchiver server.",
+            R.string.demo_settings_exit_connect to "Exit Demo & Connect Server",
+            R.string.demo_attachment_preview_badge to "Offline sample attachment preview",
+            R.string.demo_export_unavailable to "Export is unavailable in Demo Mode. Exit demo to connect a real OpenArchiver server.",
 
             // Certificate
             R.string.cert_import_title to "Import client certificate",
@@ -434,6 +452,8 @@ internal class DebugMockEnglishResources(
             R.string.settings_prefetch_desc to "Lookback window, count, size limit & network",
             R.string.settings_appearance to "Appearance & reading",
             R.string.settings_appearance_desc to "Theme, dynamic color, density, external images",
+            R.string.settings_privacy_policy to "Privacy Policy",
+            R.string.settings_privacy_policy_desc to "How OA Mail handles local data and connections",
             R.string.settings_certificate_until to "Valid until %1\$s",
             R.string.settings_storage_summary to "Used %1\$s / Limit %2\$s",
             R.string.settings_prefetch_on to "On · Last %1\$d days, up to %2\$d emails",

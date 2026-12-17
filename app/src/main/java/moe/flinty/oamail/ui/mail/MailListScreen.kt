@@ -130,6 +130,7 @@ import moe.flinty.oamail.state.ReadingDensity
 import moe.flinty.oamail.ui.AppDependencies
 import moe.flinty.oamail.ui.AppNavigationState
 import moe.flinty.oamail.ui.AppRoute
+import moe.flinty.oamail.ui.SessionController
 import moe.flinty.oamail.ui.SessionScope
 import moe.flinty.oamail.ui.UiError
 import moe.flinty.oamail.ui.scopedViewModel
@@ -142,6 +143,7 @@ fun MailListRoute(
     dependencies: AppDependencies,
     scope: SessionScope,
     navigation: AppNavigationState,
+    controller: SessionController? = null,
 ) {
     val viewModel = scopedViewModel(scope, key = "mail-list") {
         MailListViewModel(
@@ -205,6 +207,8 @@ fun MailListRoute(
         onQuickSearchRefresh = viewModel::refreshQuickSearch,
         onQuickSearchLoadMore = viewModel::loadMoreQuickSearch,
         isTopRoute = !navigation.canGoBack,
+        isDemoMode = scope.isDemo,
+        onExitDemo = controller?.let { { it.exitDemoMode() } },
     )
     if (showFilters) {
         MailFilterSheet(
@@ -225,6 +229,8 @@ fun MailListRoute(
             onRetryFailedSources = viewModel::retryFailedSources,
             onOpenConnectionSettings = { navigation.push(AppRoute.ConnectionEditor) },
             onDismiss = { showSyncStatus = false },
+            isDemoMode = scope.isDemo,
+            onExitDemo = controller?.let { { it.exitDemoMode() } },
         )
     }
 }
@@ -323,6 +329,8 @@ fun MailListScreen(
     onQuickSearchRefresh: () -> Unit = {},
     onQuickSearchLoadMore: () -> Unit = {},
     isTopRoute: Boolean = true,
+    isDemoMode: Boolean = false,
+    onExitDemo: (() -> Unit)? = null,
     listState: LazyListState = rememberLazyListState(),
     quickSearchListState: LazyListState = rememberLazyListState(),
     headerScrollState: MailListHeaderScrollState = rememberMailListHeaderScrollState(),
@@ -605,6 +613,9 @@ fun MailListScreen(
                 .padding(padding)
                 .nestedScroll(headerNestedScrollConnection),
         ) {
+            if (isDemoMode) {
+                DemoModeBanner(onExitDemo = onExitDemo)
+            }
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1434,6 +1445,57 @@ private fun QuickSearchErrorCard(
 }
 
 @Composable
+private fun DemoModeBanner(
+    onExitDemo: (() -> Unit)?,
+) {
+    Surface(
+        color = MaterialTheme.colorScheme.secondaryContainer,
+        contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+        shape = RoundedCornerShape(16.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(start = 16.dp, end = 16.dp, top = 8.dp)
+            .testTag("demo-mode-banner"),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 14.dp, end = 6.dp, top = 2.dp, bottom = 2.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(
+                text = stringResource(R.string.demo_banner_label),
+                style = MaterialTheme.typography.labelLarge,
+                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(vertical = 8.dp),
+            )
+            if (onExitDemo != null) {
+                TextButton(
+                    onClick = onExitDemo,
+                    shapes = ButtonDefaults.shapes(),
+                    colors = ButtonDefaults.textButtonColors(
+                        contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                    ),
+                    modifier = Modifier
+                        .heightIn(min = 40.dp)
+                        .testTag("demo-mode-exit"),
+                ) {
+                    Text(
+                        text = stringResource(R.string.demo_exit_action),
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun activeFilterSummary(query: ListQuery): String? {
     val parts = buildList {
         if (query.sourceIds.isNotEmpty()) {
@@ -1441,7 +1503,7 @@ private fun activeFilterSummary(query: ListQuery): String? {
         }
         query.mailbox?.let(::add)
     }
-    return parts.takeIf { it.isNotEmpty() }?.joinToString("，")
+    return parts.takeIf { it.isNotEmpty() }?.joinToString(stringResource(R.string.list_separator))
 }
 
 @Composable

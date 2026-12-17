@@ -240,7 +240,8 @@ fun MailRow(
         },
     )
     val attachmentUnknown = stringResource(R.string.mail_attachment_unknown)
-    val state = if (mail.attachments == AttachmentPresence.UNKNOWN) "$readState，$attachmentUnknown" else readState
+    val listSeparator = stringResource(R.string.list_separator)
+    val state = if (mail.attachments == AttachmentPresence.UNKNOWN) "$readState$listSeparator$attachmentUnknown" else readState
     val cardColor = mailCardContainerColor()
     val targetTopRest = when (position) {
         MailCardPosition.SINGLE, MailCardPosition.TOP -> MailCardOuterCorner

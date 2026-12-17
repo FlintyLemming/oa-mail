@@ -46,7 +46,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.core.os.ConfigurationCompat
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
@@ -61,6 +63,7 @@ import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
+import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CancellationException
@@ -85,6 +88,8 @@ import moe.flinty.oamail.core.AppFailure
 import moe.flinty.oamail.core.AppFailureException
 import moe.flinty.oamail.core.IdentityKey
 import moe.flinty.oamail.core.SessionStamp
+import moe.flinty.oamail.demo.DemoAppDependencies
+import moe.flinty.oamail.demo.DemoLocale
 import moe.flinty.oamail.mail.MailSummary
 import moe.flinty.oamail.reader.SafeBodyWebView
 import moe.flinty.oamail.state.Appearance
@@ -110,10 +115,20 @@ interface SessionController {
     fun connectionRemoved()
 
     fun reload()
+
+    /** Enters strictly offline, in-memory Demo Mode without writing credentials or touching disk. */
+    fun enterDemoMode(locale: Locale = Locale.getDefault()) {}
+
+    /** Exits Demo Mode, clears all in-memory demo state, and returns to the connection setup screen. */
+    fun exitDemoMode() {}
 }
 
 /** Owns ViewModels of one identity; cleared on identity change so old content never leaks. */
-class SessionScope(val identity: IdentityKey, val services: IdentityServices) : ViewModelStoreOwner {
+class SessionScope(
+    val identity: IdentityKey,
+    val services: IdentityServices,
+    val isDemo: Boolean = false,
+) : ViewModelStoreOwner {
     override val viewModelStore: ViewModelStore = ViewModelStore()
     private val entryStores = ConcurrentHashMap<String, ScopedStoreOwner>()
 
@@ -159,17 +174,29 @@ sealed interface AppState {
     data object IdentityTransition : AppState
     data object KeyUnavailable : AppState
     data class StartupFailed(val error: UiError) : AppState
-    data class Connected(val stamp: SessionStamp, val scope: SessionScope) : AppState
+    data class Connected(
+        val stamp: SessionStamp,
+        val scope: SessionScope,
+        val activeDependencies: AppDependencies? = null,
+    ) : AppState {
+        val isDemo: Boolean get() = scope.isDemo
+    }
 }
 
 @OptIn(ExperimentalCoroutinesApi::class)
-class AppViewModel(private val dependencies: AppDependencies) : ViewModel(), SessionController {
+class AppViewModel(
+    private val dependencies: AppDependencies,
+    private val demoDependenciesFactory: (Locale) -> DemoAppDependencies = { locale ->
+        DemoAppDependencies(DemoLocale.fromLocale(locale))
+    },
+) : ViewModel(), SessionController {
     private val initialPreload: ColdStartPreload? = dependencies.peekColdStartPreload()
     private val preloadedAppearance = MutableStateFlow(initialPreload?.appearance)
 
+    private var demoDependencies: DemoAppDependencies? = null
     private var scope: SessionScope? = initialPreload
         ?.takeIf { it.stamp != null && it.failure == null && it.identityServices != null }
-        ?.let { SessionScope(it.stamp!!.identity, it.identityServices!!) }
+        ?.let { SessionScope(it.stamp!!.identity, it.identityServices!!, isDemo = dependencies.isDemoMode) }
 
     private val stateFlow = MutableStateFlow<AppState>(resolveInitialState(initialPreload, scope))
     val state: StateFlow<AppState> = stateFlow.asStateFlow()
@@ -259,10 +286,11 @@ class AppViewModel(private val dependencies: AppDependencies) : ViewModel(), Ses
                 if (preload?.appearance != null && preloadedAppearance.value == null) {
                     preloadedAppearance.value = preload.appearance
                 }
-                val existing = scope?.takeIf { it.identity == stamp.identity }
+                val existing = scope?.takeIf { it.identity == stamp.identity && it.isDemo == dependencies.isDemoMode }
                 val bound = existing ?: SessionScope(
                     stamp.identity,
                     preload?.identityServices ?: dependencies.identityServices(stamp.identity),
+                    isDemo = dependencies.isDemoMode,
                 )
                 if (bound !== scope) {
                     scope?.clear()
@@ -289,12 +317,19 @@ class AppViewModel(private val dependencies: AppDependencies) : ViewModel(), Ses
         scope = null
     }
 
+    private fun dropDemoDependencies() {
+        demoDependencies?.close()
+        demoDependencies = null
+    }
+
     override fun connectionCommitted() {
+        dropDemoDependencies()
         start()
     }
 
     override fun commitIdentityChange(commit: suspend () -> Unit) {
         dropScope()
+        dropDemoDependencies()
         appStartTriggeredFor = null
         preloadedAppearance.value = null
         stateFlow.value = AppState.IdentityTransition
@@ -303,16 +338,49 @@ class AppViewModel(private val dependencies: AppDependencies) : ViewModel(), Ses
 
     override fun connectionRemoved() {
         dropScope()
+        dropDemoDependencies()
         appStartTriggeredFor = null
         preloadedAppearance.value = null
         start()
     }
 
     override fun reload() {
+        dropDemoDependencies()
         start()
     }
 
+    override fun enterDemoMode(locale: Locale) {
+        job?.cancel()
+        job = viewModelScope.launch {
+            dropScope()
+            dropDemoDependencies()
+            preloadedAppearance.value = null
+            wizardOwner.viewModelStore.clear()
+            val demo = demoDependenciesFactory(locale)
+            demoDependencies = demo
+            val stamp = demo.startSession(triggerAppStart = false)
+            val demoScope = SessionScope(
+                identity = stamp.identity,
+                services = demo.identityServices(stamp.identity),
+                isDemo = true,
+            )
+            scope = demoScope
+            stateFlow.value = AppState.Connected(stamp, demoScope, activeDependencies = demo)
+        }
+    }
+
+    override fun exitDemoMode() {
+        job?.cancel()
+        job = null
+        dropScope()
+        dropDemoDependencies()
+        preloadedAppearance.value = null
+        wizardOwner.viewModelStore.clear()
+        stateFlow.value = AppState.NeedsConnection
+    }
+
     fun resetAfterKeyUnavailable() {
+        dropDemoDependencies()
         preloadedAppearance.value = null
         start(before = { dependencies.connectionRepository.resetAfterKeyUnavailable(confirm = true) })
     }
@@ -323,6 +391,7 @@ class AppViewModel(private val dependencies: AppDependencies) : ViewModel(), Ses
 
     override fun onCleared() {
         dropScope()
+        dropDemoDependencies()
         wizardOwner.viewModelStore.clear()
     }
 }
@@ -355,6 +424,10 @@ fun OAMailApp(
     }
     val appearance by appViewModel.appearance.collectAsStateWithLifecycle()
     val transitionError by appViewModel.transitionError.collectAsStateWithLifecycle()
+    val configuration = LocalConfiguration.current
+    val activeLocale = remember(configuration) {
+        ConfigurationCompat.getLocales(configuration).get(0) ?: Locale.getDefault()
+    }
     val dark = when (appearance.theme) {
         ThemeMode.SYSTEM -> isSystemInDarkTheme()
         ThemeMode.LIGHT -> false
@@ -373,7 +446,11 @@ fun OAMailApp(
                         AppState.NeedsConnection -> "needs-connection"
                         AppState.KeyUnavailable -> "key-unavailable"
                         is AppState.StartupFailed -> "startup-failed"
-                        is AppState.Connected -> "connected-${appState.stamp.identity}"
+                        is AppState.Connected -> if (appState.isDemo) {
+                            "demo-${appState.stamp.identity}"
+                        } else {
+                            "connected-${appState.stamp.identity}"
+                        }
                     }
                 },
                 transitionSpec = {
@@ -398,10 +475,15 @@ fun OAMailApp(
                         currentIdentity = null,
                         startWithCertificate = false,
                         onClose = null,
+                        onEnterDemoMode = { appViewModel.enterDemoMode(activeLocale) },
                     )
                     AppState.KeyUnavailable -> KeyUnavailableScreen(onReset = appViewModel::resetAfterKeyUnavailable)
                     is AppState.StartupFailed -> StartupFailedScreen(current.error, onRetry = appViewModel::reload)
-                    is AppState.Connected -> ConnectedShell(dependencies, current, appViewModel)
+                    is AppState.Connected -> ConnectedShell(
+                        dependencies = current.activeDependencies ?: dependencies,
+                        connected = current,
+                        controller = appViewModel,
+                    )
                 }
             }
             transitionError?.let { error ->
@@ -526,7 +608,7 @@ private fun ConnectedShell(
             holder.SaveableStateProvider("root-${target.tab.name}") {
                 CompositionLocalProvider(LocalViewModelStoreOwner provides scope) {
                     when (target.tab) {
-                        RootTab.MAIL -> MailListRoute(dependencies, scope, navigation)
+                        RootTab.MAIL -> MailListRoute(dependencies, scope, navigation, controller)
                         RootTab.SETTINGS -> SettingsRoute(dependencies, scope, controller, navigation)
                     }
                 }
@@ -540,14 +622,18 @@ private fun ConnectedShell(
                         route.category, dependencies, scope, owner, controller, navigation,
                     )
                     AppRoute.ImagePermissions -> ImagePermissionsRoute(scope, owner, navigation)
-                    AppRoute.ConnectionEditor, AppRoute.CertificateImport -> ConnectionEditorRoute(
-                        dependencies = dependencies,
-                        owner = owner,
-                        controller = controller,
-                        currentIdentity = scope.identity,
-                        startWithCertificate = route == AppRoute.CertificateImport,
-                        onClose = { navigation.popEntry(entry.id) },
-                    )
+                    AppRoute.ConnectionEditor, AppRoute.CertificateImport -> if (scope.isDemo) {
+                        LaunchedEffect(entry.id) { controller.exitDemoMode() }
+                    } else {
+                        ConnectionEditorRoute(
+                            dependencies = dependencies,
+                            owner = owner,
+                            controller = controller,
+                            currentIdentity = scope.identity,
+                            startWithCertificate = route == AppRoute.CertificateImport,
+                            onClose = { navigation.popEntry(entry.id) },
+                        )
+                    }
                     is AppRoute.Root -> Unit
                 }
             }

@@ -33,6 +33,8 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -58,12 +60,14 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
@@ -74,9 +78,12 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.ViewModelStoreOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import java.util.Locale
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.launch
 import moe.flinty.oamail.R
 import moe.flinty.oamail.ui.AppDependencies
+import moe.flinty.oamail.ui.AppLinks
 import moe.flinty.oamail.ui.AppNavigationState
 import moe.flinty.oamail.ui.AppRoute
 import moe.flinty.oamail.ui.BackIconButton
@@ -86,6 +93,7 @@ import moe.flinty.oamail.ui.SessionScope
 import moe.flinty.oamail.ui.connection.CertificateCard
 import moe.flinty.oamail.ui.formatBytes
 import moe.flinty.oamail.ui.formatFullTime
+import moe.flinty.oamail.ui.openExternalUrl
 import moe.flinty.oamail.ui.scopedViewModel
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
@@ -110,11 +118,22 @@ fun SettingsRoute(
         viewModel.refreshUsage()
         viewModel.refreshCertificate()
     }
+    val context = LocalContext.current
     val resources = LocalResources.current
+    val coroutineScope = rememberCoroutineScope()
+    val snackbar = remember { SnackbarHostState() }
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val storage by viewModel.storage.collectAsStateWithLifecycle()
     val certificate by viewModel.certificate.collectAsStateWithLifecycle()
     var query by rememberSaveable { mutableStateOf("") }
+
+    val openPrivacyPolicy = {
+        if (!openExternalUrl(context, AppLinks.PRIVACY_POLICY_URL)) {
+            coroutineScope.launch {
+                snackbar.showSnackbar(resources.getString(R.string.error_no_browser))
+            }
+        }
+    }
 
     val summaries = mapOf(
         SettingCategory.CONNECTION to (
@@ -142,6 +161,12 @@ fun SettingsRoute(
     val bottomClearance = GoogleBottomNavBarDefaults.reserveHeight(navBarBottom) + 16.dp
     Scaffold(
         containerColor = surfaces.canvas,
+        snackbarHost = {
+            SnackbarHost(
+                hostState = snackbar,
+                modifier = Modifier.padding(bottom = bottomClearance),
+            )
+        },
         contentWindowInsets = WindowInsets.systemBars.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Top),
     ) { padding ->
         Column(
@@ -194,6 +219,9 @@ fun SettingsRoute(
             ) { browsing ->
                 if (browsing) {
                     Column {
+                        if (scope.isDemo) {
+                            DemoModeSettingsCard(onExitDemo = controller::exitDemoMode)
+                        }
                         SettingsGroup {
                             listOf(SettingCategory.CONNECTION, SettingCategory.CERTIFICATE).forEachIndexed { index, category ->
                                 CategoryRow(category, summaries.getValue(category), settingsGroupShapes(index, 2)) {
@@ -217,10 +245,24 @@ fun SettingsRoute(
                                 navigation.push(AppRoute.SettingPage(SettingCategory.APPEARANCE))
                             }
                         }
+                        SettingsGroup {
+                            PrivacyPolicyRow(
+                                shapes = settingsGroupShapes(0, 1),
+                                onClick = openPrivacyPolicy,
+                            )
+                        }
                     }
                 } else {
                     val results = remember(query) { SettingsCatalog.search(query) { resources.getString(it) } }
-                    if (results.isEmpty()) {
+                    val matchesPrivacyPolicy = remember(query, resources) {
+                        val needle = query.trim().lowercase(Locale.ROOT)
+                        needle.isNotEmpty() && (
+                            resources.getString(R.string.settings_privacy_policy).lowercase(Locale.ROOT).contains(needle) ||
+                                resources.getString(R.string.settings_privacy_policy_desc).lowercase(Locale.ROOT).contains(needle)
+                            )
+                    }
+                    val totalCount = results.size + if (matchesPrivacyPolicy) 1 else 0
+                    if (totalCount == 0) {
                         Text(
                             stringResource(R.string.settings_search_empty),
                             style = MaterialTheme.typography.bodyMedium,
@@ -233,9 +275,15 @@ fun SettingsRoute(
                                 CategoryRow(
                                     category = entry.category,
                                     summary = stringResource(entry.descriptionRes),
-                                    shapes = settingsGroupShapes(index, results.size),
+                                    shapes = settingsGroupShapes(index, totalCount),
                                     title = stringResource(entry.titleRes),
                                 ) { navigation.push(entry.destination) }
+                            }
+                            if (matchesPrivacyPolicy) {
+                                PrivacyPolicyRow(
+                                    shapes = settingsGroupShapes(results.size, totalCount),
+                                    onClick = openPrivacyPolicy,
+                                )
                             }
                         }
                     }
@@ -257,10 +305,18 @@ fun SettingCategoryRoute(
     val viewModel = settingsViewModel(dependencies, scope, controller)
     val onBack = { navigation.back(); Unit }
     when (category) {
-        SettingCategory.CONNECTION -> ConnectionSettingsPage(viewModel, onBack) { navigation.push(AppRoute.ConnectionEditor) }
+        SettingCategory.CONNECTION -> ConnectionSettingsPage(
+            viewModel = viewModel,
+            onBack = onBack,
+            isDemoMode = scope.isDemo,
+            onExitDemo = controller::exitDemoMode,
+            onEdit = { navigation.push(AppRoute.ConnectionEditor) },
+        )
         SettingCategory.CERTIFICATE -> CertificateSettingsPage(
             viewModel = viewModel,
             onBack = onBack,
+            isDemoMode = scope.isDemo,
+            onExitDemo = controller::exitDemoMode,
             onReplace = { navigation.push(AppRoute.CertificateImport) },
             onEditConnection = { navigation.push(AppRoute.ConnectionEditor) },
         )
@@ -271,7 +327,13 @@ fun SettingCategoryRoute(
 }
 
 @Composable
-private fun ConnectionSettingsPage(viewModel: SettingsViewModel, onBack: () -> Unit, onEdit: () -> Unit) {
+private fun ConnectionSettingsPage(
+    viewModel: SettingsViewModel,
+    onBack: () -> Unit,
+    isDemoMode: Boolean,
+    onExitDemo: () -> Unit,
+    onEdit: () -> Unit,
+) {
     var confirmStep by rememberSaveable { mutableIntStateOf(0) }
     val removing by viewModel.removing.collectAsStateWithLifecycle()
     SettingsPage(SettingCategory.CONNECTION.titleRes, onBack, viewModel.events) {
@@ -279,30 +341,48 @@ private fun ConnectionSettingsPage(viewModel: SettingsViewModel, onBack: () -> U
             InfoRow(stringResource(R.string.settings_item_address), viewModel.identity.apiBase, settingsGroupShapes(0, 2))
             InfoRow(stringResource(R.string.settings_user_id), viewModel.identity.userId, settingsGroupShapes(1, 2))
         }
-        SettingsGroup {
-            ActionRow(
-                stringResource(R.string.settings_edit_connection),
-                stringResource(R.string.settings_edit_connection_desc),
-                settingsGroupShapes(0, 1),
-                onEdit,
+        if (isDemoMode) {
+            Text(
+                stringResource(R.string.demo_settings_connection_note),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(horizontal = 4.dp, vertical = 8.dp),
             )
+            Button(
+                onClick = onExitDemo,
+                shapes = ButtonDefaults.shapes(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp),
+            ) {
+                Text(stringResource(R.string.demo_settings_exit_connect))
+            }
+        } else {
+            SettingsGroup {
+                ActionRow(
+                    stringResource(R.string.settings_edit_connection),
+                    stringResource(R.string.settings_edit_connection_desc),
+                    settingsGroupShapes(0, 1),
+                    onEdit,
+                )
+            }
+            Text(
+                stringResource(R.string.settings_remove_explain),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(horizontal = 4.dp, vertical = 8.dp),
+            )
+            Button(
+                onClick = { confirmStep = 1 },
+                shapes = ButtonDefaults.shapes(),
+                enabled = !removing,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = MaterialTheme.colorScheme.error,
+                    contentColor = MaterialTheme.colorScheme.onError,
+                ),
+                modifier = Modifier.fillMaxWidth(),
+            ) { Text(stringResource(R.string.settings_item_remove)) }
         }
-        Text(
-            stringResource(R.string.settings_remove_explain),
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.padding(horizontal = 4.dp, vertical = 8.dp),
-        )
-        Button(
-            onClick = { confirmStep = 1 },
-            shapes = ButtonDefaults.shapes(),
-            enabled = !removing,
-            colors = ButtonDefaults.buttonColors(
-                containerColor = MaterialTheme.colorScheme.error,
-                contentColor = MaterialTheme.colorScheme.onError,
-            ),
-            modifier = Modifier.fillMaxWidth(),
-        ) { Text(stringResource(R.string.settings_item_remove)) }
     }
     when (confirmStep) {
         1 -> AlertDialog(
@@ -346,6 +426,8 @@ private fun ConnectionSettingsPage(viewModel: SettingsViewModel, onBack: () -> U
 private fun CertificateSettingsPage(
     viewModel: SettingsViewModel,
     onBack: () -> Unit,
+    isDemoMode: Boolean,
+    onExitDemo: () -> Unit,
     onReplace: () -> Unit,
     onEditConnection: () -> Unit,
 ) {
@@ -360,20 +442,126 @@ private fun CertificateSettingsPage(
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
         Spacer(Modifier.height(12.dp))
-        SettingsGroup {
-            ActionRow(
-                stringResource(R.string.settings_item_cert_replace),
-                stringResource(R.string.settings_item_cert_replace_desc),
-                settingsGroupShapes(0, 2),
-                onReplace,
+        if (isDemoMode) {
+            Text(
+                stringResource(R.string.demo_settings_connection_note),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
-            ActionRow(
-                stringResource(R.string.settings_item_mtls),
-                stringResource(R.string.settings_item_mtls_desc),
-                settingsGroupShapes(1, 2),
-                onEditConnection,
-            )
+            Spacer(Modifier.height(12.dp))
+            Button(
+                onClick = onExitDemo,
+                shapes = ButtonDefaults.shapes(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp),
+            ) {
+                Text(stringResource(R.string.demo_settings_exit_connect))
+            }
+        } else {
+            SettingsGroup {
+                ActionRow(
+                    stringResource(R.string.settings_item_cert_replace),
+                    stringResource(R.string.settings_item_cert_replace_desc),
+                    settingsGroupShapes(0, 2),
+                    onReplace,
+                )
+                ActionRow(
+                    stringResource(R.string.settings_item_mtls),
+                    stringResource(R.string.settings_item_mtls_desc),
+                    settingsGroupShapes(1, 2),
+                    onEditConnection,
+                )
+            }
         }
+    }
+}
+
+@Composable
+private fun DemoModeSettingsCard(onExitDemo: () -> Unit) {
+    Card(
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.secondaryContainer,
+            contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+        ),
+        shape = RoundedCornerShape(24.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(bottom = 16.dp)
+            .testTag("settings-demo-card"),
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(
+                text = stringResource(R.string.demo_settings_title),
+                style = MaterialTheme.typography.titleMedium,
+            )
+            Text(
+                text = stringResource(R.string.demo_settings_body),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSecondaryContainer,
+            )
+            Button(
+                onClick = onExitDemo,
+                shapes = ButtonDefaults.shapes(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp)
+                    .testTag("settings-exit-demo"),
+            ) {
+                Text(stringResource(R.string.demo_exit_action))
+            }
+        }
+    }
+}
+
+@Composable
+private fun PrivacyPolicyRow(
+    shapes: ListItemShapes,
+    onClick: () -> Unit,
+) {
+    SegmentedListItem(
+        onClick = onClick,
+        shapes = shapes,
+        colors = settingsRowColors(),
+        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .semantics { role = Role.Button }
+            .testTag("settings-privacy-policy"),
+        leadingContent = {
+            Box(
+                Modifier
+                    .size(40.dp)
+                    .background(MaterialTheme.colorScheme.surfaceContainerHighest, CircleShape),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    painterResource(R.drawable.ic_policy),
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(22.dp),
+                )
+            }
+        },
+        supportingContent = {
+            Text(
+                stringResource(R.string.settings_privacy_policy_desc),
+                style = MaterialTheme.typography.bodySmall,
+            )
+        },
+        trailingContent = {
+            Icon(
+                painterResource(R.drawable.ic_open_in_new),
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(18.dp),
+            )
+        },
+    ) {
+        Text(stringResource(R.string.settings_privacy_policy), style = MaterialTheme.typography.titleMedium)
     }
 }
 
