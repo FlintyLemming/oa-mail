@@ -25,6 +25,7 @@ import moe.flinty.oamail.core.AttachmentPresence
 import moe.flinty.oamail.core.IdentityKey
 import moe.flinty.oamail.core.MailKey
 import moe.flinty.oamail.mail.ListQuery
+import moe.flinty.oamail.mail.MailDeleteFailureReason
 import moe.flinty.oamail.mail.MailSummary
 import moe.flinty.oamail.mail.MetadataCompleteness
 import moe.flinty.oamail.mail.SourceSummary
@@ -52,6 +53,7 @@ import moe.flinty.oamail.ui.mail.hasActiveFilters
 import moe.flinty.oamail.ui.mail.isLazyListLayoutSynced
 import moe.flinty.oamail.ui.mail.mailCardCornerRadii
 import moe.flinty.oamail.ui.mail.mailCardPosition
+import moe.flinty.oamail.ui.mail.mailRowPalette
 import moe.flinty.oamail.ui.mail.resolveHeaderSnapTarget
 import moe.flinty.oamail.ui.mail.resolveSwipeDragAxis
 import moe.flinty.oamail.ui.mail.shouldCommitSwipe
@@ -202,6 +204,41 @@ class UiLogicTest {
         val morphedSingle = mailCardCornerRadii(MailCardPosition.SINGLE, swipeMorphProgress = 1f)
         assertEquals(MailCardOuterCorner, morphedSingle.topStart)
         assertEquals(MailCardOuterCorner, morphedSingle.bottomEnd)
+
+        val selectedTop = mailCardCornerRadii(MailCardPosition.TOP, selected = true)
+        assertEquals(MailCardOuterCorner, selectedTop.topStart)
+        assertEquals(MailCardSwipeCorner, selectedTop.bottomStart)
+
+        val selectedMiddle = mailCardCornerRadii(MailCardPosition.MIDDLE, selected = true)
+        assertEquals(MailCardSwipeCorner, selectedMiddle.topStart)
+        assertEquals(MailCardSwipeCorner, selectedMiddle.bottomEnd)
+
+        val selectedBottom = mailCardCornerRadii(MailCardPosition.BOTTOM, selected = true)
+        assertEquals(MailCardSwipeCorner, selectedBottom.topStart)
+        assertEquals(MailCardOuterCorner, selectedBottom.bottomEnd)
+    }
+
+    @OptIn(ExperimentalMaterial3ExpressiveApi::class)
+    @Test
+    fun selectedMailRowPaletteMaintainsAccessibleContrastInLightAndDark() {
+        val schemes = listOf(lightColorScheme(), expressiveLightColorScheme(), darkColorScheme())
+        for (scheme in schemes) {
+            val normal = mailRowPalette(selected = false, scheme = scheme)
+            val selected = mailRowPalette(selected = true, scheme = scheme)
+            assertNotEquals(normal.container, selected.container)
+            assertTrue(
+                "Selected primary text contrast too low: ${wcagContrastRatio(selected.container, selected.primaryText)}",
+                wcagContrastRatio(selected.container, selected.primaryText) >= 4.5,
+            )
+            assertTrue(
+                "Selected secondary text contrast too low: ${wcagContrastRatio(selected.container, selected.secondaryText)}",
+                wcagContrastRatio(selected.container, selected.secondaryText) >= 4.5,
+            )
+            assertTrue(
+                "Selected unread accent contrast too low: ${wcagContrastRatio(selected.container, selected.unreadAccent)}",
+                wcagContrastRatio(selected.container, selected.unreadAccent) >= 4.5,
+            )
+        }
     }
 
     @Test
@@ -657,6 +694,21 @@ class UiLogicTest {
         // Footer items like loading-more are ignored when checking mail keys.
         assertTrue(isLazyListLayoutSynced(listOf(2 to "old-1", 3 to "old-2", 4 to "loading-more"), updated))
         assertFalse(isLazyListLayoutSynced(listOf(4 to "loading-more"), updated))
+    }
+
+    @Test
+    fun deleteFailureReasonMapsToDistinctNonCorruptMessages() {
+        for (reason in MailDeleteFailureReason.entries) {
+            val res = mailDeleteFailureMessage(reason)
+            assertNotEquals("Delete failure $reason must never map to error_corrupt", R.string.error_corrupt, res)
+        }
+        assertEquals(R.string.mail_delete_error_disabled, mailDeleteFailureMessage(MailDeleteFailureReason.DELETION_DISABLED_OR_BLOCKED))
+        assertEquals(R.string.mail_delete_error_forbidden, mailDeleteFailureMessage(MailDeleteFailureReason.PERMISSION_DENIED_OR_LEGAL_HOLD))
+        assertEquals(R.string.mail_delete_error_auth, mailDeleteFailureMessage(MailDeleteFailureReason.AUTH_FAILED))
+        assertEquals(R.string.error_rate_limited, mailDeleteFailureMessage(MailDeleteFailureReason.RATE_LIMITED))
+        assertEquals(R.string.mail_delete_error_network, mailDeleteFailureMessage(MailDeleteFailureReason.NETWORK))
+        assertEquals(R.string.mail_delete_error_server, mailDeleteFailureMessage(MailDeleteFailureReason.SERVER_ERROR))
+        assertEquals(R.string.mail_delete_error_other, mailDeleteFailureMessage(MailDeleteFailureReason.OTHER))
     }
 
     private fun stubIdentityServices(id: IdentityKey): IdentityServices = object : IdentityServices {

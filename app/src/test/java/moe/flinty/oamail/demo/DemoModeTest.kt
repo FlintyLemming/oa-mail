@@ -246,6 +246,74 @@ class DemoModeTest {
         assertEquals(0, realDeps.connectionRepoAccesses.get())
     }
 
+    @Test
+    fun demoModeSupportsInMemoryBatchReadUnreadUndoAndDelete() = runTest(testDispatcher) {
+        val demo = DemoAppDependencies(locale = DemoLocale.EN, now = fixedNow)
+        try {
+            val stamp = demo.startSession(triggerAppStart = false)
+            val services = demo.identityServices(stamp.identity)
+            val store = services.readStateStore
+
+            val initial = demo.mailRepository.list(ListQuery()).first().items
+            assertEquals(20, initial.size)
+            val m1 = initial[0] // unread (18 min ago, after 2-day baseline)
+            val m2 = initial[1] // unread (2 hr ago)
+            val m5 = initial[4] // read (3 days ago, before 2-day baseline)
+
+            // Batch mark read skips already-read m5 and writes overrides for m1 & m2.
+            val readToken = store.setReadBatch(
+                items = listOf(m1, m2, m5).map { it.key to ReadFacts(it.sentAt, it.archivedAt) },
+                read = true,
+            )
+            assertNotNull(readToken)
+            assertEquals(2, readToken!!.count)
+            assertEquals(ReadStatus.READ, readToken.targetStatus)
+
+            val overrides = store.observeOverrides().first()
+            assertEquals(true, overrides[m1.key.id])
+            assertEquals(true, overrides[m2.key.id])
+            assertEquals(ReadStatus.READ, store.resolveStatus(ReadFacts(m1.sentAt, m1.archivedAt), overrides[m1.key.id]))
+
+            // Opening m1 bumps its version; partial batch undo restores only m2.
+            store.markOpened(m1.key)
+            assertEquals(1, store.undoBatch(readToken))
+            assertEquals(ReadStatus.READ, store.observe(m1.key, ReadFacts(m1.sentAt, m1.archivedAt)).first())
+            assertEquals(ReadStatus.UNREAD, store.observe(m2.key, ReadFacts(m2.sentAt, m2.archivedAt)).first())
+
+            // Batch mark unread overrides m5 to UNREAD, then full undo restores m5 to READ.
+            val unreadToken = store.setReadBatch(
+                items = listOf(m5.key to ReadFacts(m5.sentAt, m5.archivedAt)),
+                read = false,
+            )
+            assertNotNull(unreadToken)
+            assertEquals(ReadStatus.UNREAD, store.observe(m5.key, ReadFacts(m5.sentAt, m5.archivedAt)).first())
+            assertEquals(1, store.undoBatch(unreadToken!!))
+            assertEquals(ReadStatus.READ, store.observe(m5.key, ReadFacts(m5.sentAt, m5.archivedAt)).first())
+
+            // In-memory batch delete removes mails from list, cached page, search, previews, and read overrides.
+            val deleteResult = demo.mailRepository.deleteMails(listOf(m1.key.id, "demo-3"))
+            assertTrue(deleteResult.allSucceeded)
+            assertEquals(setOf(m1.key.id, "demo-3"), deleteResult.deletedIds)
+
+            val afterDelete = demo.mailRepository.list(ListQuery()).first().items
+            assertEquals(18, afterDelete.size)
+            assertTrue(afterDelete.none { it.key.id == m1.key.id || it.key.id == "demo-3" })
+
+            val cachedAfterDelete = demo.mailRepository.readAllCachedPage(ListQuery(), limit = 50, offset = 0).items
+            assertEquals(18, cachedAfterDelete.size)
+
+            val invoiceSearch = demo.searchRepository.search(
+                SearchQuery(keywords = "invoice", hasAttachments = true),
+                SearchScope.ONLINE,
+            )
+            assertTrue("Deleted demo-3 must not appear in Demo Mode search", invoiceSearch.page.items.isEmpty())
+            assertTrue(services.previews(listOf(m1.key.id, "demo-3")).isEmpty())
+            assertFalse(m1.key.id in store.observeOverrides().first())
+        } finally {
+            demo.close()
+        }
+    }
+
     /**
      * Disconnected [AppDependencies] whose real services all throw if accessed, verifying that
      * Demo Mode never writes credentials, opens real databases, or touches real network clients.

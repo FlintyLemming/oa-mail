@@ -15,6 +15,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
@@ -40,9 +41,11 @@ import moe.flinty.oamail.core.MailKey
 import moe.flinty.oamail.core.ReadStatus
 import moe.flinty.oamail.core.SessionStamp
 import moe.flinty.oamail.mail.ArchivePage
+import moe.flinty.oamail.mail.BatchDeleteResult
 import moe.flinty.oamail.mail.DefaultMailRepository
 import moe.flinty.oamail.mail.FetchedMime
 import moe.flinty.oamail.mail.ListQuery
+import moe.flinty.oamail.mail.MailDeleteFailureReason
 import moe.flinty.oamail.mail.MailRepository
 import moe.flinty.oamail.mail.MailSummary
 import moe.flinty.oamail.mail.MailWindow
@@ -64,15 +67,19 @@ import moe.flinty.oamail.reader.BodyRepository
 import moe.flinty.oamail.reader.ExternalImagePolicy
 import moe.flinty.oamail.reader.ReadingSession
 import moe.flinty.oamail.state.Appearance
+import moe.flinty.oamail.state.BatchUndoReadToken
 import moe.flinty.oamail.state.ImagePermissionStore
 import moe.flinty.oamail.state.PrefetchPolicy
 import moe.flinty.oamail.state.ReadFacts
+import moe.flinty.oamail.state.ReadRecordEntity
 import moe.flinty.oamail.state.ReadStateStore
 import moe.flinty.oamail.state.ReadingDensity
 import moe.flinty.oamail.state.SettingsRepository
 import moe.flinty.oamail.state.SettingsSnapshot
 import moe.flinty.oamail.state.ThemeMode
 import moe.flinty.oamail.state.UndoReadToken
+import moe.flinty.oamail.state.resolveReadStatus
+import moe.flinty.oamail.ui.mail.MailListEvent
 import moe.flinty.oamail.ui.mail.MailListTopPrepend
 import moe.flinty.oamail.ui.mail.MailListUiState
 import moe.flinty.oamail.ui.mail.MailListViewModel
@@ -1332,6 +1339,235 @@ class MailListViewModelTest {
         collectJob.cancel()
     }
 
+    @Test
+    fun multiSelectTracksReactiveReadSummarySelectAllAndClearsOnFilterOrQuickSearch() = runTest(testDispatcher) {
+        val baseline = Instant.ofEpochSecond(1_700_000_000L)
+        val unread1 = mail("u1", sentSeconds = 1_700_000_100L)
+        val read1 = mail("r1", sentSeconds = 1_699_999_900L)
+        val unknown1 = mail("k1", sentSeconds = 1_700_000_200L).copy(archivedAt = null)
+        val readStore = FakeUnitReadStateStore(baseline)
+        val repo = FakeUnitMailRepository(onlineItems = listOf(unread1, read1, unknown1))
+        val searchRepo = FakeUnitSearchRepository(onlineItems = listOf(unread1))
+
+        val vm = createMailListVm(
+            mailRepository = repo,
+            readStateStore = readStore,
+            searchRepository = searchRepo,
+        )
+        runCurrent()
+
+        assertFalse(vm.state.value.isSelectionMode)
+
+        // Selecting an unread mail makes primary action "mark as read" with non-mixed state.
+        vm.enterSelection("u1")
+        assertTrue(vm.state.value.isSelectionMode)
+        assertEquals(setOf("u1"), vm.state.value.selectedIds)
+        assertTrue(vm.state.value.primaryBatchMarkAsRead)
+        assertFalse(vm.state.value.isMixedReadSelection)
+        assertFalse(vm.state.value.allLoadedSelected)
+
+        // Adding a read mail switches to mixed selection (primary mark read + overflow mark unread).
+        vm.toggleSelection("r1")
+        assertEquals(setOf("u1", "r1"), vm.state.value.selectedIds)
+        assertTrue(vm.state.value.primaryBatchMarkAsRead)
+        assertTrue(vm.state.value.isMixedReadSelection)
+
+        // Deselecting u1 leaves only r1 (all read) -> primary flips to mark unread!
+        vm.toggleSelection("u1")
+        assertEquals(setOf("r1"), vm.state.value.selectedIds)
+        assertFalse(vm.state.value.primaryBatchMarkAsRead)
+        assertFalse(vm.state.value.isMixedReadSelection)
+
+        // Reactive read-state override (e.g., external markOpened/override) updates summary immediately.
+        readStore.setOverride("r1", read = false)
+        runCurrent()
+        assertTrue("Overriding r1 to unread should flip primary action to mark read", vm.state.value.primaryBatchMarkAsRead)
+        readStore.setOverride("r1", read = true)
+        runCurrent()
+        assertFalse(vm.state.value.primaryBatchMarkAsRead)
+
+        // UNKNOWN mail counts as unread/unknown for smart primary mark read.
+        vm.toggleSelection("k1")
+        assertTrue(vm.state.value.primaryBatchMarkAsRead)
+        assertTrue(vm.state.value.isMixedReadSelection)
+
+        // toggleSelectAll selects all loaded items; calling again clears selection and exits selection mode.
+        vm.toggleSelectAll()
+        assertEquals(setOf("u1", "r1", "k1"), vm.state.value.selectedIds)
+        assertTrue(vm.state.value.allLoadedSelected)
+        vm.toggleSelectAll()
+        assertTrue(vm.state.value.selectedIds.isEmpty())
+        assertFalse(vm.state.value.isSelectionMode)
+
+        // Background sync prunes vanished IDs while keeping still-present selected IDs.
+        vm.enterSelection("u1")
+        vm.toggleSelection("r1")
+        repo.onlineItems = listOf(unread1, mail("new-top", sentSeconds = 1_700_000_500L))
+        vm.refresh()
+        runCurrent()
+        assertEquals(setOf("u1"), vm.state.value.selectedIds)
+
+        // Changing query filter clears selection.
+        vm.setQuery(ListQuery(sourceIds = setOf("src-2")))
+        runCurrent()
+        assertTrue(vm.state.value.selectedIds.isEmpty())
+        assertFalse(vm.state.value.isSelectionMode)
+
+        // Entering and exiting quick search clears selection cleanly.
+        repo.onlineItems = listOf(unread1, read1)
+        vm.setQuery(ListQuery())
+        runCurrent()
+        vm.enterSelection("u1")
+        vm.updateQuickSearchInput("subject")
+        vm.submitQuickSearch()
+        runCurrent()
+        assertTrue(vm.state.value.quickSearch.active)
+        assertTrue(vm.state.value.selectedIds.isEmpty())
+        vm.enterSelection("u1")
+        assertEquals(setOf("u1"), vm.state.value.selectedIds)
+        vm.exitQuickSearch()
+        runCurrent()
+        assertTrue(vm.state.value.selectedIds.isEmpty())
+    }
+
+    @Test
+    fun batchMarkReadUnreadAndUndoHandleFullPartialAndExpiredRestores() = runTest(testDispatcher) {
+        val baseline = Instant.ofEpochSecond(1_700_000_000L)
+        val u1 = mail("u1", sentSeconds = 1_700_000_100L)
+        val u2 = mail("u2", sentSeconds = 1_700_000_200L)
+        val r1 = mail("r1", sentSeconds = 1_699_999_900L)
+        val readStore = FakeUnitReadStateStore(baseline)
+        val repo = FakeUnitMailRepository(onlineItems = listOf(u1, u2, r1))
+        val vm = createMailListVm(mailRepository = repo, readStateStore = readStore)
+        val events = mutableListOf<MailListEvent>()
+        val collectJob = launch { vm.events.collect { events += it } }
+        runCurrent()
+
+        // Select u1, u2, r1 and batch mark read -> skips already-read r1, marks u1 & u2, exits selection.
+        vm.toggleSelectAll()
+        vm.batchMarkRead(read = true)
+        runCurrent()
+
+        assertFalse(vm.state.value.isSelectionMode)
+        assertFalse(vm.state.value.selectionBusy)
+        val markedEvent = events.last() as MailListEvent.BatchMarkedRead
+        assertEquals(ReadStatus.READ, markedEvent.token.targetStatus)
+        assertEquals(2, markedEvent.token.count)
+        assertEquals(ReadStatus.READ, readStore.currentStatus(u1))
+        assertEquals(ReadStatus.READ, readStore.currentStatus(u2))
+
+        // Opening u1 bumps its version, so batch undo partially restores only u2.
+        readStore.markOpened(u1.key)
+        vm.undoBatch(markedEvent.token)
+        runCurrent()
+        assertEquals(MailListEvent.BatchUndoPartial(restoredCount = 1), events.last())
+        assertEquals(ReadStatus.READ, readStore.currentStatus(u1))
+        assertEquals(ReadStatus.UNREAD, readStore.currentStatus(u2))
+
+        // Re-running undo on the same token now reports BatchUndoExpired.
+        vm.undoBatch(markedEvent.token)
+        runCurrent()
+        assertEquals(MailListEvent.BatchUndoExpired, events.last())
+
+        // Mark all as unread -> overrides u1 and r1 (u2 already unread), then full undo succeeds cleanly.
+        vm.toggleSelectAll()
+        vm.batchMarkRead(read = false)
+        runCurrent()
+        val unreadEvent = events.last() as MailListEvent.BatchMarkedRead
+        assertEquals(ReadStatus.UNREAD, unreadEvent.token.targetStatus)
+        assertEquals(2, unreadEvent.token.count)
+        assertEquals(ReadStatus.UNREAD, readStore.currentStatus(u1))
+        assertEquals(ReadStatus.UNREAD, readStore.currentStatus(r1))
+
+        vm.undoBatch(unreadEvent.token)
+        runCurrent()
+        assertEquals(MailListEvent.UndoApplied, events.last())
+        assertEquals(ReadStatus.READ, readStore.currentStatus(u1))
+        assertEquals(ReadStatus.READ, readStore.currentStatus(r1))
+
+        collectJob.cancel()
+    }
+
+    @Test
+    fun batchDeleteHandlesFullSuccessPartialFailureAllFailureAndQuickSearchSync() = runTest(testDispatcher) {
+        val m1 = mail("m1", sentSeconds = 1_700_000_300L)
+        val m2 = mail("m2", sentSeconds = 1_700_000_200L)
+        val m3 = mail("m3", sentSeconds = 1_700_000_100L)
+        val deleteGate = CompletableDeferred<Unit>()
+        val repo = FakeUnitMailRepository(
+            onlineItems = listOf(m1, m2, m3),
+            deleteGate = deleteGate,
+            deleteFailuresById = mapOf("m2" to MailDeleteFailureReason.PERMISSION_DENIED_OR_LEGAL_HOLD),
+        )
+        val searchRepo = FakeUnitSearchRepository(onlineItems = listOf(m2, m3))
+        val vm = createMailListVm(
+            mailRepository = repo,
+            searchRepository = searchRepo,
+            loadPreviews = { mapOf("m1" to "p1", "m2" to "p2", "m3" to "p3") },
+        )
+        val events = mutableListOf<MailListEvent>()
+        val collectJob = launch { vm.events.collect { events += it } }
+        vm.setPreviewsWanted(true)
+        runCurrent()
+
+        // Partial delete: m1 deleted, m2 fails Legal Hold.
+        vm.enterSelection("m1")
+        vm.toggleSelection("m2")
+        vm.batchDeleteSelected()
+        runCurrent()
+
+        // While in flight, selectionBusy is true and duplicate calls are ignored.
+        assertTrue(vm.state.value.selectionBusy)
+        vm.clearSelection()
+        vm.batchDeleteSelected()
+        assertEquals(1, repo.deleteCalls.size)
+
+        deleteGate.complete(Unit)
+        runCurrent()
+
+        assertFalse(vm.state.value.selectionBusy)
+        assertEquals(listOf("m2", "m3"), vm.state.value.items.map { it.key.id })
+        assertFalse("m1" in vm.state.value.previews)
+        assertEquals(setOf("m2"), vm.state.value.selectedIds)
+        assertEquals(
+            MailListEvent.BatchDeletePartial(
+                deletedCount = 1,
+                failedCount = 1,
+                reason = MailDeleteFailureReason.PERMISSION_DENIED_OR_LEGAL_HOLD,
+            ),
+            events.last(),
+        )
+
+        // All failure (400 deletion disabled): keeps selection intact and emits BatchDeleteFailed.
+        repo.deleteGate = null
+        repo.deleteFailuresById = emptyMap()
+        repo.defaultDeleteFailure = MailDeleteFailureReason.DELETION_DISABLED_OR_BLOCKED
+        vm.batchDeleteSelected()
+        runCurrent()
+        assertEquals(setOf("m2"), vm.state.value.selectedIds)
+        assertEquals(
+            MailListEvent.BatchDeleteFailed(MailDeleteFailureReason.DELETION_DISABLED_OR_BLOCKED),
+            events.last(),
+        )
+
+        // Full delete inside quick search removes from both quickSearch.results and items, exits selection.
+        repo.defaultDeleteFailure = null
+        vm.updateQuickSearchInput("Subject")
+        vm.submitQuickSearch()
+        runCurrent()
+        assertEquals(listOf("m2", "m3"), vm.state.value.quickSearch.results.map { it.key.id })
+        vm.enterSelection("m3")
+        vm.batchDeleteSelected()
+        runCurrent()
+        assertFalse(vm.state.value.isSelectionMode)
+        assertEquals(listOf("m2"), vm.state.value.quickSearch.results.map { it.key.id })
+        assertEquals(1L, vm.state.value.quickSearch.estimatedTotal)
+        assertEquals(listOf("m2"), vm.state.value.items.map { it.key.id })
+        assertEquals(MailListEvent.BatchDeleted(1), events.last())
+
+        collectJob.cancel()
+    }
+
     private fun createAppVm(dependencies: AppDependencies): AppViewModel {
         val factory = object : ViewModelProvider.Factory {
             @Suppress("UNCHECKED_CAST")
@@ -1349,6 +1585,9 @@ class MailListViewModelTest {
         var loadNextFailure: AppFailure? = null,
         var endReached: Boolean = true,
         var refreshGate: CompletableDeferred<Unit>? = null,
+        var deleteGate: CompletableDeferred<Unit>? = null,
+        var defaultDeleteFailure: MailDeleteFailureReason? = null,
+        var deleteFailuresById: Map<String, MailDeleteFailureReason> = emptyMap(),
         var preloadedInitialPage: PreloadedCachedPage? = null,
         var loadNextAppendedItems: List<MailSummary> = emptyList(),
     ) : MailRepository {
@@ -1357,6 +1596,7 @@ class MailListViewModelTest {
         val loadNextCalls = AtomicInteger()
         val lastSyncedAtCalls = AtomicInteger()
         val readAllCachedCalls = mutableListOf<Pair<Int, Int>>()
+        val deleteCalls = mutableListOf<List<String>>()
         var lastListedQuery: ListQuery? = null
         private val flows = mutableMapOf<ListQuery, MutableStateFlow<MailWindow>>()
         private var activeQuery = ListQuery()
@@ -1444,6 +1684,31 @@ class MailListViewModelTest {
             if (staged.query != query) return null
             preloadedInitialPage = null
             return staged
+        }
+
+        override suspend fun deleteMails(mailIds: List<String>): BatchDeleteResult {
+            val unique = mailIds.distinct()
+            deleteCalls += unique
+            deleteGate?.await()
+            val deleted = LinkedHashSet<String>()
+            val failed = LinkedHashMap<String, MailDeleteFailureReason>()
+            for (id in unique) {
+                val reason = deleteFailuresById[id] ?: defaultDeleteFailure
+                if (reason != null) {
+                    failed[id] = reason
+                } else {
+                    deleted += id
+                }
+            }
+            if (deleted.isNotEmpty()) {
+                onlineItems = onlineItems.filterNot { it.key.id in deleted }
+                cachedItems = cachedItems.filterNot { it.key.id in deleted }
+                flows.forEach { (_, flow) ->
+                    val current = flow.value
+                    flow.value = current.copy(items = current.items.filterNot { it.key.id in deleted })
+                }
+            }
+            return BatchDeleteResult(deletedIds = deleted, failedById = failed)
         }
 
         override suspend fun fetchMime(key: MailKey, priority: FetchPriority): FetchedMime =
@@ -1563,11 +1828,114 @@ class MailListViewModelTest {
         override suspend fun cancel(identity: IdentityKey) = Unit
     }
 
+    private class FakeUnitReadStateStore(
+        private val baseline: Instant = Instant.ofEpochSecond(1_700_000_000L),
+    ) : ReadStateStore {
+        private val records = MutableStateFlow<Map<String, ReadRecordEntity>>(emptyMap())
+        private var counter = 0L
+
+        fun setOverride(mailId: String, read: Boolean) {
+            val version = ++counter
+            records.update { it + (mailId to ReadRecordEntity(mailId, version, read = read)) }
+        }
+
+        fun currentStatus(mail: MailSummary): ReadStatus =
+            resolveReadStatus(ReadFacts(mail.sentAt, mail.archivedAt), baseline, records.value[mail.key.id]?.read)
+
+        override suspend fun markSwipe(key: MailKey, facts: ReadFacts): UndoReadToken? {
+            val existing = records.value[key.id]
+            if (resolveReadStatus(facts, baseline, existing?.read) != ReadStatus.UNREAD) return null
+            val version = ++counter
+            records.update { it + (key.id to ReadRecordEntity(key.id, version, read = true)) }
+            return UndoReadToken(key, version, existing, ReadStatus.READ)
+        }
+
+        override suspend fun toggleSwipe(key: MailKey, facts: ReadFacts): UndoReadToken? {
+            val existing = records.value[key.id]
+            val targetRead = resolveReadStatus(facts, baseline, existing?.read) == ReadStatus.UNREAD
+            val targetStatus = if (targetRead) ReadStatus.READ else ReadStatus.UNREAD
+            val version = ++counter
+            records.update { it + (key.id to ReadRecordEntity(key.id, version, read = targetRead)) }
+            return UndoReadToken(key, version, existing, targetStatus)
+        }
+
+        override suspend fun markOpened(key: MailKey) {
+            val version = ++counter
+            records.update { it + (key.id to ReadRecordEntity(key.id, version, read = true)) }
+        }
+
+        override suspend fun undo(token: UndoReadToken): Boolean {
+            val current = records.value[token.key.id] ?: return false
+            if (current.version != token.appliedVersion) return false
+            records.update { map ->
+                val previous = token.previous
+                if (previous == null) map - token.key.id else map + (token.key.id to previous)
+            }
+            return true
+        }
+
+        override fun observe(key: MailKey, facts: ReadFacts): Flow<ReadStatus> =
+            records.map { resolveReadStatus(facts, baseline, it[key.id]?.read) }
+
+        override suspend fun setReadBatch(
+            items: List<Pair<MailKey, ReadFacts>>,
+            read: Boolean,
+        ): BatchUndoReadToken? {
+            val deduped = LinkedHashMap<String, Pair<MailKey, ReadFacts>>()
+            items.forEach { (key, facts) -> deduped.putIfAbsent(key.id, key to facts) }
+            val targetStatus = if (read) ReadStatus.READ else ReadStatus.UNREAD
+            val current = records.value
+            val pending = deduped.values.filter { (key, facts) ->
+                resolveReadStatus(facts, baseline, current[key.id]?.read) != targetStatus
+            }
+            if (pending.isEmpty()) return null
+            val version = ++counter
+            val entries = ArrayList<UndoReadToken>(pending.size)
+            val updates = HashMap<String, ReadRecordEntity>(pending.size)
+            for ((key, _) in pending) {
+                val previous = current[key.id]
+                updates[key.id] = ReadRecordEntity(key.id, version, read = read)
+                entries += UndoReadToken(key, version, previous, targetStatus)
+            }
+            records.update { it + updates }
+            return BatchUndoReadToken(entries, targetStatus)
+        }
+
+        override suspend fun undoBatch(token: BatchUndoReadToken): Int {
+            var restored = 0
+            records.update { map ->
+                val mutable = map.toMutableMap()
+                for (entry in token.entries) {
+                    val existing = mutable[entry.key.id] ?: continue
+                    if (existing.version != entry.appliedVersion) continue
+                    val previous = entry.previous
+                    if (previous == null) mutable.remove(entry.key.id) else mutable[entry.key.id] = previous
+                    restored++
+                }
+                mutable
+            }
+            return restored
+        }
+
+        override fun observeOverrides(): Flow<Map<String, Boolean>> =
+            records.map { map -> map.mapValues { it.value.read } }
+
+        override fun resolveStatus(facts: ReadFacts, overrideRead: Boolean?): ReadStatus =
+            resolveReadStatus(facts, baseline, overrideRead)
+
+        override suspend fun deleteByMailIds(mailIds: Collection<String>) {
+            if (mailIds.isEmpty()) return
+            records.update { it - mailIds.toSet() }
+        }
+    }
+
     private class NoOpReadStateStore : ReadStateStore {
         override suspend fun markSwipe(key: MailKey, facts: ReadFacts): UndoReadToken? = null
         override suspend fun toggleSwipe(key: MailKey, facts: ReadFacts): UndoReadToken? = null
         override suspend fun markOpened(key: MailKey) = Unit
         override suspend fun undo(token: UndoReadToken): Boolean = false
         override fun observe(key: MailKey, facts: ReadFacts): Flow<ReadStatus> = flowOf(ReadStatus.UNKNOWN)
+        override fun observeOverrides(): Flow<Map<String, Boolean>> = flowOf(emptyMap())
+        override fun resolveStatus(facts: ReadFacts, overrideRead: Boolean?): ReadStatus = ReadStatus.UNKNOWN
     }
 }

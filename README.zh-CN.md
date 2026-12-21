@@ -1,7 +1,7 @@
 <div align="center">
   <img src="app/src/main/res/mipmap-xxxhdpi/ic_launcher_round.png" width="96" height="96" alt="OA Mail 图标" />
   <h1>OA Mail</h1>
-  <p><strong>面向 OpenArchiver 的原生 Android 只读邮件归档客户端</strong></p>
+  <p><strong>面向 OpenArchiver 的原生 Android 邮件归档客户端</strong></p>
   <p>基于 Kotlin、Jetpack Compose 与 Material 3 Expressive 构建 —— 专注缓存优先的流畅阅读、严格隐私防护与加密离线访问。</p>
   <p>
     <a href="README.md">English</a> | <strong>简体中文</strong>
@@ -19,7 +19,7 @@
 
 **OA Mail** 用于连接单个自托管 **OpenArchiver** 实例，让你在 Android 设备上顺畅浏览、搜索和阅读归档邮件、查看或导出附件，并在离线时继续阅读已缓存的邮件内容。客户端直接对接现有 OpenArchiver API，无需修改服务端。
 
-> **定位说明：** OA Mail 是一款专注“看邮件”的单实例只读归档客户端，不包含发信、回复、转发、删除服务端邮件以及归档源或用户管理功能。
+> **定位说明：** OA Mail 专注单实例归档邮件浏览与阅读，不包含写信、发信、回复、转发以及归档源或用户管理功能。列表与原位快捷搜索支持多选批量本地已读/未读管理，并可选通过 OpenArchiver 的 `DELETE /api/v1/archived-emails/{id}` 接口执行经显式确认的服务端永久删除（需服务端开启 `ENABLE_DELETION=true`、具备 `delete:archive` 权限且邮件未处于 Legal Hold 保护状态）。
 
 ---
 
@@ -53,7 +53,7 @@
 - **紧凑 / 舒适阅读密度**：默认采用信息高效的双行紧凑列表（发件人、时间、主题、未读圆点、附件图标），也可在设置中切换为带正文摘要的舒适模式。
 - **现代交互与动效**：悬浮胶囊底部导航栏（“邮件”与“设置”各自维护独立返回栈）、支持触感反馈的预测性返回手势，以及 Android 系统设置风格的分组设置页与本地设置搜索。
 - **自适应主题**：支持跟随系统 / 浅色 / 深色主题，Android 12 及以上支持壁纸动态取色（Dynamic Color）。
-- **本地已读管理**：首页右滑即可切换本地已读/未读状态，提供一键**撤销** Snackbar，并为 TalkBack 提供等价无障碍操作。
+- **本地已读管理与多选批量操作**：首页右滑即可切换本地已读/未读状态，提供一键**撤销** Snackbar 及等价 TalkBack 无障碍操作；长按邮件列表或原位快捷搜索中的任意邮件即可进入多选模式，支持全选、批量设为已读/标为未读（含批量撤销）以及经显式确认的服务端永久删除（同步清理本机加密缓存与已读记录）。
 
 ### 缓存优先极速冷启动与克制同步状态
 - **冷启动直达缓存**：启动后优先展示本机已缓存邮件列表（包含已缓存正文与元数据），不阻塞等待远端网络响应；多归档源在后台有界并发刷新。

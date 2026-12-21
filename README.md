@@ -1,7 +1,7 @@
 <div align="center">
   <img src="app/src/main/res/mipmap-xxxhdpi/ic_launcher_round.png" width="96" height="96" alt="OA Mail Icon" />
   <h1>OA Mail</h1>
-  <p><strong>A native Android read-only email archive client for OpenArchiver</strong></p>
+  <p><strong>A native Android email archive client for OpenArchiver</strong></p>
   <p>Built with Kotlin, Jetpack Compose, and Material 3 Expressive — designed for fast cache-first reading, strict privacy, and encrypted offline access.</p>
   <p>
     <strong>English</strong> | <a href="README.zh-CN.md">简体中文</a>
@@ -19,7 +19,7 @@
 
 **OA Mail** connects to a single self-hosted **OpenArchiver** instance so you can browse, search, and read archived emails, inspect or export attachments, and continue reading cached messages offline — all inside a fast, native Android interface with no server-side modifications required.
 
-> **Read-only by design:** OA Mail focuses strictly on browsing and reading email archives. It does not send, reply, forward, or delete emails on the server, nor manage ingestion sources or users.
+> **Archive-focused by design:** OA Mail focuses on browsing, searching, and reading email archives. It does not compose, send, reply, or forward emails, nor manage ingestion sources or users. Multi-select supports local batch read/unread tracking and optional permanent email deletion via OpenArchiver's `DELETE /api/v1/archived-emails/{id}` API (requires explicit confirmation, `ENABLE_DELETION=true` on the server, `delete:archive` permission, and no active legal hold).
 
 ---
 
@@ -53,7 +53,7 @@
 - **Compact & Comfortable Densities**: Defaults to a crisp 2-line compact list (sender, timestamp, subject, unread dot, attachment icon) with an optional comfortable layout that adds message previews.
 - **Modern Motion & Navigation**: Floating capsule bottom navigation bar with independent back stacks for Mail and Settings, predictive back gestures with haptic feedback, and Pixel Expressive grouped settings with instant local settings search.
 - **Adaptive Theming**: Supports System / Light / Dark themes and Material You dynamic color on Android 12+.
-- **Quick Local Read Tracking**: Swipe right on any email to toggle read/unread locally with a one-tap **Undo** snackbar and full TalkBack accessibility actions.
+- **Quick Local Read Tracking & Multi-Select Batch Actions**: Swipe right on any email to toggle read/unread locally with a one-tap **Undo** snackbar and full TalkBack accessibility actions. Long-press any row in the mail list or inline quick search to enter multi-select mode for batch mark-as-read/unread (with batch **Undo**) or confirmed permanent deletion on the OpenArchiver server (cleaning up local cache and read state automatically).
 
 ### Cache-First Instant Startup & Subtle Sync Status
 - **Instant Cold Start**: Opens straight into locally cached mail (both downloaded bodies and metadata) without blocking on remote network round trips, while refreshing sources concurrently in the background.

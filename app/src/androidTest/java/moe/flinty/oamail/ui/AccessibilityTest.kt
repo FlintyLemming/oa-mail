@@ -8,12 +8,14 @@ import androidx.compose.ui.test.assertHeightIsAtLeast
 import androidx.compose.ui.test.assertWidthIsAtLeast
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.test.longClick
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -167,5 +169,54 @@ class AccessibilityTest {
             "clear button (${clearBounds.left}..${clearBounds.right}) should stay inside search bar (${searchBounds.left}..${searchBounds.right})",
             clearBounds.left >= searchBounds.left && clearBounds.right <= searchBounds.right + 1.dp,
         )
+    }
+
+    @Test
+    fun multiSelectTopAndBottomBarsStayNonOverlappingWithTouchTargetsAtDoubleFontScale() {
+        val dependencies = connectedFakeDependencies(
+            items = listOf(
+                testMail("acc-1", subject = "Unread Accessible", unread = true),
+                testMail("acc-2", subject = "Read Accessible", unread = false),
+            ),
+        )
+        rule.setContent {
+            val base = LocalDensity.current
+            CompositionLocalProvider(LocalDensity provides Density(base.density, 2.0f)) {
+                OAMailApp(dependencies = dependencies)
+            }
+        }
+        rule.onAllNodesWithTag("mail-row")[0].performTouchInput { longClick() }
+        rule.onAllNodesWithTag("mail-row")[1].performClick()
+        rule.waitForIdle()
+
+        val closeNode = rule.onNodeWithTag("mail-selection-close")
+            .assertWidthIsAtLeast(48.dp)
+            .assertHeightIsAtLeast(48.dp)
+        val countNode = rule.onNodeWithTag("mail-selection-count")
+        val selectAllNode = rule.onNodeWithTag("mail-selection-select-all")
+            .assertWidthIsAtLeast(48.dp)
+            .assertHeightIsAtLeast(48.dp)
+
+        val closeBounds = closeNode.getUnclippedBoundsInRoot()
+        val countBounds = countNode.getUnclippedBoundsInRoot()
+        val selectAllBounds = selectAllNode.getUnclippedBoundsInRoot()
+        assertTrue("count should start right of close button", countBounds.left >= closeBounds.right)
+        assertTrue("select-all should start right of count text", selectAllBounds.left >= countBounds.right)
+
+        val primaryNode = rule.onNodeWithTag("mail-selection-mark-read")
+            .assertWidthIsAtLeast(48.dp)
+            .assertHeightIsAtLeast(48.dp)
+        val moreNode = rule.onNodeWithTag("mail-selection-more")
+            .assertWidthIsAtLeast(48.dp)
+            .assertHeightIsAtLeast(48.dp)
+        val deleteNode = rule.onNodeWithTag("mail-selection-delete")
+            .assertWidthIsAtLeast(48.dp)
+            .assertHeightIsAtLeast(48.dp)
+
+        val primaryBounds = primaryNode.getUnclippedBoundsInRoot()
+        val moreBounds = moreNode.getUnclippedBoundsInRoot()
+        val deleteBounds = deleteNode.getUnclippedBoundsInRoot()
+        assertTrue("overflow button must not overlap primary button", moreBounds.left >= primaryBounds.right)
+        assertTrue("delete button must not overlap overflow button", deleteBounds.left >= moreBounds.right)
     }
 }

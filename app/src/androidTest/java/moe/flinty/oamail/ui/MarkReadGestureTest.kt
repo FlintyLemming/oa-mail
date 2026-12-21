@@ -153,6 +153,13 @@ class MarkReadGestureTest {
         rule.waitForIdle()
         assertEquals(0, recorder.marks)
         assertEquals(0, recorder.opens)
+
+        // Full right-swipe release on a disabled row must also be absorbed without firing onOpen or onMarkRead.
+        rule.onNodeWithTag("mail-row").performTouchInput { swipeRight(startX = left + 10f, endX = right - 10f) }
+        rule.waitForIdle()
+        rule.onNodeWithTag("mail-swipe-pill", useUnmergedTree = true).assertDoesNotExist()
+        assertEquals(0, recorder.marks)
+        assertEquals(0, recorder.opens)
     }
 
     @Test

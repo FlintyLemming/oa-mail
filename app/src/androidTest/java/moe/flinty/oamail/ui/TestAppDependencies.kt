@@ -46,8 +46,10 @@ import moe.flinty.oamail.core.IdentityKey
 import moe.flinty.oamail.core.MailKey
 import moe.flinty.oamail.core.ReadStatus
 import moe.flinty.oamail.core.SessionStamp
+import moe.flinty.oamail.mail.BatchDeleteResult
 import moe.flinty.oamail.mail.FetchedMime
 import moe.flinty.oamail.mail.ListQuery
+import moe.flinty.oamail.mail.MailDeleteFailureReason
 import moe.flinty.oamail.mail.MailRepository
 import moe.flinty.oamail.mail.MailSummary
 import moe.flinty.oamail.mail.MailWindow
@@ -74,6 +76,7 @@ import moe.flinty.oamail.reader.Mailbox
 import moe.flinty.oamail.reader.ReadingCacheBackend
 import moe.flinty.oamail.reader.ReadingSession
 import moe.flinty.oamail.state.Appearance
+import moe.flinty.oamail.state.BatchUndoReadToken
 import moe.flinty.oamail.state.ImagePermissionStore
 import moe.flinty.oamail.state.PrefetchPolicy
 import moe.flinty.oamail.state.ReadFacts
@@ -210,6 +213,10 @@ class FakeMailRepository(
     var lastSyncedAtMillisValue: Long? = null
     var refreshFailure: AppFailure? = null
     var refreshGate: CompletableDeferred<Unit>? = null
+    var deleteGate: CompletableDeferred<Unit>? = null
+    var defaultDeleteFailure: MailDeleteFailureReason? = null
+    var deleteFailuresById: Map<String, MailDeleteFailureReason> = emptyMap()
+    val deleteCalls = mutableListOf<List<String>>()
     var failedSources: Set<String> = emptySet()
     val refreshCalls = AtomicInteger()
     val retryFailedCalls = AtomicInteger()
@@ -265,6 +272,32 @@ class FakeMailRepository(
     }
 
     override suspend fun lastSyncedAtMillis(): Long? = lastSyncedAtMillisValue
+
+    override suspend fun deleteMails(mailIds: List<String>): BatchDeleteResult {
+        val unique = mailIds.distinct()
+        deleteCalls += unique
+        deleteGate?.await()
+        val deleted = LinkedHashSet<String>()
+        val failed = LinkedHashMap<String, MailDeleteFailureReason>()
+        for (id in unique) {
+            val reason = deleteFailuresById[id] ?: defaultDeleteFailure
+            if (reason != null) {
+                failed[id] = reason
+            } else {
+                deleted += id
+            }
+        }
+        if (deleted.isNotEmpty()) {
+            items = items.filterNot { it.key.id in deleted }
+            cachedItems = cachedItems.filterNot { it.key.id in deleted }
+            allCachedItems = allCachedItems?.filterNot { it.key.id in deleted }
+            sessions.forEach { (query, flow) ->
+                val current = flow.value
+                flow.value = current.copy(items = current.items.filterNot { it.key.id in deleted })
+            }
+        }
+        return BatchDeleteResult(deletedIds = deleted, failedById = failed)
+    }
 
     override suspend fun fetchMime(key: MailKey, priority: FetchPriority): FetchedMime = throw AppFailureException(AppFailure.Network)
 }
@@ -350,6 +383,57 @@ class FakeReadStateStore(private val baseline: Instant = TEST_BASELINE) : ReadSt
 
     override fun observe(key: MailKey, facts: ReadFacts): Flow<ReadStatus> =
         records.map { resolveReadStatus(facts, baseline, it[key.id]?.read) }
+
+    override suspend fun setReadBatch(
+        items: List<Pair<MailKey, ReadFacts>>,
+        read: Boolean,
+    ): BatchUndoReadToken? {
+        val deduped = LinkedHashMap<String, Pair<MailKey, ReadFacts>>()
+        items.forEach { (key, facts) -> deduped.putIfAbsent(key.id, key to facts) }
+        val targetStatus = if (read) ReadStatus.READ else ReadStatus.UNREAD
+        val current = records.value
+        val pending = deduped.values.filter { (key, facts) ->
+            resolveReadStatus(facts, baseline, current[key.id]?.read) != targetStatus
+        }
+        if (pending.isEmpty()) return null
+        val version = ++counter
+        val entries = ArrayList<UndoReadToken>(pending.size)
+        val updates = HashMap<String, ReadRecordEntity>(pending.size)
+        for ((key, _) in pending) {
+            val previous = current[key.id]
+            updates[key.id] = ReadRecordEntity(key.id, version, read = read)
+            entries += UndoReadToken(key, version, previous, targetStatus)
+        }
+        records.update { it + updates }
+        return BatchUndoReadToken(entries, targetStatus)
+    }
+
+    override suspend fun undoBatch(token: BatchUndoReadToken): Int {
+        var restored = 0
+        records.update { map ->
+            val mutable = map.toMutableMap()
+            for (entry in token.entries) {
+                val existing = mutable[entry.key.id] ?: continue
+                if (existing.version != entry.appliedVersion) continue
+                val previous = entry.previous
+                if (previous == null) mutable.remove(entry.key.id) else mutable[entry.key.id] = previous
+                restored++
+            }
+            mutable
+        }
+        return restored
+    }
+
+    override fun observeOverrides(): Flow<Map<String, Boolean>> =
+        records.map { map -> map.mapValues { it.value.read } }
+
+    override fun resolveStatus(facts: ReadFacts, overrideRead: Boolean?): ReadStatus =
+        resolveReadStatus(facts, baseline, overrideRead)
+
+    override suspend fun deleteByMailIds(mailIds: Collection<String>) {
+        if (mailIds.isEmpty()) return
+        records.update { it - mailIds.toSet() }
+    }
 
     fun isRecorded(id: String) = records.value[id]?.read == true
 

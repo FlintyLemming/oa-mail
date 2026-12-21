@@ -2,6 +2,7 @@ package moe.flinty.oamail.mail
 
 import java.io.IOException
 import java.time.Clock
+import java.util.Locale
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
@@ -21,15 +22,45 @@ import moe.flinty.oamail.core.AppFailure
 import moe.flinty.oamail.core.AppFailureException
 import moe.flinty.oamail.core.SessionStamp
 import okhttp3.HttpUrl
+import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.Response
 import okio.Source
+
+enum class MailDeleteFailureReason {
+    /** HTTP 400: server deletion is disabled (`ENABLE_DELETION=false`) or the email cannot be deleted. */
+    DELETION_DISABLED_OR_BLOCKED,
+    /** HTTP 403: missing `delete:archive` permission or email protected by Legal Hold / policy. */
+    PERMISSION_DENIED_OR_LEGAL_HOLD,
+    /** HTTP 401: API token is invalid or expired. */
+    AUTH_FAILED,
+    /** HTTP 429: server rate limit hit. */
+    RATE_LIMITED,
+    /** Offline, timeout, DNS, or TLS transport failure. */
+    NETWORK,
+    /** Server-side 5xx or gateway HTML error. */
+    SERVER_ERROR,
+    /** Redirect or unexpected client/server contract failure. */
+    OTHER,
+}
+
+sealed interface DeleteEmailOutcome {
+    data object Deleted : DeleteEmailOutcome
+    data object AlreadyDeleted : DeleteEmailOutcome
+    data class Failed(
+        val reason: MailDeleteFailureReason,
+        val isLikelyPerItem: Boolean = false,
+    ) : DeleteEmailOutcome
+}
 
 interface OpenArchiverApi {
     suspend fun sources(stamp: SessionStamp): List<SourceSummary>
     suspend fun page(stamp: SessionStamp, sourceId: String, page: Int, limit: Int): ArchivePage
     suspend fun search(stamp: SessionStamp, query: SearchQuery): SearchPage
     suspend fun facets(stamp: SessionStamp, field: String, query: String): List<String>
+    suspend fun deleteEmail(stamp: SessionStamp, id: String): DeleteEmailOutcome =
+        DeleteEmailOutcome.Failed(MailDeleteFailureReason.OTHER)
 }
 
 class DefaultOpenArchiverApi(
@@ -98,6 +129,148 @@ class DefaultOpenArchiverApi(
         }
     }
 
+    override suspend fun deleteEmail(stamp: SessionStamp, id: String): DeleteEmailOutcome {
+        requireOpaqueSegment(id)
+        val url = validatedApiBase(stamp).newBuilder()
+            .addPathSegment("archived-emails")
+            .addPathSegment(id)
+            .build()
+        return withContext(Dispatchers.IO) {
+            coroutineScope {
+                currentCoroutineContext().ensureActive()
+                val client = clientFor(stamp)
+                val request = Request.Builder()
+                    .url(url)
+                    .header("Accept", "application/json")
+                    .delete()
+                    .build()
+                val call = client.newCall(request)
+                val cancellation = launch(start = CoroutineStart.UNDISPATCHED) {
+                    suspendCancellableCoroutine<Nothing> { signal ->
+                        signal.invokeOnCancellation { call.cancel() }
+                    }
+                }
+                try {
+                    call.awaitResponse().use { response ->
+                        try {
+                            currentCoroutineContext().ensureActive()
+                            val outcome = classifyDeleteResponse(response)
+                            currentCoroutineContext().ensureActive()
+                            outcome
+                        } catch (error: Throwable) {
+                            call.cancel()
+                            throw error
+                        }
+                    }
+                } catch (cancelled: CancellationException) {
+                    call.cancel()
+                    throw cancelled
+                } catch (_: StaleSessionException) {
+                    call.cancel()
+                    throw StaleSessionException()
+                } catch (failure: AppFailureException) {
+                    call.cancel()
+                    currentCoroutineContext().ensureActive()
+                    DeleteEmailOutcome.Failed(mapAppFailureToDeleteReason(failure.failure))
+                } catch (failure: IOException) {
+                    call.cancel()
+                    currentCoroutineContext().ensureActive()
+                    DeleteEmailOutcome.Failed(mapAppFailureToDeleteReason(classifyTransportFailure(failure)))
+                } finally {
+                    cancellation.cancel()
+                }
+            }
+        }
+    }
+
+    private fun classifyDeleteResponse(response: Response): DeleteEmailOutcome {
+        val code = response.code
+        if (code == 204) return DeleteEmailOutcome.Deleted
+        if (code in 300..399) return DeleteEmailOutcome.Failed(MailDeleteFailureReason.OTHER)
+        if (code == 429) return DeleteEmailOutcome.Failed(MailDeleteFailureReason.RATE_LIMITED)
+        if (code == 408) return DeleteEmailOutcome.Failed(MailDeleteFailureReason.NETWORK)
+        if (code in 500..599) return DeleteEmailOutcome.Failed(MailDeleteFailureReason.SERVER_ERROR)
+
+        val mediaType = response.header("Content-Type")?.toMediaTypeOrNull()
+        val isHtmlContentType = mediaType?.subtype == "html" || mediaType?.subtype == "xhtml+xml"
+        if (isHtmlContentType) return DeleteEmailOutcome.Failed(MailDeleteFailureReason.SERVER_ERROR)
+
+        val prefix = try {
+            if (response.body == null) {
+                ""
+            } else {
+                response.peekBody(DELETE_ERROR_PEEK_BYTES).use { it.string() }
+                    .trimStart { it.isWhitespace() || it == '\ufeff' }
+            }
+        } catch (failure: IOException) {
+            return DeleteEmailOutcome.Failed(mapAppFailureToDeleteReason(classifyTransportFailure(failure)))
+        }
+        if (prefix.startsWith("<")) {
+            return DeleteEmailOutcome.Failed(MailDeleteFailureReason.SERVER_ERROR)
+        }
+
+        if (code == 200 || code == 202) {
+            return DeleteEmailOutcome.Deleted
+        }
+
+        val isJson = mediaType?.type == "application" &&
+            (mediaType.subtype == "json" || mediaType.subtype.endsWith("+json")) &&
+            (prefix.startsWith("{") || prefix.startsWith("["))
+
+        return when (code) {
+            404, 410 -> if (isJson || prefix.isEmpty()) {
+                DeleteEmailOutcome.AlreadyDeleted
+            } else {
+                DeleteEmailOutcome.Failed(MailDeleteFailureReason.SERVER_ERROR)
+            }
+            401 -> if (isJson || prefix.isEmpty()) {
+                DeleteEmailOutcome.Failed(MailDeleteFailureReason.AUTH_FAILED)
+            } else {
+                DeleteEmailOutcome.Failed(MailDeleteFailureReason.SERVER_ERROR)
+            }
+            400 -> if (isJson || prefix.isEmpty()) {
+                DeleteEmailOutcome.Failed(
+                    reason = MailDeleteFailureReason.DELETION_DISABLED_OR_BLOCKED,
+                    isLikelyPerItem = hintsPerItemProtection(prefix),
+                )
+            } else {
+                DeleteEmailOutcome.Failed(MailDeleteFailureReason.SERVER_ERROR)
+            }
+            403 -> if (isJson || prefix.isEmpty()) {
+                DeleteEmailOutcome.Failed(
+                    reason = MailDeleteFailureReason.PERMISSION_DENIED_OR_LEGAL_HOLD,
+                    isLikelyPerItem = hintsPerItemProtection(prefix),
+                )
+            } else {
+                DeleteEmailOutcome.Failed(MailDeleteFailureReason.SERVER_ERROR)
+            }
+            else -> DeleteEmailOutcome.Failed(MailDeleteFailureReason.OTHER)
+        }
+    }
+
+    private fun hintsPerItemProtection(redactedPrefix: String): Boolean {
+        if (redactedPrefix.isEmpty()) return false
+        val lower = redactedPrefix.lowercase(Locale.ROOT)
+        return "legal hold" in lower ||
+            "legal_hold" in lower ||
+            "legalhold" in lower ||
+            "retention" in lower
+    }
+
+    private fun mapAppFailureToDeleteReason(failure: AppFailure): MailDeleteFailureReason = when (failure) {
+        AppFailure.Authentication -> MailDeleteFailureReason.AUTH_FAILED
+        AppFailure.CapabilityDenied -> MailDeleteFailureReason.PERMISSION_DENIED_OR_LEGAL_HOLD
+        AppFailure.Network,
+        AppFailure.ServerTls,
+        AppFailure.ClientTlsUncertain,
+        -> MailDeleteFailureReason.NETWORK
+        is AppFailure.RateLimited -> MailDeleteFailureReason.RATE_LIMITED
+        AppFailure.Server,
+        AppFailure.Gateway,
+        -> MailDeleteFailureReason.SERVER_ERROR
+        else -> MailDeleteFailureReason.OTHER
+    }
+
     private suspend fun <T> executeJson(
         stamp: SessionStamp,
         url: HttpUrl,
@@ -159,6 +332,7 @@ class DefaultOpenArchiverApi(
 
     private companion object {
         const val MAX_PAGE_LIMIT = 100
+        const val DELETE_ERROR_PEEK_BYTES = 512L
     }
 }
 

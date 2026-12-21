@@ -26,6 +26,7 @@ import moe.flinty.oamail.mail.BoundedBodyShape
 import moe.flinty.oamail.mail.ContentLimits
 import moe.flinty.oamail.mail.ControlProbeOutcome
 import moe.flinty.oamail.mail.ListQuery
+import moe.flinty.oamail.mail.MailDeleteFailureReason
 import moe.flinty.oamail.mail.MailSummary
 import moe.flinty.oamail.mail.MetadataCompleteness
 import moe.flinty.oamail.mail.MetadataDecoder
@@ -1121,6 +1122,81 @@ class ArchiveContractIntegrationTest {
         assertThrows(AssertionError::class.java) {
             assertSearchTimestampContract(brokenArchivedAtSummary, ArchiveScenario.FIXTURE_SEARCH_TIMESTAMP_MILLIS)
         }
+    }
+
+    @Test
+    fun deleteMailsRemovesRemoteReclaimsLocalCacheObjectsReadRecordsAndPreservesOn400() = runBlocking<Unit> {
+        val server = track(LocalArchiveServer()).apply { start(requireClientCertificate = false) }
+        val deps = track(IntegrationAppDependencies(trustedCa = server.ca, tag = "delete-mails"))
+        val (saved, stamp) = deps.connectAndCommit(server.rawAddress("/oa/api/v1"))
+        val handle = deps.storageRuntime.getOrOpen(saved.identity)
+        val services = deps.identityServices(saved.identity)
+
+        val windowFlow = deps.mailRepository.list(ListQuery())
+        deps.mailRepository.refresh()
+        assertEquals(listOf("mail-0002", "mail-0001"), windowFlow.first().items.map { it.key.id })
+
+        // Cache full body + remote attachment + local read override for mail-0001.
+        val mail1Key = MailKey(saved.identity, "mail-0001")
+        deps.bodyRepository.ensureBody(mail1Key, FetchPriority.FOREGROUND).use { body ->
+            val remoteRef = body.attachments.filterIsInstance<AttachmentRef.Remote>().single()
+            deps.attachmentRepository.obtain(mail1Key, remoteRef).use { /* cached on disk */ }
+        }
+        services.readStateStore.markOpened(mail1Key)
+
+        val cachedObjectFilesBefore = handle.cacheManager.readExistingCache(stamp) { db ->
+            withContext(Dispatchers.IO) {
+                db.cacheObjectDao().findByMailId("mail-0001").map { obj ->
+                    handle.objectStore.objectFile(moe.flinty.oamail.cache.ObjectId(obj.objectId))
+                }
+            }
+        }.orEmpty()
+        assertTrue("Expected cached encrypted object files for mail-0001", cachedObjectFilesBefore.isNotEmpty())
+        assertTrue(cachedObjectFilesBefore.all { it.exists() })
+        assertNotNull(handle.userStateDatabase.readRecordDao().findByMailId("mail-0001"))
+
+        server.clearRequests()
+        val result = deps.mailRepository.deleteMails(listOf("mail-0001"))
+        assertTrue(result.allSucceeded)
+        assertEquals(setOf("mail-0001"), result.deletedIds)
+        assertTrue(result.failedById.isEmpty())
+
+        val deleteReq = server.requests().single()
+        assertEquals("DELETE", deleteReq.method)
+        assertEquals("/oa/api/v1/archived-emails/mail-0001", deleteReq.requestUrl!!.encodedPath)
+        assertEquals(ArchiveScenario.FIXTURE_TOKEN, deleteReq.getHeader("X-API-Key"))
+        assertNull(deleteReq.getHeader("Authorization"))
+
+        // Active window, all 5 mail_cache.db tables, encrypted files, and read_record must be cleaned up.
+        assertEquals(listOf("mail-0002"), windowFlow.first().items.map { it.key.id })
+        handle.cacheManager.readExistingCache(stamp) { db ->
+            withContext(Dispatchers.IO) {
+                assertNull(db.mailDao().findById("mail-0001"))
+                assertTrue(db.mailSourceDao().findSourcesForMail("mail-0001").isEmpty())
+                assertTrue(db.cacheObjectDao().findByMailId("mail-0001").isEmpty())
+                assertNull(db.bodyManifestDao().findByMailId("mail-0001"))
+                assertTrue(db.attachmentDao().findByMailId("mail-0001").isEmpty())
+                assertNotNull("Untouched mail-0002 must remain cached", db.mailDao().findById("mail-0002"))
+            }
+        }
+        assertTrue("Deleted mail's encrypted objects must be removed from disk", cachedObjectFilesBefore.none { it.exists() })
+        assertNull("Deleted mail's read_record must be removed", handle.userStateDatabase.readRecordDao().findByMailId("mail-0001"))
+
+        // When server has deletion disabled (400), deleteMails reports DELETION_DISABLED_OR_BLOCKED and preserves local state.
+        server.enqueueScenario(ArchiveScenario.default().copy(deletionEnabled = false))
+        val disabledResult = deps.mailRepository.deleteMails(listOf("mail-0002"))
+        assertFalse(disabledResult.allSucceeded)
+        assertTrue(disabledResult.deletedIds.isEmpty())
+        assertEquals(
+            mapOf("mail-0002" to MailDeleteFailureReason.DELETION_DISABLED_OR_BLOCKED),
+            disabledResult.failedById,
+        )
+        assertEquals(listOf("mail-0002"), windowFlow.first().items.map { it.key.id })
+        assertNotNull(
+            handle.cacheManager.readExistingCache(stamp) { db ->
+                withContext(Dispatchers.IO) { db.mailDao().findById("mail-0002") }
+            },
+        )
     }
 
     private suspend fun assertCrossOriginRedirectBlocked(

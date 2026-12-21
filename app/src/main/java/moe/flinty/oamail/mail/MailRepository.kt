@@ -1,10 +1,12 @@
 package moe.flinty.oamail.mail
 
+import androidx.room.withTransaction
 import com.squareup.moshi.JsonReader
 import com.squareup.moshi.JsonWriter
 import java.io.IOException
 import java.io.InputStream
 import java.time.Instant
+import java.util.Collections
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CancellationException
@@ -13,6 +15,7 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -23,7 +26,9 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import moe.flinty.oamail.cache.BudgetedDatabaseWriter
 import moe.flinty.oamail.cache.CacheBodyState
@@ -77,6 +82,17 @@ data class PreloadedCachedPage(
     val lastSyncedAtMillis: Long?,
 )
 
+data class BatchDeleteResult(
+    val deletedIds: Set<String>,
+    val failedById: Map<String, MailDeleteFailureReason>,
+) {
+    val allSucceeded: Boolean
+        get() = failedById.isEmpty()
+
+    val primaryFailureReason: MailDeleteFailureReason?
+        get() = failedById.values.firstOrNull()
+}
+
 interface MailRepository {
     fun list(query: ListQuery): Flow<MailWindow>
     suspend fun loadNext()
@@ -104,6 +120,16 @@ interface MailRepository {
         stamp: SessionStamp?,
         query: ListQuery,
     ): PreloadedCachedPage? = null
+
+    /**
+     * Permanently deletes the specified emails on the OpenArchiver server (`DELETE /api/v1/archived-emails/{id}`)
+     * with bounded concurrency and cleans up local encrypted cache, read records, and active list windows
+     * for all confirmed-deleted (and already-404) IDs.
+     */
+    suspend fun deleteMails(mailIds: List<String>): BatchDeleteResult = BatchDeleteResult(
+        deletedIds = emptySet(),
+        failedById = mailIds.associateWith { MailDeleteFailureReason.OTHER },
+    )
 }
 
 class DefaultMailRepository(
@@ -134,6 +160,7 @@ class DefaultMailRepository(
             persistMetadata(stamp, singleSource, combined)
         }
     },
+    private val cleanupDeletedLocally: suspend (SessionStamp, Set<String>) -> Unit = { _, _ -> },
 ) : MailRepository {
     constructor(
         api: OpenArchiverApi,
@@ -175,6 +202,10 @@ class DefaultMailRepository(
             val manager = cacheManagerFor(stamp.identity)
             persistMultiSourceSummariesBestEffort(manager, stamp, sourceBatches, clockMillis())
         },
+        cleanupDeletedLocally = { stamp, deletedIds ->
+            val manager = cacheManagerFor(stamp.identity)
+            reclaimDeletedCacheRowsOnly(manager, deletedIds)
+        },
     )
 
     constructor(
@@ -186,6 +217,7 @@ class DefaultMailRepository(
         prefetchMaxMimeBytes: (suspend () -> Long)? = null,
         clockMillis: () -> Long = System::currentTimeMillis,
         pageSize: Int = MergedSourcePager.DEFAULT_PAGE_SIZE,
+        onInvalidateDeletedMails: suspend (IdentityKey, Set<String>) -> Unit = { _, _ -> },
     ) : this(
         api = api,
         currentStamp = currentStamp,
@@ -248,6 +280,16 @@ class DefaultMailRepository(
         persistBatchedMetadata = { stamp, sourceBatches ->
             val handle = storageHandleFor(stamp.identity)
             persistMultiSourceSummariesBestEffort(handle.cacheManager, stamp, sourceBatches, clockMillis())
+        },
+        cleanupDeletedLocally = { stamp, deletedIds ->
+            val handle = storageHandleFor(stamp.identity)
+            cleanupDeletedMailsLocally(
+                handle = handle,
+                downloadCoordinator = downloadCoordinator,
+                identity = stamp.identity,
+                deletedIds = deletedIds,
+                onInvalidateDeletedMails = onInvalidateDeletedMails,
+            )
         },
     )
 
@@ -394,6 +436,170 @@ class DefaultMailRepository(
     override suspend fun lastSyncedAtMillis(): Long? {
         val stamp = currentStamp()
         return readLastSyncedAtMillis(stamp)
+    }
+
+    override suspend fun deleteMails(mailIds: List<String>): BatchDeleteResult {
+        val orderedIds = LinkedHashSet<String>()
+        for (raw in mailIds) {
+            if (raw.isNotBlank()) orderedIds += raw
+        }
+        if (orderedIds.isEmpty()) {
+            return BatchDeleteResult(deletedIds = emptySet(), failedById = emptyMap())
+        }
+        val stamp = currentStamp()
+        val validIds = ArrayList<String>(orderedIds.size)
+        val failedById = LinkedHashMap<String, MailDeleteFailureReason>()
+        for (id in orderedIds) {
+            if (id == "." || id == "..") {
+                failedById[id] = MailDeleteFailureReason.OTHER
+            } else {
+                validIds += id
+            }
+        }
+
+        val confirmedDeleted = Collections.synchronizedSet(LinkedHashSet<String>())
+        try {
+            if (validIds.isNotEmpty()) {
+                val firstId = validIds.first()
+                val firstOutcome = api.deleteEmail(requireMatchingCurrentStamp(stamp.identity), firstId)
+                val stopAfterProbe: MailDeleteFailureReason? = when (firstOutcome) {
+                    DeleteEmailOutcome.Deleted,
+                    DeleteEmailOutcome.AlreadyDeleted,
+                    -> {
+                        confirmedDeleted += firstId
+                        null
+                    }
+                    is DeleteEmailOutcome.Failed -> {
+                        failedById[firstId] = firstOutcome.reason
+                        if (shouldShortCircuitOnProbe(firstOutcome)) firstOutcome.reason else null
+                    }
+                }
+
+                val remaining = validIds.drop(1)
+                if (stopAfterProbe != null) {
+                    for (id in remaining) {
+                        failedById[id] = stopAfterProbe
+                    }
+                } else if (remaining.isNotEmpty()) {
+                    val globalStop = AtomicReference<MailDeleteFailureReason?>(null)
+                    val semaphore = Semaphore(DELETE_CONCURRENCY)
+                    val outcomes = coroutineScope {
+                        remaining.map { id ->
+                            async {
+                                globalStop.get()?.let { stopped ->
+                                    return@async id to DeleteEmailOutcome.Failed(stopped)
+                                }
+                                semaphore.withPermit {
+                                    globalStop.get()?.let { stopped ->
+                                        return@withPermit id to DeleteEmailOutcome.Failed(stopped)
+                                    }
+                                    currentCoroutineContext().ensureActive()
+                                    val activeStamp = requireMatchingCurrentStamp(stamp.identity)
+                                    val outcome = api.deleteEmail(activeStamp, id)
+                                    when (outcome) {
+                                        DeleteEmailOutcome.Deleted,
+                                        DeleteEmailOutcome.AlreadyDeleted,
+                                        -> confirmedDeleted += id
+                                        is DeleteEmailOutcome.Failed -> {
+                                            if (shouldShortCircuitMidBatch(outcome)) {
+                                                globalStop.compareAndSet(null, outcome.reason)
+                                            }
+                                        }
+                                    }
+                                    id to outcome
+                                }
+                            }
+                        }.awaitAll()
+                    }
+                    for ((id, outcome) in outcomes) {
+                        if (outcome is DeleteEmailOutcome.Failed) {
+                            failedById[id] = outcome.reason
+                        }
+                    }
+                }
+            }
+        } finally {
+            val deletedSnapshot = synchronized(confirmedDeleted) { confirmedDeleted.toSet() }
+            if (deletedSnapshot.isNotEmpty()) {
+                val cleanupStamp = runCatching { requireMatchingCurrentStamp(stamp.identity) }.getOrDefault(stamp)
+                withContext(NonCancellable) {
+                    runCatching { cleanupDeletedLocally(cleanupStamp, deletedSnapshot) }
+                    removeDeletedFromMemory(stamp.identity, deletedSnapshot)
+                }
+            }
+        }
+
+        val orderedDeleted = LinkedHashSet<String>()
+        val deletedSnapshot = synchronized(confirmedDeleted) { confirmedDeleted.toSet() }
+        for (id in validIds) {
+            if (id in deletedSnapshot) orderedDeleted += id
+        }
+        return BatchDeleteResult(
+            deletedIds = orderedDeleted,
+            failedById = failedById,
+        )
+    }
+
+    private fun shouldShortCircuitOnProbe(failure: DeleteEmailOutcome.Failed): Boolean = when (failure.reason) {
+        MailDeleteFailureReason.AUTH_FAILED,
+        MailDeleteFailureReason.NETWORK,
+        MailDeleteFailureReason.RATE_LIMITED,
+        -> true
+        MailDeleteFailureReason.DELETION_DISABLED_OR_BLOCKED,
+        MailDeleteFailureReason.PERMISSION_DENIED_OR_LEGAL_HOLD,
+        -> !failure.isLikelyPerItem
+        MailDeleteFailureReason.SERVER_ERROR,
+        MailDeleteFailureReason.OTHER,
+        -> false
+    }
+
+    private fun shouldShortCircuitMidBatch(failure: DeleteEmailOutcome.Failed): Boolean = when (failure.reason) {
+        MailDeleteFailureReason.AUTH_FAILED,
+        MailDeleteFailureReason.NETWORK,
+        MailDeleteFailureReason.RATE_LIMITED,
+        -> true
+        MailDeleteFailureReason.DELETION_DISABLED_OR_BLOCKED,
+        MailDeleteFailureReason.PERMISSION_DENIED_OR_LEGAL_HOLD,
+        MailDeleteFailureReason.SERVER_ERROR,
+        MailDeleteFailureReason.OTHER,
+        -> false
+    }
+
+    private suspend fun removeDeletedFromMemory(identity: IdentityKey, deletedIds: Set<String>) {
+        if (deletedIds.isEmpty()) return
+        while (true) {
+            val staged = stagedColdStartPreload.get() ?: break
+            if (staged.stamp.identity != identity) break
+            val filtered = staged.page.window.items.filter { it.key.id !in deletedIds }
+            if (filtered.size == staged.page.window.items.size) break
+            val updated = staged.copy(
+                page = staged.page.copy(
+                    window = staged.page.window.copy(items = filtered),
+                ),
+            )
+            if (stagedColdStartPreload.compareAndSet(staged, updated)) break
+        }
+        val session = synchronized(sessionLock) { activeSession }
+        session.mutex.withLock {
+            if (session.stamp?.identity != identity) return@withLock
+            val pager = session.pager
+            if (pager != null) {
+                session.flow.value = pager.removeDeleted(deletedIds)
+            } else if (session.query.mailbox != null) {
+                session.retainedSearch.removeAll { it.key.id in deletedIds }
+                deletedIds.forEach { session.retainedSearchById.remove(it) }
+                session.flow.value = session.flow.value.copy(items = session.retainedSearch.toList())
+            } else {
+                val currentWindow = session.flow.value
+                val filtered = currentWindow.items.filter { it.key.id !in deletedIds }
+                if (session.query.cachedOnly) {
+                    session.cachedLoadedCount = filtered.size
+                }
+                if (filtered.size != currentWindow.items.size) {
+                    session.flow.value = currentWindow.copy(items = filtered)
+                }
+            }
+        }
     }
 
     override suspend fun fetchMime(key: MailKey, priority: FetchPriority): FetchedMime {
@@ -670,6 +876,122 @@ class DefaultMailRepository(
         const val DEFAULT_PREFETCH_MAX_MIME_BYTES: Long = 5L * MIB
         const val FOREGROUND_MAX_MIME_BYTES: Long = 128L * MIB
         private const val MIME_PIPE_BUFFER_BYTES: Long = 128L * KIB
+        private const val DELETE_CONCURRENCY: Int = 3
+        private const val DELETE_CACHE_BATCH_ROWS: Int = 25
+        private const val SQLITE_BIND_CHUNK_SIZE: Int = 500
+
+        private suspend fun reclaimDeletedCacheRowsOnly(
+            cacheManager: DefaultCacheManager,
+            deletedIds: Set<String>,
+        ) {
+            if (deletedIds.isEmpty()) return
+            val idList = deletedIds.toList()
+            cacheManager.withMaintenanceBarrier(bumpGeneration = true) {
+                val db = cacheManager.openExistingDatabaseForRecovery()
+                if (db == null) {
+                    cacheManager.reconcile()
+                    return@withMaintenanceBarrier
+                }
+                for (chunk in idList.chunked(DELETE_CACHE_BATCH_ROWS)) {
+                    cacheManager.writeRecoveryMetadata(growthPages = 0) { txDb ->
+                        txDb.cacheObjectDao().deleteByMailIds(chunk)
+                        txDb.bodyManifestDao().deleteByMailIds(chunk)
+                        txDb.attachmentDao().deleteByMailIds(chunk)
+                        txDb.mailSourceDao().deleteForMails(chunk)
+                        txDb.mailDao().deleteByIds(chunk)
+                    }
+                }
+                cacheManager.reconcile()
+            }
+        }
+
+        private suspend fun cleanupDeletedMailsLocally(
+            handle: IdentityStorageHandle,
+            downloadCoordinator: DownloadCoordinator,
+            identity: IdentityKey,
+            deletedIds: Set<String>,
+            onInvalidateDeletedMails: suspend (IdentityKey, Set<String>) -> Unit,
+        ) {
+            if (deletedIds.isEmpty()) return
+            val idList = deletedIds.toList()
+            handle.cacheManager.withMaintenanceBarrier(
+                bumpGeneration = true,
+                onCancelOverride = {
+                    for (id in idList) {
+                        downloadCoordinator.cancelMailResources(MailKey(identity, id))
+                    }
+                    // Global bumpGeneration=true invalidates all active tickets for this identity,
+                    // so cancel in-flight identity downloads to unblock awaitWritersDrained() immediately.
+                    downloadCoordinator.cancelIdentity(identity)
+                    onInvalidateDeletedMails(identity, deletedIds)
+                },
+            ) {
+                val db = handle.cacheManager.openExistingDatabaseForRecovery()
+                if (db == null) {
+                    handle.cacheManager.reconcile()
+                    return@withMaintenanceBarrier
+                }
+                val objectIds = withContext(Dispatchers.IO) {
+                    val ids = LinkedHashSet<String>()
+                    for (chunk in idList.chunked(SQLITE_BIND_CHUNK_SIZE)) {
+                        db.cacheObjectDao().findByMailIds(chunk).forEach { ids += it.objectId }
+                        db.bodyManifestDao().findByMailIds(chunk).forEach { manifest ->
+                            ids += manifest.mimeObjectId
+                            manifest.htmlObjectId?.let(ids::add)
+                            manifest.textObjectId?.let(ids::add)
+                        }
+                        db.attachmentDao().findByMailIds(chunk).mapNotNull { it.objectId }.forEach(ids::add)
+                    }
+                    ids.toList()
+                }
+                var objectsDeletedOnDisk = false
+                val chunks = idList.chunked(DELETE_CACHE_BATCH_ROWS)
+                for (chunk in chunks) {
+                    try {
+                        handle.cacheManager.writeRecoveryMetadata(growthPages = 0) { txDb ->
+                            txDb.cacheObjectDao().deleteByMailIds(chunk)
+                            txDb.bodyManifestDao().deleteByMailIds(chunk)
+                            txDb.attachmentDao().deleteByMailIds(chunk)
+                            txDb.mailSourceDao().deleteForMails(chunk)
+                            txDb.mailDao().deleteByIds(chunk)
+                        }
+                    } catch (limitFailure: AppFailureException) {
+                        if (limitFailure.failure != AppFailure.Limit || objectsDeletedOnDisk || objectIds.isEmpty()) {
+                            throw limitFailure
+                        }
+                        withContext(Dispatchers.IO) {
+                            objectIds.forEach { objectId ->
+                                runCatching { handle.objectStore.deleteIfExists(ObjectId(objectId)) }
+                            }
+                        }
+                        objectsDeletedOnDisk = true
+                        handle.cacheManager.reconcile()
+                        handle.cacheManager.writeRecoveryMetadata(growthPages = 0) { txDb ->
+                            txDb.cacheObjectDao().deleteByMailIds(chunk)
+                            txDb.bodyManifestDao().deleteByMailIds(chunk)
+                            txDb.attachmentDao().deleteByMailIds(chunk)
+                            txDb.mailSourceDao().deleteForMails(chunk)
+                            txDb.mailDao().deleteByIds(chunk)
+                        }
+                    }
+                }
+                if (!objectsDeletedOnDisk && objectIds.isNotEmpty()) {
+                    withContext(Dispatchers.IO) {
+                        objectIds.forEach { objectId ->
+                            runCatching { handle.objectStore.deleteIfExists(ObjectId(objectId)) }
+                        }
+                    }
+                }
+                handle.cacheManager.reconcile()
+            }
+            withContext(Dispatchers.IO) {
+                handle.userStateDatabase.withTransaction {
+                    for (chunk in idList.chunked(SQLITE_BIND_CHUNK_SIZE)) {
+                        handle.userStateDatabase.readRecordDao().deleteByMailIds(chunk)
+                    }
+                }
+            }
+        }
 
         private val EMPTY_WINDOW = MailWindow(
             items = emptyList(),

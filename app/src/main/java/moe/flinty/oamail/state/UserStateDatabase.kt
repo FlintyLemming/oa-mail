@@ -30,8 +30,14 @@ interface ReadRecordDao {
     @Query("SELECT * FROM read_record WHERE mailId = :mailId")
     suspend fun findByMailId(mailId: String): ReadRecordEntity?
 
+    @Query("SELECT * FROM read_record WHERE mailId IN (:mailIds)")
+    suspend fun findByMailIds(mailIds: List<String>): List<ReadRecordEntity>
+
     @Query("SELECT * FROM read_record WHERE mailId = :mailId")
     fun observeByMailId(mailId: String): Flow<ReadRecordEntity?>
+
+    @Query("SELECT * FROM read_record")
+    fun observeAll(): Flow<List<ReadRecordEntity>>
 
     @Query("SELECT mailId FROM read_record")
     fun observeAllMailIds(): Flow<List<String>>
@@ -39,8 +45,14 @@ interface ReadRecordDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(entity: ReadRecordEntity)
 
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertAll(entities: List<ReadRecordEntity>)
+
     @Query("DELETE FROM read_record WHERE mailId = :mailId")
     suspend fun deleteByMailId(mailId: String): Int
+
+    @Query("DELETE FROM read_record WHERE mailId IN (:mailIds)")
+    suspend fun deleteByMailIds(mailIds: List<String>): Int
 
     @Query("DELETE FROM read_record WHERE mailId = :mailId AND version = :expectedVersion")
     suspend fun deleteIfVersion(mailId: String, expectedVersion: Long): Int

@@ -138,6 +138,9 @@ class SessionScope(
     /** In-memory 403 search:archive state shared across inline quick search and advanced search. */
     val onlineSearchDenied: MutableStateFlow<Boolean> = MutableStateFlow(false)
 
+    /** Whether MailListScreen is currently in multi-select mode (hides floating bottom nav bar). */
+    val mailSelectionActive: MutableStateFlow<Boolean> = MutableStateFlow(false)
+
     private val stagedSearchPrefill = AtomicReference<SearchForm?>(null)
 
     /** Stages a one-shot advanced-search form handoff strictly in memory (never written to SavedState). */
@@ -160,6 +163,7 @@ class SessionScope(
         summaries.clear()
         stagedSearchPrefill.set(null)
         onlineSearchDenied.value = false
+        mailSelectionActive.value = false
         viewModelStore.clear()
     }
 }
@@ -521,6 +525,7 @@ private fun ConnectedShell(
     val holder = rememberSaveableStateHolder()
 
     val snapshot = navigation.snapshot
+    val mailSelectionActive by scope.mailSelectionActive.collectAsStateWithLifecycle()
     val motionScheme = MaterialTheme.motionScheme
     val colorScheme = MaterialTheme.colorScheme
     val rootCanvasBackdrop = if (colorScheme.surface.luminance() < 0.5f) {
@@ -577,8 +582,9 @@ private fun ConnectedShell(
                 hostState.currentState
             }
             val suppressAnimation = hostState.isPredictiveBack || hostState.justFinishedPredictiveBack
+            val hideBottomBarForSelection = bottomBarState.tab == RootTab.MAIL && mailSelectionActive
             AnimatedVisibility(
-                visible = bottomBarState.entry == null,
+                visible = bottomBarState.entry == null && !hideBottomBarForSelection,
                 modifier = Modifier.align(Alignment.BottomCenter),
                 enter = if (suppressAnimation) {
                     EnterTransition.None

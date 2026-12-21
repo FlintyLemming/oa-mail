@@ -214,6 +214,34 @@ class MergedSourcePager(
         publishSnapshot()
     }
 
+    /**
+     * Removes permanently deleted mail IDs from the retained window and unconsumed cursor buffers
+     * without issuing network requests.
+     */
+    suspend fun removeDeleted(ids: Set<String>): MailWindow = mutex.withLock {
+        if (ids.isEmpty()) return@withLock snapshot
+        var changed = false
+        for (id in ids) {
+            if (retainedById.remove(id) != null) {
+                changed = true
+            }
+        }
+        if (changed) {
+            retained.removeAll { it.key.id in ids }
+        }
+        for (cursor in cursors) {
+            if (cursor.index < cursor.items.size) {
+                val tail = cursor.items.subList(cursor.index, cursor.items.size)
+                if (tail.any { it.key.id in ids }) {
+                    val consumedPrefix = cursor.items.subList(0, cursor.index)
+                    val filteredTail = tail.filter { it.key.id !in ids }
+                    cursor.items = consumedPrefix + filteredTail
+                }
+            }
+        }
+        publishSnapshot()
+    }
+
     private suspend fun mergeIntoWindow(newItemsGoal: Int) {
         val queue = PriorityQueue<SourceCursor> { a, b ->
             val cmp = newestFirst.compare(a.head(), b.head())

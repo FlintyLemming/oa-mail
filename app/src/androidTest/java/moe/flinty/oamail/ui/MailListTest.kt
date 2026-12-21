@@ -11,10 +11,13 @@ import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertHeightIsAtLeast
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsNotDisplayed
+import androidx.compose.ui.test.assertIsNotSelected
+import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.assertWidthIsAtLeast
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.test.longClick
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
@@ -25,17 +28,21 @@ import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipeDown
+import androidx.compose.ui.test.swipeRight
 import androidx.compose.ui.test.swipeUp
 import androidx.compose.ui.unit.dp
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
 import kotlin.math.abs
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.flowOf
+import moe.flinty.oamail.R
 import moe.flinty.oamail.core.AppFailure
 import moe.flinty.oamail.core.AttachmentPresence
 import moe.flinty.oamail.core.ReadStatus
 import moe.flinty.oamail.mail.ListQuery
+import moe.flinty.oamail.mail.MailDeleteFailureReason
 import moe.flinty.oamail.prefetch.TriggerReason
 import moe.flinty.oamail.state.Appearance
 import moe.flinty.oamail.state.ReadingDensity
@@ -782,6 +789,167 @@ class MailListTest {
         rule.waitForIdle()
         assertEquals(0, listState.firstVisibleItemIndex)
         rule.onNodeWithText("Filtered Mail 1", useUnmergedTree = true).assertIsDisplayed()
+    }
+
+    @Test
+    fun multiSelectLongPressDisablesSwipeTogglesBatchReadWithUndoAndHidesBottomBar() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val dependencies = connectedFakeDependencies(
+            items = listOf(
+                testMail("ms-1", subject = "Unread First", unread = true),
+                testMail("ms-2", subject = "Read Second", unread = false),
+            ),
+        )
+        rule.setContent { OAMailApp(dependencies = dependencies) }
+        rule.onNodeWithText("Unread First", useUnmergedTree = true).assertExists()
+        rule.onNodeWithTag("google-bottom-nav-bar").assertExists()
+
+        // Long-press first (unread) row enters selection mode and hides bottom nav bar.
+        rule.onAllNodesWithTag("mail-row")[0].performTouchInput { longClick() }
+        rule.waitForIdle()
+
+        rule.onNodeWithTag("mail-selection-bar").assertIsDisplayed()
+        rule.onNodeWithTag("mail-selection-count").assert(hasText(context.getString(R.string.mail_selection_count, 1)))
+        rule.onNodeWithTag("mail-selection-action-bar").assertIsDisplayed()
+        rule.onNodeWithTag("mail-selection-mark-read").assertIsDisplayed()
+        rule.onNodeWithTag("mail-selection-more").assertDoesNotExist()
+        rule.onNodeWithTag("google-bottom-nav-bar").assertDoesNotExist()
+        rule.onAllNodesWithTag("mail-row")[0].assertIsSelected()
+        rule.onAllNodesWithTag("mail-row")[1].assertIsNotSelected()
+
+        // Swipe-to-mark-read must be disabled during selection mode.
+        rule.onAllNodesWithTag("mail-row")[0].performTouchInput {
+            swipeRight(startX = left + 10f, endX = right - 10f)
+        }
+        rule.waitForIdle()
+        assertEquals(0, dependencies.primary.readStateStore.toggleSwipeCalls)
+        rule.onNodeWithTag("mail-swipe-pill", useUnmergedTree = true).assertDoesNotExist()
+
+        // Tapping second (read) row adds to selection -> mixed read state shows overflow button.
+        rule.onAllNodesWithTag("mail-row")[1].performClick()
+        rule.waitForIdle()
+        rule.onNodeWithTag("mail-selection-count").assert(hasText(context.getString(R.string.mail_selection_count, 2)))
+        rule.onAllNodesWithTag("mail-row")[1].assertIsSelected()
+        rule.onNodeWithTag("mail-selection-more").assertIsDisplayed()
+
+        // Overflow menu offers "mark all as unread"; clicking marks both unread and exits selection mode.
+        rule.onNodeWithTag("mail-selection-more").performClick()
+        rule.onNodeWithText(context.getString(R.string.mail_action_mark_all_unread)).performClick()
+        rule.waitUntil(5_000) { dependencies.primary.readStateStore.recordFor("ms-2")?.read == false }
+        rule.onNodeWithTag("mail-selection-bar").assertDoesNotExist()
+        rule.onNodeWithTag("google-bottom-nav-bar").assertExists()
+        rule.onNodeWithText(context.getString(R.string.mail_batch_marked_unread, 1)).assertExists()
+
+        // Undo restores ms-2 back to READ.
+        rule.onNodeWithText(context.getString(R.string.action_undo)).performClick()
+        rule.waitUntil(5_000) { dependencies.primary.readStateStore.recordFor("ms-2") == null }
+
+        // Select all -> batch mark read -> undo restores ms-1 back to UNREAD.
+        rule.onAllNodesWithTag("mail-row")[1].performTouchInput { longClick() }
+        rule.waitForIdle()
+        rule.onNodeWithTag("mail-selection-mark-unread").assertIsDisplayed()
+        rule.onNodeWithTag("mail-selection-select-all").performClick()
+        rule.waitForIdle()
+        rule.onNodeWithTag("mail-selection-count").assert(hasText(context.getString(R.string.mail_selection_count, 2)))
+        rule.onNodeWithTag("mail-selection-mark-read").performClick()
+        rule.waitUntil(5_000) { dependencies.primary.readStateStore.isRecorded("ms-1") }
+        rule.onNodeWithText(context.getString(R.string.mail_batch_marked_read, 1)).assertExists()
+        rule.onNodeWithText(context.getString(R.string.action_undo)).performClick()
+        rule.waitUntil(5_000) { !dependencies.primary.readStateStore.isRecorded("ms-1") }
+    }
+
+    @Test
+    fun multiSelectDeleteConfirmationHandlesSuccessAndServerErrorPreservesSelection() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val dependencies = connectedFakeDependencies(
+            items = listOf(
+                testMail("del-1", subject = "Delete One", unread = true),
+                testMail("del-2", subject = "Delete Two", unread = false),
+            ),
+        )
+        dependencies.mailRepository.deleteFailuresById = mapOf(
+            "del-2" to MailDeleteFailureReason.DELETION_DISABLED_OR_BLOCKED,
+        )
+        rule.setContent { OAMailApp(dependencies = dependencies) }
+        rule.onNodeWithText("Delete One", useUnmergedTree = true).assertExists()
+
+        // Select both and confirm delete: del-1 succeeds, del-2 fails (400 disabled) and stays selected.
+        rule.onAllNodesWithTag("mail-row")[0].performTouchInput { longClick() }
+        rule.onNodeWithTag("mail-selection-select-all").performClick()
+        rule.onNodeWithTag("mail-selection-delete").performClick()
+        rule.onNodeWithTag("mail-delete-confirm-dialog").assertExists()
+        rule.onNodeWithText(context.getString(R.string.mail_delete_confirm_title, 2)).assertExists()
+        rule.onNodeWithTag("mail-delete-confirm-button").performClick()
+
+        rule.waitUntil(5_000) { dependencies.mailRepository.deleteCalls.size == 1 }
+        rule.onNodeWithText("Delete One", useUnmergedTree = true).assertDoesNotExist()
+        rule.onNodeWithText("Delete Two", useUnmergedTree = true).assertExists()
+        rule.onNodeWithTag("mail-selection-count").assert(hasText(context.getString(R.string.mail_selection_count, 1)))
+        val expectedPartial = context.getString(
+            R.string.mail_batch_delete_partial,
+            1,
+            1,
+            context.getString(R.string.mail_delete_error_disabled),
+        )
+        rule.onNodeWithText(expectedPartial).assertExists()
+
+        // Clear failure and delete remaining row -> exits selection and restores bottom nav bar.
+        dependencies.mailRepository.deleteFailuresById = emptyMap()
+        rule.onNodeWithTag("mail-selection-delete").performClick()
+        rule.onNodeWithTag("mail-delete-confirm-button").performClick()
+        rule.waitUntil(5_000) { dependencies.mailRepository.deleteCalls.size == 2 }
+        rule.onNodeWithTag("mail-selection-bar").assertDoesNotExist()
+        rule.onNodeWithTag("google-bottom-nav-bar").assertExists()
+        rule.onNodeWithText(context.getString(R.string.mail_batch_deleted, 1)).assertExists()
+    }
+
+    @Test
+    fun enteringSelectionWhileHeaderCollapsedImmediatelyPinsSelectionBar() {
+        val items = (1..25).map { idx -> testMail("sc-$idx", subject = "Scroll Mail $idx", unread = idx % 2 == 1) }
+        val dependencies = connectedFakeDependencies(items = items)
+        rule.setContent { OAMailApp(dependencies = dependencies) }
+        rule.onNodeWithText("Scroll Mail 1", useUnmergedTree = true).assertExists()
+
+        rule.onNodeWithTag("mail-list").performTouchInput {
+            swipeUp(startY = top + height * 0.85f, endY = top + height * 0.10f, durationMillis = 300L)
+        }
+        rule.waitForIdle()
+        val collapsedHeader = rule.onNodeWithTag("mail-list-header").getUnclippedBoundsInRoot()
+        assertTrue("Header should be collapsed before entering selection", collapsedHeader.bottom - collapsedHeader.top <= 1.dp)
+
+        rule.onAllNodesWithTag("mail-row")[1].performTouchInput { longClick() }
+        rule.waitForIdle()
+
+        rule.onNodeWithTag("mail-selection-bar").assertIsDisplayed()
+        val expandedSelection = rule.onNodeWithTag("mail-list-header").getUnclippedBoundsInRoot()
+        assertTrue(
+            "Selection bar must immediately expand and pin at top, was ${expandedSelection.bottom - expandedSelection.top}",
+            expandedSelection.bottom - expandedSelection.top >= 48.dp,
+        )
+    }
+
+    @Test
+    fun inlineQuickSearchSupportsMultiSelectBatchDelete() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val dependencies = connectedFakeDependencies(
+            items = listOf(testMail("qs-1", subject = "Invoice Quick Hit", unread = true)),
+        )
+        dependencies.searchRepository.onlineItems = listOf(testMail("qs-1", subject = "Invoice Quick Hit", unread = true))
+        rule.setContent { OAMailApp(dependencies = dependencies) }
+
+        rule.onNodeWithTag("mail-search-bar").performTextInput("invoice")
+        rule.onNodeWithTag("mail-search-bar").performImeAction()
+        rule.waitUntil(5_000) { dependencies.searchRepository.searchCalls == 1 }
+        rule.onNodeWithText("Invoice Quick Hit", useUnmergedTree = true).assertExists()
+
+        rule.onAllNodesWithTag("mail-row")[0].performTouchInput { longClick() }
+        rule.waitForIdle()
+        rule.onNodeWithTag("mail-selection-count").assert(hasText(context.getString(R.string.mail_selection_count, 1)))
+        rule.onNodeWithTag("mail-selection-delete").performClick()
+        rule.onNodeWithTag("mail-delete-confirm-button").performClick()
+        rule.waitUntil(5_000) { dependencies.mailRepository.deleteCalls.size == 1 }
+        rule.onNodeWithText("Invoice Quick Hit", useUnmergedTree = true).assertDoesNotExist()
+        rule.onNodeWithTag("mail-selection-bar").assertDoesNotExist()
     }
 
     private fun androidx.compose.ui.test.junit4.ComposeTestRule.onAllNodesWithTextCount(text: String): Int =

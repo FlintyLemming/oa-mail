@@ -125,4 +125,16 @@ class ReadRulesTest {
             resolveReadStatus(ReadFacts(t0.minusSeconds(60), t0.minusSeconds(30)), t0, overrideRead = null),
         )
     }
+
+    @Test
+    fun batchUndoReadTokenTracksEntryCountAndTargetStatus() {
+        val identity = moe.flinty.oamail.core.IdentityKey("https://archive.example/api/v1/", "u1")
+        val entries = listOf(
+            UndoReadToken(moe.flinty.oamail.core.MailKey(identity, "m1"), 4L, null, ReadStatus.READ),
+            UndoReadToken(moe.flinty.oamail.core.MailKey(identity, "m2"), 4L, ReadRecordEntity("m2", 2L, read = false), ReadStatus.READ),
+        )
+        val token = BatchUndoReadToken(entries = entries, targetStatus = ReadStatus.READ)
+        assertEquals(2, token.count)
+        assertEquals(ReadStatus.READ, token.targetStatus)
+    }
 }

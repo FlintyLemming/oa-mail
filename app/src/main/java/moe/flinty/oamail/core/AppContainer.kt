@@ -238,6 +238,13 @@ class AppContainer(context: Context) : AppDependencies {
         downloadCoordinator = downloadCoordinator,
         currentStamp = { sessionRuntime.current.value ?: throw StaleSessionException() },
         storageHandleFor = storageRuntime::getOrOpen,
+        onInvalidateDeletedMails = { identity, deletedIds ->
+            for (mailId in deletedIds) {
+                val key = MailKey(identity, mailId)
+                shareLeaseStore.revokeMail(key)
+                externalImageLoader.closeMailSessions(key)
+            }
+        },
     )
     override val mailRepository: MailRepository = defaultMailRepository
     override val searchRepository: SearchRepository = DefaultSearchRepository(

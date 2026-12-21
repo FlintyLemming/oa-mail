@@ -184,8 +184,10 @@ internal fun computeSwipePillMetrics(
  *   diagonal rightward thumb arcs (`|dx| >= |dy|`) capture cleanly inside `LazyColumn`.
  * - Once horizontal slop is crossed the sequence is consumed, so the same gesture cannot also
  *   trigger the row's click (open).
- * - When [canMark] is `false` (e.g. search results), horizontal drag interception is bypassed so
- *   pointer events flow untouched.
+ * - When [canMark] is `false` (e.g. search results or multi-select mode), horizontal drags past
+ *   touch slop are still absorbed without translating the card, revealing the pill, emitting
+ *   haptics, or committing—preventing a horizontal swipe from accidentally firing the row's click
+ *   handler while leaving taps, long-presses, and vertical scrolling untouched.
  * - Behind the sliding card, renders an MD3E capsule pill aligned to [horizontalInset] with a
  *   clear [SWIPE_PILL_GAP] before the card edge, expressive `MotionScheme` springs/effects, and
  *   haptic threshold tick.
@@ -315,79 +317,75 @@ fun MarkReadSwipeBox(
         label = "swipe-pill-icon-scale",
     )
 
-    val swipeGestureModifier = if (canMark) {
-        Modifier.pointerInput(Unit) {
-            awaitEachGesture {
-                val down = awaitFirstDown(requireUnconsumed = false)
-                val caughtMidSettle = offset > 0f
-                if (caughtMidSettle) {
-                    settle?.cancel()
-                } else {
-                    latchedAction = currentAction
-                }
-                val velocityTracker = VelocityTracker().apply {
-                    addPointerInputChange(down)
-                }
-                var crossedThreshold = rowSize.width > 0 && offset >= rowSize.width * MARK_READ_THRESHOLD
-                val drag = awaitDirectionalHorizontalSlop(
-                    pointerId = down.id,
-                    onPointerMove = { move -> velocityTracker.addPointerInputChange(move) },
-                    onSlopReached = { change, overSlop, resolution ->
-                        change.consume()
-                        settle?.cancel()
-                        committedDuringSwipe = false
-                        if (currentCanMark && resolution == HorizontalDragResolution.CAPTURE_RIGHT) {
-                            val next = (offset + overSlop).coerceIn(0f, rowSize.width.toFloat())
-                            offset = next
-                            val thresholdPx = rowSize.width * MARK_READ_THRESHOLD
-                            if (rowSize.width > 0 && next >= thresholdPx && !crossedThreshold) {
-                                crossedThreshold = true
-                                haptic.performHapticFeedback(HapticFeedbackType.GestureThresholdActivate)
-                            }
-                        }
-                    },
-                )
-                if (drag == null) {
-                    if (offset > 0f) {
-                        launchSettle(releaseVelocityX = 0f)
-                    }
-                    return@awaitEachGesture
-                }
-                val released = horizontalDrag(drag.id) { change ->
-                    velocityTracker.addPointerInputChange(change)
-                    val dx = change.positionChange().x
+    val swipeGestureModifier = Modifier.pointerInput(Unit) {
+        awaitEachGesture {
+            val down = awaitFirstDown(requireUnconsumed = false)
+            val caughtMidSettle = offset > 0f
+            if (caughtMidSettle) {
+                settle?.cancel()
+            } else {
+                latchedAction = currentAction
+            }
+            val velocityTracker = VelocityTracker().apply {
+                addPointerInputChange(down)
+            }
+            var crossedThreshold = rowSize.width > 0 && offset >= rowSize.width * MARK_READ_THRESHOLD
+            val drag = awaitDirectionalHorizontalSlop(
+                pointerId = down.id,
+                onPointerMove = { move -> velocityTracker.addPointerInputChange(move) },
+                onSlopReached = { change, overSlop, resolution ->
                     change.consume()
-                    if (currentCanMark) {
-                        val next = (offset + dx).coerceIn(0f, rowSize.width.toFloat())
+                    settle?.cancel()
+                    committedDuringSwipe = false
+                    if (currentCanMark && resolution == HorizontalDragResolution.CAPTURE_RIGHT) {
+                        val next = (offset + overSlop).coerceIn(0f, rowSize.width.toFloat())
                         offset = next
                         val thresholdPx = rowSize.width * MARK_READ_THRESHOLD
-                        val nowCrossed = rowSize.width > 0 && next >= thresholdPx
-                        if (nowCrossed && !crossedThreshold) {
+                        if (rowSize.width > 0 && next >= thresholdPx && !crossedThreshold) {
+                            crossedThreshold = true
                             haptic.performHapticFeedback(HapticFeedbackType.GestureThresholdActivate)
                         }
-                        crossedThreshold = nowCrossed
                     }
+                },
+            )
+            if (drag == null) {
+                if (offset > 0f) {
+                    launchSettle(releaseVelocityX = 0f)
                 }
-                val rawVelocityX = if (released) velocityTracker.calculateVelocity().x else 0f
-                val releaseVelocityX = if (rawVelocityX.isFinite()) rawVelocityX else 0f
-                val commit = released && currentCanMark && shouldCommitSwipe(
-                    offsetPx = offset,
-                    rowWidthPx = rowSize.width.toFloat(),
-                    velocityXPxPerSec = releaseVelocityX,
-                    flingCommitVelocityPxPerSec = currentFlingVelocityPx,
-                )
-                if (commit) {
-                    committedDuringSwipe = true
-                    if (!crossedThreshold) {
+                return@awaitEachGesture
+            }
+            val released = horizontalDrag(drag.id) { change ->
+                velocityTracker.addPointerInputChange(change)
+                val dx = change.positionChange().x
+                change.consume()
+                if (currentCanMark) {
+                    val next = (offset + dx).coerceIn(0f, rowSize.width.toFloat())
+                    offset = next
+                    val thresholdPx = rowSize.width * MARK_READ_THRESHOLD
+                    val nowCrossed = rowSize.width > 0 && next >= thresholdPx
+                    if (nowCrossed && !crossedThreshold) {
                         haptic.performHapticFeedback(HapticFeedbackType.GestureThresholdActivate)
                     }
-                    currentOnMarkRead()
+                    crossedThreshold = nowCrossed
                 }
-                launchSettle(releaseVelocityX = releaseVelocityX)
             }
+            val rawVelocityX = if (released) velocityTracker.calculateVelocity().x else 0f
+            val releaseVelocityX = if (rawVelocityX.isFinite()) rawVelocityX else 0f
+            val commit = released && currentCanMark && shouldCommitSwipe(
+                offsetPx = offset,
+                rowWidthPx = rowSize.width.toFloat(),
+                velocityXPxPerSec = releaseVelocityX,
+                flingCommitVelocityPxPerSec = currentFlingVelocityPx,
+            )
+            if (commit) {
+                committedDuringSwipe = true
+                if (!crossedThreshold) {
+                    haptic.performHapticFeedback(HapticFeedbackType.GestureThresholdActivate)
+                }
+                currentOnMarkRead()
+            }
+            launchSettle(releaseVelocityX = releaseVelocityX)
         }
-    } else {
-        Modifier
     }
 
     Box(

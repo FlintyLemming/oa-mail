@@ -2,7 +2,7 @@
 
 - 日期：2026-12-08
 - 状态：对话中的方案已确认；本文供最终书面审阅，尚未进入实现。
-- 范围：单实例、原生 Material 3 Expressive、只读邮件归档客户端。
+- 范围：单实例、原生 Material 3 Expressive、专注归档阅读与轻量整理的邮件归档客户端（后续演进补充了多选批量本地已读/未读及经确认的永久删除支持）。
 
 ## 1. 目标与边界
 
@@ -20,7 +20,7 @@ OA Mail 连接一个 OpenArchiver 实例，让用户浏览、搜索和阅读归�
 
 ### 本期不包含
 
-- 发信、回复、转发、删除服务端邮件、归档源管理或用户管理。
+- 发信、回复、转发、归档源管理或用户管理（注：服务端永久删除仅作为多选模式下的显式确认可选能力，依赖服务端 `ENABLE_DELETION=true` 与 `delete:archive` 权限）。
 - 多实例、多账号切换、跨设备同步已读状态。
 - 新增服务端移动 API、推送服务、全库下载或完整邮件客户端协议支持。
 - 自定义服务端 CA、跳过 TLS 校验或接受任意证书。
@@ -192,6 +192,7 @@ API Token 使用 **`X-API-Key`**，不是把 API Key 当作 JWT 放进 `Authoriz
 | 在线搜索 | `GET /search` | `search:archive`，结果同时受归档可读范围约束 |
 | 邮箱/发件人建议 | `GET /search/facets?field=mailboxes或from&query=…` | 有权限范围、数量有限的建议，不是全量目录 |
 | 保存归档 MIME/下载独立附件 | `GET /storage/download?path=…` | `read:archive`，还会检查文件归属与具体邮件访问权 |
+| 永久删除单封归档邮件（可选） | `DELETE /archived-emails/{id}` | `delete:archive`，需服务端开启 `ENABLE_DELETION=true` 且邮件未处于 Legal Hold；成功返回 `204 No Content`，无回收站/撤销 |
 
 首版完整浏览要求 `read:ingestion` 与 `read:archive`，在线搜索另需 `search:archive`。缺少搜索权限时保留可用的来源浏览和缓存阅读，明确标注搜索不可用；缺少来源枚举权限不得伪装成“归档为空”。
 

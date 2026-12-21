@@ -80,6 +80,9 @@ interface MailDao {
 
     @Query("DELETE FROM mail WHERE id = :id")
     suspend fun deleteById(id: String): Int
+
+    @Query("DELETE FROM mail WHERE id IN (:ids)")
+    suspend fun deleteByIds(ids: List<String>): Int
 }
 
 @Dao
@@ -110,6 +113,9 @@ interface MailSourceDao {
 
     @Query("DELETE FROM mail_source WHERE mailId = :mailId")
     suspend fun deleteForMail(mailId: String): Int
+
+    @Query("DELETE FROM mail_source WHERE mailId IN (:mailIds)")
+    suspend fun deleteForMails(mailIds: List<String>): Int
 }
 
 @Dao
@@ -125,6 +131,9 @@ interface CacheObjectDao {
 
     @Query("SELECT * FROM cache_object WHERE mailId = :mailId")
     suspend fun findByMailId(mailId: String): List<CacheObjectEntity>
+
+    @Query("SELECT * FROM cache_object WHERE mailId IN (:mailIds)")
+    suspend fun findByMailIds(mailIds: List<String>): List<CacheObjectEntity>
 
     @Query("SELECT * FROM cache_object")
     suspend fun findAll(): List<CacheObjectEntity>
@@ -143,6 +152,9 @@ interface CacheObjectDao {
 
     @Query("DELETE FROM cache_object WHERE mailId = :mailId")
     suspend fun deleteByMailId(mailId: String): Int
+
+    @Query("DELETE FROM cache_object WHERE mailId IN (:mailIds)")
+    suspend fun deleteByMailIds(mailIds: List<String>): Int
 }
 
 @Dao
@@ -153,11 +165,17 @@ interface BodyManifestDao {
     @Query("SELECT * FROM body_manifest WHERE mailId = :mailId")
     suspend fun findByMailId(mailId: String): BodyManifestEntity?
 
+    @Query("SELECT * FROM body_manifest WHERE mailId IN (:mailIds)")
+    suspend fun findByMailIds(mailIds: List<String>): List<BodyManifestEntity>
+
     @Query("SELECT * FROM body_manifest")
     suspend fun findAll(): List<BodyManifestEntity>
 
     @Query("DELETE FROM body_manifest WHERE mailId = :mailId")
     suspend fun deleteByMailId(mailId: String): Int
+
+    @Query("DELETE FROM body_manifest WHERE mailId IN (:mailIds)")
+    suspend fun deleteByMailIds(mailIds: List<String>): Int
 }
 
 @Dao
@@ -167,6 +185,9 @@ interface AttachmentDao {
 
     @Query("SELECT * FROM attachment WHERE mailId = :mailId ORDER BY id ASC")
     suspend fun findByMailId(mailId: String): List<AttachmentEntity>
+
+    @Query("SELECT * FROM attachment WHERE mailId IN (:mailIds)")
+    suspend fun findByMailIds(mailIds: List<String>): List<AttachmentEntity>
 
     @Query("SELECT * FROM attachment")
     suspend fun findAll(): List<AttachmentEntity>
@@ -179,6 +200,9 @@ interface AttachmentDao {
 
     @Query("DELETE FROM attachment WHERE mailId = :mailId")
     suspend fun deleteByMailId(mailId: String): Int
+
+    @Query("DELETE FROM attachment WHERE mailId IN (:mailIds)")
+    suspend fun deleteByMailIds(mailIds: List<String>): Int
 }
 
 @Database(

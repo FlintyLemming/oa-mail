@@ -1,7 +1,9 @@
 package moe.flinty.oamail.ui.mail
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.SizeTransform
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.animateDpAsState
@@ -9,7 +11,12 @@ import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.Orientation
 import androidx.compose.foundation.gestures.draggable
 import androidx.compose.foundation.gestures.rememberDraggableState
@@ -36,19 +43,25 @@ import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.systemBars
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.FilterChip
@@ -71,6 +84,7 @@ import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.material3.pulltorefresh.PullToRefreshDefaults
 import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
@@ -83,13 +97,18 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.dropShadow
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.graphics.shadow.Shadow
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
@@ -111,6 +130,7 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.util.lerp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -126,13 +146,16 @@ import moe.flinty.oamail.core.ReadStatus
 import moe.flinty.oamail.mail.ListQuery
 import moe.flinty.oamail.mail.MailSummary
 import moe.flinty.oamail.mail.SearchScope
+import moe.flinty.oamail.state.BatchUndoReadToken
 import moe.flinty.oamail.state.ReadingDensity
 import moe.flinty.oamail.ui.AppDependencies
 import moe.flinty.oamail.ui.AppNavigationState
 import moe.flinty.oamail.ui.AppRoute
+import moe.flinty.oamail.ui.GoogleBottomNavBarDefaults
 import moe.flinty.oamail.ui.SessionController
 import moe.flinty.oamail.ui.SessionScope
 import moe.flinty.oamail.ui.UiError
+import moe.flinty.oamail.ui.mailDeleteFailureMessage
 import moe.flinty.oamail.ui.scopedViewModel
 import moe.flinty.oamail.ui.settings.SettingCategory
 import moe.flinty.oamail.ui.settings.iconColors
@@ -163,6 +186,12 @@ fun MailListRoute(
         .collectAsStateWithLifecycle(initialValue = null)
     val density = settings?.appearance?.density ?: ReadingDensity.COMPACT
     LaunchedEffect(density) { viewModel.setPreviewsWanted(density == ReadingDensity.COMFORTABLE) }
+    LaunchedEffect(state.isSelectionMode) {
+        scope.mailSelectionActive.value = state.isSelectionMode
+    }
+    DisposableEffect(scope) {
+        onDispose { scope.mailSelectionActive.value = false }
+    }
     var showFilters by rememberSaveable { mutableStateOf(false) }
     var showSyncStatus by rememberSaveable { mutableStateOf(false) }
 
@@ -172,11 +201,18 @@ fun MailListRoute(
         readStatus = viewModel::observeReadStatus,
         events = viewModel.events,
         onUndo = viewModel::undo,
+        onUndoBatch = viewModel::undoBatch,
         onOpen = { mail ->
             scope.summaries[mail.key.id] = mail
             navigation.push(AppRoute.MailDetail(mail.key))
         },
         onMarkRead = viewModel::markRead,
+        onEnterSelection = viewModel::enterSelection,
+        onToggleSelection = viewModel::toggleSelection,
+        onToggleSelectAll = viewModel::toggleSelectAll,
+        onClearSelection = viewModel::clearSelection,
+        onBatchMarkRead = viewModel::batchMarkRead,
+        onBatchDelete = viewModel::batchDeleteSelected,
         onRefresh = viewModel::refresh,
         onLoadNext = viewModel::loadNext,
         onDismissLoadMoreError = viewModel::dismissLoadMoreError,
@@ -317,6 +353,13 @@ fun MailListScreen(
     onLoadNext: () -> Unit,
     onOpenAdvancedSearch: () -> Unit,
     onOpenFilters: () -> Unit,
+    onUndoBatch: (BatchUndoReadToken) -> Unit = {},
+    onEnterSelection: (String) -> Unit = {},
+    onToggleSelection: (String) -> Unit = {},
+    onToggleSelectAll: () -> Unit = {},
+    onClearSelection: () -> Unit = {},
+    onBatchMarkRead: (Boolean) -> Unit = {},
+    onBatchDelete: () -> Unit = {},
     onClearFilters: () -> Unit = {},
     onDismissLoadMoreError: () -> Unit = {},
     onOpenSyncStatus: () -> Unit = {},
@@ -345,6 +388,19 @@ fun MailListScreen(
     var searchFocused by remember { mutableStateOf(false) }
     val quickSearch = state.quickSearch
     val quickSearchActive = quickSearch.active
+    val selectionActive = state.isSelectionMode
+    var showDeleteConfirm by rememberSaveable { mutableStateOf(false) }
+    LaunchedEffect(selectionActive) {
+        if (selectionActive) {
+            if (searchFocused) {
+                keyboardController?.hide()
+                focusManager.clearFocus(force = true)
+                searchFocused = false
+            }
+        } else {
+            showDeleteConfirm = false
+        }
+    }
     var lastHandledPrependRevision by rememberSaveable {
         mutableLongStateOf(state.topPrepend?.revision ?: 0L)
     }
@@ -366,6 +422,7 @@ fun MailListScreen(
     val pendingPrepend = state.topPrepend?.takeIf { prepend ->
         val effectiveHandled = if (prepend.revision < lastHandledPrependRevision) 0L else lastHandledPrependRevision
         !quickSearchActive &&
+            !selectionActive &&
             prepend.revision > effectiveHandled &&
             wasAtTopBeforeUpdate &&
             headerScrollState.heightOffsetPx >= -0.5f &&
@@ -375,13 +432,21 @@ fun MailListScreen(
         pendingPrepend?.prependedIds?.take(MAX_ANIMATED_NEW_MAILS)?.toSet().orEmpty()
     }
 
-    BackHandler(enabled = isTopRoute && (searchFocused || quickSearchActive)) {
-        haptic.performHapticFeedback(HapticFeedbackType.GestureThresholdActivate)
-        focusManager.clearFocus(force = true)
-        keyboardController?.hide()
-        searchFocused = false
-        if (quickSearchActive) {
-            onQuickSearchClear()
+    BackHandler(enabled = isTopRoute && (selectionActive || searchFocused || quickSearchActive)) {
+        if (selectionActive) {
+            if (!state.selectionBusy) {
+                haptic.performHapticFeedback(HapticFeedbackType.GestureThresholdActivate)
+                showDeleteConfirm = false
+                onClearSelection()
+            }
+        } else {
+            haptic.performHapticFeedback(HapticFeedbackType.GestureThresholdActivate)
+            focusManager.clearFocus(force = true)
+            keyboardController?.hide()
+            searchFocused = false
+            if (quickSearchActive) {
+                onQuickSearchClear()
+            }
         }
     }
 
@@ -405,8 +470,47 @@ fun MailListScreen(
                         )
                         if (result == SnackbarResult.ActionPerformed) onUndo(event.token)
                     }
+                    is MailListEvent.BatchMarkedRead -> {
+                        val messageRes = if (event.token.targetStatus == ReadStatus.UNREAD) {
+                            R.string.mail_batch_marked_unread
+                        } else {
+                            R.string.mail_batch_marked_read
+                        }
+                        val result = snackbar.showSnackbar(
+                            message = resources.getString(messageRes, event.token.count),
+                            actionLabel = resources.getString(R.string.action_undo),
+                            duration = SnackbarDuration.Short,
+                        )
+                        if (result == SnackbarResult.ActionPerformed) onUndoBatch(event.token)
+                    }
                     MailListEvent.UndoExpired -> snackbar.showSnackbar(resources.getString(R.string.mail_undo_expired))
+                    MailListEvent.BatchUndoExpired -> snackbar.showSnackbar(resources.getString(R.string.mail_batch_undo_expired))
+                    is MailListEvent.BatchUndoPartial -> snackbar.showSnackbar(
+                        resources.getString(R.string.mail_batch_undo_partial, event.restoredCount),
+                    )
                     MailListEvent.UndoApplied -> Unit
+                    is MailListEvent.BatchDeleted -> snackbar.showSnackbar(
+                        resources.getString(R.string.mail_batch_deleted, event.deletedCount),
+                    )
+                    is MailListEvent.BatchDeletePartial -> {
+                        val reasonText = resources.getString(mailDeleteFailureMessage(event.reason))
+                        snackbar.showSnackbar(
+                            message = resources.getString(
+                                R.string.mail_batch_delete_partial,
+                                event.deletedCount,
+                                event.failedCount,
+                                reasonText,
+                            ),
+                            duration = SnackbarDuration.Long,
+                        )
+                    }
+                    is MailListEvent.BatchDeleteFailed -> {
+                        val reasonText = resources.getString(mailDeleteFailureMessage(event.reason))
+                        snackbar.showSnackbar(
+                            message = resources.getString(R.string.mail_batch_delete_failed, reasonText),
+                            duration = SnackbarDuration.Long,
+                        )
+                    }
                     is MailListEvent.Failed -> snackbar.showSnackbar(resources.getString(event.error.messageRes))
                 }
             }
@@ -441,7 +545,8 @@ fun MailListScreen(
     }
     val headerSnapSpec = motionScheme.fastSpatialSpec<Float>()
     val canCollapseHeader by rememberUpdatedState {
-        !searchFocused &&
+        !selectionActive &&
+            !searchFocused &&
             !quickSearchActive &&
             state.items.isNotEmpty() &&
             pullToRefreshState.distanceFraction <= 0f &&
@@ -460,8 +565,8 @@ fun MailListScreen(
             canCollapse = canCollapseHeader(),
         )
     }
-    LaunchedEffect(searchFocused, quickSearchActive, state.items.isEmpty()) {
-        if (searchFocused || quickSearchActive || state.items.isEmpty()) {
+    LaunchedEffect(selectionActive, searchFocused, quickSearchActive, state.items.isEmpty()) {
+        if (selectionActive || searchFocused || quickSearchActive || state.items.isEmpty()) {
             headerScrollState.resetExpanded()
         }
     }
@@ -509,7 +614,7 @@ fun MailListScreen(
             }
         }
     }
-    LaunchedEffect(state.topPrepend?.revision, quickSearchActive, state.items.isNotEmpty()) {
+    LaunchedEffect(state.topPrepend?.revision, quickSearchActive, selectionActive, state.items.isNotEmpty()) {
         val prepend = state.topPrepend
         if (prepend == null) {
             lastHandledPrependRevision = 0L
@@ -519,7 +624,7 @@ fun MailListScreen(
             lastHandledPrependRevision = 0L
         }
         if (prepend.revision <= lastHandledPrependRevision) return@LaunchedEffect
-        if (quickSearchActive || state.items.isEmpty()) return@LaunchedEffect
+        if (quickSearchActive || selectionActive || state.items.isEmpty()) return@LaunchedEffect
 
         // Wait until LazyColumn has measured and laid out the updated items so key-based
         // scroll anchoring has already updated firstVisibleItemIndex before checking eligibility.
@@ -607,198 +712,273 @@ fun MailListScreen(
             )
         },
     ) { padding ->
-        Column(
+        Box(
             Modifier
                 .fillMaxSize()
-                .padding(padding)
-                .nestedScroll(headerNestedScrollConnection),
+                .padding(padding),
         ) {
-            if (isDemoMode) {
-                DemoModeBanner(onExitDemo = onExitDemo)
-            }
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clipToBounds()
-                    .testTag("mail-list-header")
-                    .draggable(
-                        orientation = Orientation.Vertical,
-                        state = headerDragState,
-                        onDragStopped = { velocity ->
-                            headerScrollState.settle(
-                                velocityYPxPerSec = velocity,
-                                canCollapse = canCollapseHeader(),
-                                snapSpec = headerSnapSpec,
-                            )
-                        },
-                    )
-                    .layout { measurable, constraints ->
-                        val placeable = measurable.measure(constraints.copy(minHeight = 0))
-                        headerScrollState.updateHeightLimit(placeable.height.toFloat())
-                        val visibleHeight = headerScrollState.visibleHeightPx(placeable.height)
-                        layout(placeable.width, visibleHeight) {
-                            if (visibleHeight > 0) {
-                                placeable.placeRelative(0, visibleHeight - placeable.height)
-                            }
-                        }
-                    },
+            Column(
+                Modifier
+                    .fillMaxSize()
+                    .nestedScroll(headerNestedScrollConnection),
             ) {
-                MailListHeader(
-                    query = state.query,
-                    syncStatus = state.syncStatus,
-                    quickSearch = quickSearch,
-                    onSearchFocusChanged = { searchFocused = it },
-                    onQuickSearchInputChange = onQuickSearchInputChange,
-                    onQuickSearchSubmit = {
-                        keyboardController?.hide()
-                        focusManager.clearFocus(force = true)
-                        searchFocused = false
-                        onQuickSearchSubmit()
-                    },
-                    onQuickSearchClear = {
-                        keyboardController?.hide()
-                        focusManager.clearFocus(force = true)
-                        searchFocused = false
-                        onQuickSearchClear()
-                    },
-                    onOpenAdvancedSearch = {
-                        keyboardController?.hide()
-                        focusManager.clearFocus(force = true)
-                        searchFocused = false
-                        onOpenAdvancedSearch()
-                    },
-                    onOpenFilters = onOpenFilters,
-                    onClearFilters = onClearFilters,
-                    onOpenSyncStatus = onOpenSyncStatus,
-                )
-            }
-            PullToRefreshBox(
-                isRefreshing = refreshing,
-                onRefresh = if (quickSearchActive) onQuickSearchRefresh else onRefresh,
-                state = pullToRefreshState,
-                indicator = {
-                    PullToRefreshDefaults.LoadingIndicator(
-                        state = pullToRefreshState,
-                        isRefreshing = refreshing,
-                        modifier = Modifier.align(Alignment.TopCenter),
-                    )
-                },
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(1f),
-            ) {
-                if (quickSearchActive) {
-                    QuickSearchContent(
-                        quickSearch = quickSearch,
-                        hasActiveFilters = state.query.hasActiveFilters(),
-                        isOffline = state.syncStatus is MailSyncStatus.Offline,
-                        previews = state.previews,
-                        density = density,
-                        readStatus = readStatus,
-                        listState = quickSearchListState,
-                        bottomPadding = listBottomPadding,
-                        onOpen = onOpen,
-                        onSwitchScope = onQuickSearchSwitchScope,
-                        onRetry = onQuickSearchRetry,
-                    )
-                } else {
-                    when {
-                        !state.initialized && state.items.isEmpty() -> Box(
-                            Modifier.fillMaxSize(),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            CircularProgressIndicator()
-                        }
-                        state.items.isEmpty() -> EmptyList(
-                            text = emptyListMessage(state),
-                            bottomPadding = listBottomPadding,
-                            primaryActionLabel = when {
-                                state.syncStatus is MailSyncStatus.AuthRequired ->
-                                    stringResource(R.string.sync_action_open_connection_settings)
-                                state.syncStatus is MailSyncStatus.Offline ||
-                                    state.syncStatus is MailSyncStatus.Error ||
-                                    state.error != null -> stringResource(R.string.action_retry)
-                                else -> null
+                if (isDemoMode) {
+                    DemoModeBanner(onExitDemo = onExitDemo)
+                }
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clipToBounds()
+                        .testTag("mail-list-header")
+                        .draggable(
+                            orientation = Orientation.Vertical,
+                            state = headerDragState,
+                            enabled = !selectionActive,
+                            onDragStopped = { velocity ->
+                                headerScrollState.settle(
+                                    velocityYPxPerSec = velocity,
+                                    canCollapse = canCollapseHeader(),
+                                    snapSpec = headerSnapSpec,
+                                )
                             },
-                            onPrimaryAction = when {
-                                state.syncStatus is MailSyncStatus.AuthRequired -> onOpenConnectionSettings
-                                else -> onRefresh
-                            },
-                            secondaryActionLabel = if (state.syncStatus is MailSyncStatus.AuthRequired) {
-                                stringResource(R.string.action_retry)
-                            } else {
-                                null
-                            },
-                            onSecondaryAction = onRefresh,
                         )
-                        else -> LazyColumn(
-                            state = listState,
-                            contentPadding = PaddingValues(top = 4.dp, bottom = listBottomPadding),
-                            verticalArrangement = Arrangement.spacedBy(MailListItemGap),
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .testTag("mail-list"),
-                        ) {
-                            itemsIndexed(state.items, key = { _, mail -> mail.key.id }) { index, mail ->
-                                val flow = remember(mail.key, mail.sentAt, mail.archivedAt) { readStatus(mail.key, mail) }
-                                val read by flow.collectAsStateWithLifecycle(initialValue = ReadStatus.UNKNOWN)
-                                val arrivalRevision = animatingBatch?.takeIf { mail.key.id in it.ids }?.revision
-                                val pendingArrival = arrivalRevision == null && mail.key.id in pendingArrivalIds
-                                MailArrivalSlot(
-                                    arrivalRevision = arrivalRevision,
-                                    pendingArrival = pendingArrival,
-                                    onFinished = { finishedRevision ->
-                                        val current = animatingBatch
-                                        if (current != null && current.revision == finishedRevision) {
-                                            animatingBatch = current.without(mail.key.id)
-                                        }
-                                    },
-                                    modifier = Modifier.animateItem(
-                                        fadeInSpec = if (arrivalRevision != null || pendingArrival) {
-                                            null
-                                        } else {
-                                            motionScheme.defaultEffectsSpec()
-                                        },
-                                        placementSpec = motionScheme.defaultSpatialSpec(),
-                                        fadeOutSpec = motionScheme.fastEffectsSpec(),
-                                    ),
-                                ) { rowModifier ->
-                                    MailRow(
-                                        item = MailRowUi(mail, read, state.previews[mail.key.id]),
-                                        density = density,
-                                        onOpen = { onOpen(mail) },
-                                        onMarkRead = { onMarkRead(mail) },
-                                        position = mailCardPosition(index, state.items.size),
-                                        horizontalInset = MailListHorizontalInset,
-                                        modifier = rowModifier,
-                                    )
+                        .layout { measurable, constraints ->
+                            val placeable = measurable.measure(constraints.copy(minHeight = 0))
+                            headerScrollState.updateHeightLimit(placeable.height.toFloat())
+                            val visibleHeight = headerScrollState.visibleHeightPx(placeable.height)
+                            layout(placeable.width, visibleHeight) {
+                                if (visibleHeight > 0) {
+                                    placeable.placeRelative(0, visibleHeight - placeable.height)
                                 }
                             }
-                            if (state.loadingMore) {
-                                item(key = MAIL_LIST_LOADING_MORE_KEY) {
-                                    Box(Modifier.fillMaxWidth().padding(16.dp), contentAlignment = Alignment.Center) {
-                                        CircularProgressIndicator(Modifier.size(24.dp), strokeWidth = 2.dp)
+                        },
+                ) {
+                    AnimatedContent(
+                        targetState = selectionActive,
+                        transitionSpec = {
+                            fadeIn(motionScheme.fastEffectsSpec())
+                                .togetherWith(fadeOut(motionScheme.fastEffectsSpec()))
+                                .using(SizeTransform(clip = true))
+                        },
+                        label = "mail-list-header-mode",
+                    ) { inSelection ->
+                        if (inSelection) {
+                            MailSelectionTopBar(
+                                selectedCount = state.selectedIds.size,
+                                allLoadedSelected = state.allLoadedSelected,
+                                hasLoadedItems = state.activeListItems.isNotEmpty(),
+                                busy = state.selectionBusy,
+                                onClose = onClearSelection,
+                                onToggleSelectAll = onToggleSelectAll,
+                            )
+                        } else {
+                            MailListHeader(
+                                query = state.query,
+                                syncStatus = state.syncStatus,
+                                quickSearch = quickSearch,
+                                onSearchFocusChanged = { searchFocused = it },
+                                onQuickSearchInputChange = onQuickSearchInputChange,
+                                onQuickSearchSubmit = {
+                                    keyboardController?.hide()
+                                    focusManager.clearFocus(force = true)
+                                    searchFocused = false
+                                    onQuickSearchSubmit()
+                                },
+                                onQuickSearchClear = {
+                                    keyboardController?.hide()
+                                    focusManager.clearFocus(force = true)
+                                    searchFocused = false
+                                    onQuickSearchClear()
+                                },
+                                onOpenAdvancedSearch = {
+                                    keyboardController?.hide()
+                                    focusManager.clearFocus(force = true)
+                                    searchFocused = false
+                                    onOpenAdvancedSearch()
+                                },
+                                onOpenFilters = onOpenFilters,
+                                onClearFilters = onClearFilters,
+                                onOpenSyncStatus = onOpenSyncStatus,
+                            )
+                        }
+                    }
+                }
+                PullToRefreshBox(
+                    isRefreshing = !selectionActive && refreshing,
+                    onRefresh = if (quickSearchActive) onQuickSearchRefresh else onRefresh,
+                    state = pullToRefreshState,
+                    enabled = !selectionActive,
+                    indicator = {
+                        PullToRefreshDefaults.LoadingIndicator(
+                            state = pullToRefreshState,
+                            isRefreshing = !selectionActive && refreshing,
+                            modifier = Modifier.align(Alignment.TopCenter),
+                        )
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f),
+                ) {
+                    if (quickSearchActive) {
+                        QuickSearchContent(
+                            quickSearch = quickSearch,
+                            hasActiveFilters = state.query.hasActiveFilters(),
+                            isOffline = state.syncStatus is MailSyncStatus.Offline,
+                            previews = state.previews,
+                            density = density,
+                            readStatus = readStatus,
+                            listState = quickSearchListState,
+                            bottomPadding = listBottomPadding,
+                            selectionMode = selectionActive,
+                            selectedIds = state.selectedIds,
+                            onOpen = onOpen,
+                            onToggleSelection = onToggleSelection,
+                            onEnterSelection = { mailId ->
+                                keyboardController?.hide()
+                                focusManager.clearFocus(force = true)
+                                searchFocused = false
+                                onEnterSelection(mailId)
+                            },
+                            onSwitchScope = onQuickSearchSwitchScope,
+                            onRetry = onQuickSearchRetry,
+                        )
+                    } else {
+                        when {
+                            !state.initialized && state.items.isEmpty() -> Box(
+                                Modifier.fillMaxSize(),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                CircularProgressIndicator()
+                            }
+                            state.items.isEmpty() -> EmptyList(
+                                text = emptyListMessage(state),
+                                bottomPadding = listBottomPadding,
+                                primaryActionLabel = when {
+                                    state.syncStatus is MailSyncStatus.AuthRequired ->
+                                        stringResource(R.string.sync_action_open_connection_settings)
+                                    state.syncStatus is MailSyncStatus.Offline ||
+                                        state.syncStatus is MailSyncStatus.Error ||
+                                        state.error != null -> stringResource(R.string.action_retry)
+                                    else -> null
+                                },
+                                onPrimaryAction = when {
+                                    state.syncStatus is MailSyncStatus.AuthRequired -> onOpenConnectionSettings
+                                    else -> onRefresh
+                                },
+                                secondaryActionLabel = if (state.syncStatus is MailSyncStatus.AuthRequired) {
+                                    stringResource(R.string.action_retry)
+                                } else {
+                                    null
+                                },
+                                onSecondaryAction = onRefresh,
+                            )
+                            else -> LazyColumn(
+                                state = listState,
+                                contentPadding = PaddingValues(top = 4.dp, bottom = listBottomPadding),
+                                verticalArrangement = Arrangement.spacedBy(MailListItemGap),
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .testTag("mail-list"),
+                            ) {
+                                itemsIndexed(state.items, key = { _, mail -> mail.key.id }) { index, mail ->
+                                    val flow = remember(mail.key, mail.sentAt, mail.archivedAt) { readStatus(mail.key, mail) }
+                                    val read by flow.collectAsStateWithLifecycle(initialValue = ReadStatus.UNKNOWN)
+                                    val arrivalRevision = animatingBatch?.takeIf { mail.key.id in it.ids }?.revision
+                                    val pendingArrival = arrivalRevision == null && mail.key.id in pendingArrivalIds
+                                    MailArrivalSlot(
+                                        arrivalRevision = arrivalRevision,
+                                        pendingArrival = pendingArrival,
+                                        onFinished = { finishedRevision ->
+                                            val current = animatingBatch
+                                            if (current != null && current.revision == finishedRevision) {
+                                                animatingBatch = current.without(mail.key.id)
+                                            }
+                                        },
+                                        modifier = Modifier.animateItem(
+                                            fadeInSpec = if (arrivalRevision != null || pendingArrival) {
+                                                null
+                                            } else {
+                                                motionScheme.defaultEffectsSpec()
+                                            },
+                                            placementSpec = motionScheme.defaultSpatialSpec(),
+                                            fadeOutSpec = motionScheme.fastEffectsSpec(),
+                                        ),
+                                    ) { rowModifier ->
+                                        MailRow(
+                                            item = MailRowUi(mail, read, state.previews[mail.key.id]),
+                                            density = density,
+                                            onOpen = { onOpen(mail) },
+                                            onMarkRead = { onMarkRead(mail) },
+                                            position = mailCardPosition(index, state.items.size),
+                                            horizontalInset = MailListHorizontalInset,
+                                            selectionMode = selectionActive,
+                                            selected = mail.key.id in state.selectedIds,
+                                            onToggleSelect = { onToggleSelection(mail.key.id) },
+                                            onLongPressSelect = {
+                                                keyboardController?.hide()
+                                                focusManager.clearFocus(force = true)
+                                                searchFocused = false
+                                                onEnterSelection(mail.key.id)
+                                            },
+                                            modifier = rowModifier,
+                                        )
                                     }
                                 }
-                            }
-                            state.loadMoreError?.let { error ->
-                                item(key = MAIL_LIST_LOAD_MORE_ERROR_KEY) {
-                                    InlineNotice(
-                                        text = stringResource(error.messageRes),
-                                        action = stringResource(R.string.action_retry),
-                                        onAction = {
-                                            onDismissLoadMoreError()
-                                            onLoadNext()
-                                        },
-                                        modifier = Modifier.testTag("mail-load-more-error"),
-                                    )
+                                if (state.loadingMore) {
+                                    item(key = MAIL_LIST_LOADING_MORE_KEY) {
+                                        Box(Modifier.fillMaxWidth().padding(16.dp), contentAlignment = Alignment.Center) {
+                                            CircularProgressIndicator(Modifier.size(24.dp), strokeWidth = 2.dp)
+                                        }
+                                    }
+                                }
+                                state.loadMoreError?.let { error ->
+                                    item(key = MAIL_LIST_LOAD_MORE_ERROR_KEY) {
+                                        InlineNotice(
+                                            text = stringResource(error.messageRes),
+                                            action = stringResource(R.string.action_retry),
+                                            onAction = {
+                                                onDismissLoadMoreError()
+                                                onLoadNext()
+                                            },
+                                            modifier = Modifier.testTag("mail-load-more-error"),
+                                        )
+                                    }
                                 }
                             }
                         }
                     }
                 }
             }
+            AnimatedVisibility(
+                visible = selectionActive,
+                modifier = Modifier.align(Alignment.BottomCenter),
+                enter = slideInVertically(animationSpec = motionScheme.fastSpatialSpec()) { it } +
+                    fadeIn(animationSpec = motionScheme.fastEffectsSpec()),
+                exit = slideOutVertically(animationSpec = motionScheme.fastSpatialSpec()) { it } +
+                    fadeOut(animationSpec = motionScheme.fastEffectsSpec()),
+            ) {
+                MailSelectionActionBar(
+                    primaryMarkAsRead = state.primaryBatchMarkAsRead,
+                    isMixedReadSelection = state.isMixedReadSelection,
+                    busy = state.selectionBusy,
+                    bottomLift = floatingBarBottomLift,
+                    onMarkRead = { onBatchMarkRead(true) },
+                    onMarkUnread = { onBatchMarkRead(false) },
+                    onRequestDelete = { showDeleteConfirm = true },
+                )
+            }
         }
+    }
+
+    if (showDeleteConfirm && selectionActive) {
+        MailDeleteConfirmDialog(
+            selectedCount = state.selectedIds.size,
+            onConfirm = {
+                showDeleteConfirm = false
+                onBatchDelete()
+            },
+            onDismiss = { showDeleteConfirm = false },
+        )
     }
 }
 
@@ -884,6 +1064,350 @@ private fun emptyListMessage(state: MailListUiState): String = when (val status 
 }
 
 internal fun ListQuery.hasActiveFilters(): Boolean = sourceIds.isNotEmpty() || mailbox != null
+
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
+@Composable
+private fun MailSelectionTopBar(
+    selectedCount: Int,
+    allLoadedSelected: Boolean,
+    hasLoadedItems: Boolean,
+    busy: Boolean,
+    onClose: () -> Unit,
+    onToggleSelectAll: () -> Unit,
+) {
+    val haptic = LocalHapticFeedback.current
+    val closeDesc = stringResource(R.string.mail_selection_close)
+    val selectAllDesc = stringResource(
+        if (allLoadedSelected) R.string.mail_action_deselect_all else R.string.mail_action_select_all,
+    )
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 64.dp)
+            .padding(horizontal = 8.dp, vertical = 8.dp)
+            .testTag("mail-selection-bar"),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        IconButton(
+            onClick = {
+                haptic.performHapticFeedback(HapticFeedbackType.SegmentTick)
+                onClose()
+            },
+            enabled = !busy,
+            shapes = IconButtonDefaults.shapes(),
+            modifier = Modifier
+                .size(48.dp)
+                .testTag("mail-selection-close"),
+        ) {
+            Icon(
+                painter = painterResource(R.drawable.ic_close),
+                contentDescription = closeDesc,
+            )
+        }
+        Text(
+            text = stringResource(R.string.mail_selection_count, selectedCount),
+            style = MaterialTheme.typography.titleLarge,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier
+                .weight(1f)
+                .padding(horizontal = 8.dp)
+                .testTag("mail-selection-count")
+                .semantics { heading() },
+        )
+        IconButton(
+            onClick = {
+                haptic.performHapticFeedback(HapticFeedbackType.SegmentTick)
+                onToggleSelectAll()
+            },
+            enabled = !busy && hasLoadedItems,
+            shapes = IconButtonDefaults.shapes(),
+            modifier = Modifier
+                .size(48.dp)
+                .testTag("mail-selection-select-all"),
+        ) {
+            Icon(
+                painter = painterResource(
+                    if (allLoadedSelected) R.drawable.ic_deselect else R.drawable.ic_select_all,
+                ),
+                contentDescription = selectAllDesc,
+                tint = if (allLoadedSelected) {
+                    MaterialTheme.colorScheme.primary
+                } else {
+                    MaterialTheme.colorScheme.onSurface
+                },
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
+@Composable
+private fun MailSelectionActionBar(
+    primaryMarkAsRead: Boolean,
+    isMixedReadSelection: Boolean,
+    busy: Boolean,
+    bottomLift: Dp,
+    onMarkRead: () -> Unit,
+    onMarkUnread: () -> Unit,
+    onRequestDelete: () -> Unit,
+) {
+    val colorScheme = MaterialTheme.colorScheme
+    val haptic = LocalHapticFeedback.current
+    val fontScale = LocalDensity.current.fontScale
+    val showDeleteLabel = fontScale < 1.4f
+    val isLight = colorScheme.surface.luminance() > 0.5f
+    val containerShape = RoundedCornerShape(GoogleBottomNavBarDefaults.ContainerCornerRadius)
+    val borderColor = colorScheme.outlineVariant.copy(alpha = if (isLight) 0.5f else 0.4f)
+    val ambientShadowAlpha = if (isLight) 0.08f else 0.18f
+    val keyShadowAlpha = if (isLight) 0.04f else 0.10f
+    var overflowOpen by remember { mutableStateOf(false) }
+
+    LaunchedEffect(isMixedReadSelection, busy) {
+        if (!isMixedReadSelection || busy) overflowOpen = false
+    }
+
+    val primaryIconRes = if (primaryMarkAsRead) R.drawable.ic_mark_email_read else R.drawable.ic_mark_email_unread
+    val primaryLabelRes = if (primaryMarkAsRead) R.string.mail_selection_mark_read else R.string.mail_selection_mark_unread
+    val primaryTag = if (primaryMarkAsRead) "mail-selection-mark-read" else "mail-selection-mark-unread"
+    val primaryLabel = stringResource(primaryLabelRes)
+    val deleteLabel = stringResource(R.string.mail_action_delete)
+
+    Box(
+        modifier = Modifier.padding(
+            start = GoogleBottomNavBarDefaults.OuterHorizontalPadding,
+            end = GoogleBottomNavBarDefaults.OuterHorizontalPadding,
+            top = GoogleBottomNavBarDefaults.OuterTopPadding,
+            bottom = bottomLift,
+        ),
+        contentAlignment = Alignment.Center,
+    ) {
+        Row(
+            modifier = Modifier
+                .testTag("mail-selection-action-bar")
+                .dropShadow(
+                    shape = containerShape,
+                    shadow = Shadow(
+                        radius = 30.dp,
+                        color = Color.Black,
+                        alpha = ambientShadowAlpha,
+                        offset = DpOffset(0.dp, 10.dp),
+                    ),
+                )
+                .dropShadow(
+                    shape = containerShape,
+                    shadow = Shadow(
+                        radius = 10.dp,
+                        color = Color.Black,
+                        alpha = keyShadowAlpha,
+                        offset = DpOffset(0.dp, 2.dp),
+                    ),
+                )
+                .background(
+                    color = colorScheme.surfaceContainer,
+                    shape = containerShape,
+                )
+                .border(
+                    width = GoogleBottomNavBarDefaults.ContainerBorderWidth,
+                    color = borderColor,
+                    shape = containerShape,
+                )
+                .clip(containerShape)
+                .pointerInput(Unit) {
+                    // Block taps inside the floating pill container from falling through to mail rows below.
+                }
+                .padding(
+                    horizontal = GoogleBottomNavBarDefaults.ContainerHorizontalPadding,
+                    vertical = GoogleBottomNavBarDefaults.ContainerVerticalPadding,
+                ),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Surface(
+                onClick = {
+                    haptic.performHapticFeedback(HapticFeedbackType.SegmentTick)
+                    if (primaryMarkAsRead) onMarkRead() else onMarkUnread()
+                },
+                enabled = !busy,
+                shape = CircleShape,
+                color = colorScheme.secondaryContainer,
+                contentColor = colorScheme.onSecondaryContainer,
+                modifier = Modifier
+                    .weight(1f, fill = false)
+                    .heightIn(min = 48.dp)
+                    .widthIn(min = 48.dp)
+                    .testTag(primaryTag)
+                    .semantics {
+                        role = Role.Button
+                        contentDescription = primaryLabel
+                    },
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (busy) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(18.dp),
+                            strokeWidth = 2.dp,
+                            color = colorScheme.onSecondaryContainer,
+                        )
+                    } else {
+                        Icon(
+                            painter = painterResource(primaryIconRes),
+                            contentDescription = null,
+                            modifier = Modifier.size(20.dp),
+                        )
+                    }
+                    Text(
+                        text = primaryLabel,
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+
+            if (isMixedReadSelection) {
+                Box {
+                    IconButton(
+                        onClick = {
+                            haptic.performHapticFeedback(HapticFeedbackType.SegmentTick)
+                            overflowOpen = true
+                        },
+                        enabled = !busy,
+                        shapes = IconButtonDefaults.shapes(),
+                        modifier = Modifier
+                            .size(48.dp)
+                            .testTag("mail-selection-more"),
+                    ) {
+                        Icon(
+                            painter = painterResource(R.drawable.ic_more_vert),
+                            contentDescription = stringResource(R.string.mail_selection_more),
+                        )
+                    }
+                    DropdownMenu(
+                        expanded = overflowOpen,
+                        onDismissRequest = { overflowOpen = false },
+                    ) {
+                        val secondaryLabelRes = if (primaryMarkAsRead) {
+                            R.string.mail_action_mark_all_unread
+                        } else {
+                            R.string.mail_action_mark_all_read
+                        }
+                        val secondaryIconRes = if (primaryMarkAsRead) {
+                            R.drawable.ic_mark_email_unread
+                        } else {
+                            R.drawable.ic_mark_email_read
+                        }
+                        val secondaryTag = if (primaryMarkAsRead) {
+                            "mail-selection-mark-unread"
+                        } else {
+                            "mail-selection-mark-read"
+                        }
+                        DropdownMenuItem(
+                            text = { Text(stringResource(secondaryLabelRes)) },
+                            leadingIcon = {
+                                Icon(
+                                    painter = painterResource(secondaryIconRes),
+                                    contentDescription = null,
+                                )
+                            },
+                            onClick = {
+                                overflowOpen = false
+                                if (primaryMarkAsRead) onMarkUnread() else onMarkRead()
+                            },
+                            modifier = Modifier.testTag(secondaryTag),
+                        )
+                    }
+                }
+            }
+
+            Surface(
+                onClick = {
+                    haptic.performHapticFeedback(HapticFeedbackType.SegmentTick)
+                    onRequestDelete()
+                },
+                enabled = !busy,
+                shape = CircleShape,
+                color = colorScheme.errorContainer,
+                contentColor = colorScheme.onErrorContainer,
+                modifier = Modifier
+                    .heightIn(min = 48.dp)
+                    .widthIn(min = 48.dp)
+                    .testTag("mail-selection-delete")
+                    .semantics {
+                        role = Role.Button
+                        contentDescription = deleteLabel
+                    },
+            ) {
+                Row(
+                    modifier = Modifier.padding(
+                        horizontal = if (showDeleteLabel) 14.dp else 12.dp,
+                        vertical = 10.dp,
+                    ),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(
+                        painter = painterResource(R.drawable.ic_delete),
+                        contentDescription = null,
+                        modifier = Modifier.size(20.dp),
+                    )
+                    if (showDeleteLabel) {
+                        Text(
+                            text = deleteLabel,
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            softWrap = false,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun MailDeleteConfirmDialog(
+    selectedCount: Int,
+    onConfirm: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        modifier = Modifier.testTag("mail-delete-confirm-dialog"),
+        title = {
+            Text(stringResource(R.string.mail_delete_confirm_title, selectedCount))
+        },
+        text = {
+            Text(stringResource(R.string.mail_delete_confirm_body))
+        },
+        confirmButton = {
+            TextButton(
+                onClick = onConfirm,
+                shapes = ButtonDefaults.shapes(),
+                colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error),
+                modifier = Modifier.testTag("mail-delete-confirm-button"),
+            ) {
+                Text(stringResource(R.string.mail_delete_confirm_action))
+            }
+        },
+        dismissButton = {
+            TextButton(
+                onClick = onDismiss,
+                shapes = ButtonDefaults.shapes(),
+            ) {
+                Text(stringResource(R.string.action_cancel))
+            }
+        },
+    )
+}
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
 @Composable
@@ -1202,7 +1726,11 @@ private fun QuickSearchContent(
     readStatus: (moe.flinty.oamail.core.MailKey, MailSummary) -> Flow<ReadStatus>,
     listState: LazyListState,
     bottomPadding: Dp,
+    selectionMode: Boolean,
+    selectedIds: Set<String>,
     onOpen: (MailSummary) -> Unit,
+    onToggleSelection: (String) -> Unit,
+    onEnterSelection: (String) -> Unit,
     onSwitchScope: (SearchScope) -> Unit,
     onRetry: () -> Unit,
 ) {
@@ -1271,6 +1799,10 @@ private fun QuickSearchContent(
                 markReadEnabled = false,
                 position = mailCardPosition(index, quickSearch.results.size),
                 horizontalInset = MailListHorizontalInset,
+                selectionMode = selectionMode,
+                selected = mail.key.id in selectedIds,
+                onToggleSelect = { onToggleSelection(mail.key.id) },
+                onLongPressSelect = { onEnterSelection(mail.key.id) },
                 modifier = Modifier.animateItem(
                     fadeInSpec = motionScheme.defaultEffectsSpec(),
                     placementSpec = motionScheme.defaultSpatialSpec(),

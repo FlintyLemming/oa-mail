@@ -19,6 +19,7 @@ import moe.flinty.oamail.connection.StaleVerificationException
 import moe.flinty.oamail.core.AppFailure
 import moe.flinty.oamail.core.AppFailureException
 import moe.flinty.oamail.core.LimitCause
+import moe.flinty.oamail.mail.MailDeleteFailureReason
 
 /** Maps the redacted error classification to user-facing text. Never includes server bodies or URLs. */
 @StringRes
@@ -38,6 +39,18 @@ fun failureMessage(failure: AppFailure?): Int = when (failure) {
     AppFailure.Storage -> R.string.error_storage
     AppFailure.KeyUnavailable -> R.string.error_key_unavailable
     null -> R.string.error_unknown
+}
+
+/** Maps a redacted server delete failure classification to user-facing copy. */
+@StringRes
+fun mailDeleteFailureMessage(reason: MailDeleteFailureReason): Int = when (reason) {
+    MailDeleteFailureReason.DELETION_DISABLED_OR_BLOCKED -> R.string.mail_delete_error_disabled
+    MailDeleteFailureReason.PERMISSION_DENIED_OR_LEGAL_HOLD -> R.string.mail_delete_error_forbidden
+    MailDeleteFailureReason.AUTH_FAILED -> R.string.mail_delete_error_auth
+    MailDeleteFailureReason.RATE_LIMITED -> R.string.error_rate_limited
+    MailDeleteFailureReason.NETWORK -> R.string.mail_delete_error_network
+    MailDeleteFailureReason.SERVER_ERROR -> R.string.mail_delete_error_server
+    MailDeleteFailureReason.OTHER -> R.string.mail_delete_error_other
 }
 
 @StringRes

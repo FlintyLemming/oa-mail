@@ -517,6 +517,138 @@ class ApiContractTest {
         assertTrue("Every opened response body must be closed", closedBodies.all { it.get() })
     }
 
+    @Test
+    fun deleteEmailSendsDeleteWithApiKeyPreservesSubpathAndClassifiesResponses() = runBlocking {
+        val (api, stamp, mockServer) = startApiServer()
+
+        // 204 No Content with reserved characters in opaque email ID.
+        mockServer.enqueue(MockResponse().setResponseCode(204))
+        assertEquals(DeleteEmailOutcome.Deleted, api.deleteEmail(stamp, "mail/a ?%雪"))
+        val req = mockServer.takeRequest(5, TimeUnit.SECONDS)!!
+        assertEquals("DELETE", req.method)
+        assertEquals("/proxy/oa/api/v1/archived-emails/mail%2Fa%20%3F%25%E9%9B%AA", req.path)
+        assertEquals(TOKEN, req.getHeader("X-API-Key"))
+        assertNull(req.getHeader("Authorization"))
+        assertNull(req.getHeader("Cookie"))
+
+        // 200 OK JSON -> Deleted; 202 Accepted -> Deleted; 200 HTML gateway -> SERVER_ERROR.
+        mockServer.enqueue(jsonResponse("""{"deleted":true}""", 200))
+        assertEquals(DeleteEmailOutcome.Deleted, api.deleteEmail(stamp, "m-200"))
+
+        mockServer.enqueue(MockResponse().setResponseCode(202))
+        assertEquals(DeleteEmailOutcome.Deleted, api.deleteEmail(stamp, "m-202"))
+
+        mockServer.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setHeader("Content-Type", "text/html")
+                .setBody("<html>captive portal</html>"),
+        )
+        assertEquals(
+            DeleteEmailOutcome.Failed(MailDeleteFailureReason.SERVER_ERROR),
+            api.deleteEmail(stamp, "m-200-html"),
+        )
+
+        // 404 JSON or empty -> AlreadyDeleted; 404 plain text / HTML proxy -> SERVER_ERROR.
+        mockServer.enqueue(jsonResponse("""{"message":"Not found"}""", 404))
+        assertEquals(DeleteEmailOutcome.AlreadyDeleted, api.deleteEmail(stamp, "m-404-json"))
+
+        mockServer.enqueue(MockResponse().setResponseCode(404))
+        assertEquals(DeleteEmailOutcome.AlreadyDeleted, api.deleteEmail(stamp, "m-404-empty"))
+
+        mockServer.enqueue(
+            MockResponse()
+                .setResponseCode(404)
+                .setHeader("Content-Type", "text/plain")
+                .setBody("404 page not found"),
+        )
+        assertEquals(
+            DeleteEmailOutcome.Failed(MailDeleteFailureReason.SERVER_ERROR),
+            api.deleteEmail(stamp, "m-404-proxy"),
+        )
+
+        // 400 deletion disabled (global) vs per-item retention protection.
+        mockServer.enqueue(jsonResponse("""{"message":"Deletion is disabled"}""", 400))
+        assertEquals(
+            DeleteEmailOutcome.Failed(
+                reason = MailDeleteFailureReason.DELETION_DISABLED_OR_BLOCKED,
+                isLikelyPerItem = false,
+            ),
+            api.deleteEmail(stamp, "m-400-disabled"),
+        )
+
+        mockServer.enqueue(jsonResponse("""{"message":"Blocked by retention policy"}""", 400))
+        assertEquals(
+            DeleteEmailOutcome.Failed(
+                reason = MailDeleteFailureReason.DELETION_DISABLED_OR_BLOCKED,
+                isLikelyPerItem = true,
+            ),
+            api.deleteEmail(stamp, "m-400-retention"),
+        )
+
+        // 403 permission denied (global) vs Legal Hold (per-item) vs HTML gateway.
+        mockServer.enqueue(jsonResponse("""{"message":"Forbidden"}""", 403))
+        assertEquals(
+            DeleteEmailOutcome.Failed(
+                reason = MailDeleteFailureReason.PERMISSION_DENIED_OR_LEGAL_HOLD,
+                isLikelyPerItem = false,
+            ),
+            api.deleteEmail(stamp, "m-403-perm"),
+        )
+
+        mockServer.enqueue(jsonResponse("""{"message":"Email is under legal hold"}""", 403))
+        assertEquals(
+            DeleteEmailOutcome.Failed(
+                reason = MailDeleteFailureReason.PERMISSION_DENIED_OR_LEGAL_HOLD,
+                isLikelyPerItem = true,
+            ),
+            api.deleteEmail(stamp, "m-403-hold"),
+        )
+
+        mockServer.enqueue(
+            MockResponse()
+                .setResponseCode(403)
+                .setHeader("Content-Type", "text/html")
+                .setBody("<html>waf</html>"),
+        )
+        assertEquals(
+            DeleteEmailOutcome.Failed(MailDeleteFailureReason.SERVER_ERROR),
+            api.deleteEmail(stamp, "m-403-html"),
+        )
+
+        // 401, 429, 503, 302.
+        mockServer.enqueue(jsonResponse("""{"message":"Unauthorized"}""", 401))
+        assertEquals(
+            DeleteEmailOutcome.Failed(MailDeleteFailureReason.AUTH_FAILED),
+            api.deleteEmail(stamp, "m-401"),
+        )
+
+        mockServer.enqueue(jsonResponse("""{"message":"Too many requests"}""", 429))
+        assertEquals(
+            DeleteEmailOutcome.Failed(MailDeleteFailureReason.RATE_LIMITED),
+            api.deleteEmail(stamp, "m-429"),
+        )
+
+        mockServer.enqueue(jsonResponse("""{"message":"Unavailable"}""", 503))
+        assertEquals(
+            DeleteEmailOutcome.Failed(MailDeleteFailureReason.SERVER_ERROR),
+            api.deleteEmail(stamp, "m-503"),
+        )
+
+        mockServer.enqueue(MockResponse().setResponseCode(302).setHeader("Location", "https://evil.example/"))
+        assertEquals(
+            DeleteEmailOutcome.Failed(MailDeleteFailureReason.OTHER),
+            api.deleteEmail(stamp, "m-302"),
+        )
+
+        // Reject invalid path segments before hitting network.
+        for (badId in listOf("", "   ", ".", "..")) {
+            assertThrows(IllegalArgumentException::class.java) {
+                runBlocking { api.deleteEmail(stamp, badId) }
+            }
+        }
+    }
+
     private fun startApiServer(): Triple<DefaultOpenArchiverApi, SessionStamp, MockWebServer> {
         val mockServer = MockWebServer().apply {
             val certs = HandshakeCertificates.Builder()

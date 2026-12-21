@@ -435,4 +435,125 @@ class ReadStateStoreTest {
             }
         }
     }
+
+    @Test
+    fun setReadBatchAndUndoBatchPreserveVersionsHandlePartialUndoAndChunkLargeSets() {
+        runBlocking {
+            val db = factory.openUserState(identity)
+            try {
+                val store = DefaultReadStateStore(identity, baseline, db)
+                val historicalFacts = ReadFacts(baseline.minusSeconds(300), baseline.minusSeconds(200))
+                val unknownFacts = ReadFacts(null, null)
+
+                val kUnread = MailKey(identity, "batch-unread")
+                val kHistorical = MailKey(identity, "batch-historical")
+                val kUnknown = MailKey(identity, "batch-unknown")
+                val kExplicitUnread = MailKey(identity, "batch-explicit-unread")
+
+                // Pre-create an explicit UNREAD override on a historical mail (v1).
+                store.toggleSwipe(kExplicitUnread, historicalFacts)!!
+                assertEquals(mapOf("batch-explicit-unread" to false), store.observeOverrides().first())
+                assertEquals(ReadStatus.UNREAD, store.resolveStatus(historicalFacts, overrideRead = false))
+                assertEquals(ReadStatus.READ, store.resolveStatus(historicalFacts, overrideRead = null))
+
+                // Mark all 4 as READ in one batch (with a duplicate key).
+                // kHistorical is already READ -> skipped; other 3 updated with one shared appliedVersion (v2).
+                val readBatchToken = store.setReadBatch(
+                    items = listOf(
+                        kUnread to unreadFacts,
+                        kHistorical to historicalFacts,
+                        kUnknown to unknownFacts,
+                        kExplicitUnread to historicalFacts,
+                        kUnread to unreadFacts,
+                    ),
+                    read = true,
+                )
+                assertNotNull(readBatchToken)
+                assertEquals(3, readBatchToken!!.count)
+                assertEquals(ReadStatus.READ, readBatchToken.targetStatus)
+                assertEquals(2L, db.operationCounterDao().getCurrent())
+                assertTrue(readBatchToken.entries.all { it.appliedVersion == 2L })
+                assertNull(db.readRecordDao().findByMailId(kHistorical.id))
+                assertEquals(
+                    mapOf(
+                        "batch-unread" to true,
+                        "batch-unknown" to true,
+                        "batch-explicit-unread" to true,
+                    ),
+                    store.observeOverrides().first(),
+                )
+
+                // Re-running mark-as-read on already-READ items is a no-op and does not bump counter.
+                assertNull(
+                    store.setReadBatch(
+                        items = listOf(kUnread to unreadFacts, kHistorical to historicalFacts, kUnknown to unknownFacts),
+                        read = true,
+                    ),
+                )
+                assertEquals(2L, db.operationCounterDao().getCurrent())
+
+                // Opening kUnknown advances its version to 3, so batch undo must skip kUnknown and restore the other 2.
+                store.markOpened(kUnknown)
+                assertEquals(3L, db.operationCounterDao().getCurrent())
+
+                val restored = store.undoBatch(readBatchToken)
+                assertEquals(2, restored)
+                assertEquals(ReadStatus.UNREAD, store.observe(kUnread, unreadFacts).first())
+                assertNull(db.readRecordDao().findByMailId(kUnread.id))
+                assertEquals(ReadStatus.UNREAD, store.observe(kExplicitUnread, historicalFacts).first())
+                assertEquals(1L, db.readRecordDao().findByMailId(kExplicitUnread.id)?.version)
+                assertEquals(ReadStatus.READ, store.observe(kUnknown, unknownFacts).first())
+                assertEquals(3L, db.readRecordDao().findByMailId(kUnknown.id)?.version)
+
+                // Second undo of the same token restores 0 entries.
+                assertEquals(0, store.undoBatch(readBatchToken))
+
+                // Batch mark as UNREAD overrides historical & read mails cleanly.
+                val unreadToken = store.setReadBatch(
+                    items = listOf(kHistorical to historicalFacts, kUnknown to unknownFacts),
+                    read = false,
+                )!!
+                assertEquals(2, unreadToken.count)
+                assertEquals(ReadStatus.UNREAD, unreadToken.targetStatus)
+                assertEquals(ReadStatus.UNREAD, store.observe(kHistorical, historicalFacts).first())
+                assertEquals(ReadStatus.UNREAD, store.observe(kUnknown, unknownFacts).first())
+                assertEquals(2, store.undoBatch(unreadToken))
+                assertEquals(ReadStatus.READ, store.observe(kHistorical, historicalFacts).first())
+                assertEquals(ReadStatus.READ, store.observe(kUnknown, unknownFacts).first())
+
+                // Large batch (> 500 SQLite chunk boundary) + deleteByMailIds cleanup.
+                val largeItems = (1..520).map { index ->
+                    MailKey(identity, "bulk-$index") to unreadFacts
+                }
+                val largeToken = store.setReadBatch(largeItems, read = true)
+                assertNotNull(largeToken)
+                assertEquals(520, largeToken!!.count)
+                assertTrue(store.observeOverrides().first().size >= 520)
+
+                store.deleteByMailIds(largeItems.map { it.first.id })
+                assertNull(db.readRecordDao().findByMailId("bulk-1"))
+                assertNull(db.readRecordDao().findByMailId("bulk-520"))
+                // Deleted rows must not be resurrected by stale batch undo.
+                assertEquals(0, store.undoBatch(largeToken))
+
+                // Cross-identity validation fails fast.
+                val foreignKey = MailKey(otherUser, "foreign-1")
+                assertThrows(IllegalArgumentException::class.java) {
+                    runBlocking { store.setReadBatch(listOf(foreignKey to unreadFacts), read = true) }
+                }
+                assertThrows(IllegalArgumentException::class.java) {
+                    runBlocking {
+                        store.undoBatch(
+                            BatchUndoReadToken(
+                                entries = listOf(UndoReadToken(foreignKey, 1L, null, ReadStatus.READ)),
+                                targetStatus = ReadStatus.READ,
+                            ),
+                        )
+                    }
+                }
+            } finally {
+                db.close()
+            }
+        }
+    }
 }

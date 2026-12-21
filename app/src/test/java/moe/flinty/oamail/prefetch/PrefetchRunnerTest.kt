@@ -70,6 +70,7 @@ import moe.flinty.oamail.reader.HtmlSanitizer
 import moe.flinty.oamail.reader.MailHeaders
 import moe.flinty.oamail.reader.ReadyBodySnapshot
 import moe.flinty.oamail.state.Appearance
+import moe.flinty.oamail.state.BatchUndoReadToken
 import moe.flinty.oamail.state.PrefetchPolicy
 import moe.flinty.oamail.state.ReadFacts
 import moe.flinty.oamail.state.ReadStateStore
@@ -1359,6 +1360,33 @@ class PrefetchRunnerTest {
             touches.incrementAndGet()
             fail("Prefetch must NEVER call ReadStateStore.observe")
             return MutableStateFlow(ReadStatus.UNKNOWN)
+        }
+        override suspend fun setReadBatch(
+            items: List<Pair<MailKey, ReadFacts>>,
+            read: Boolean,
+        ): BatchUndoReadToken? {
+            touches.incrementAndGet()
+            fail("Prefetch must NEVER call ReadStateStore.setReadBatch")
+            return null
+        }
+        override suspend fun undoBatch(token: BatchUndoReadToken): Int {
+            touches.incrementAndGet()
+            fail("Prefetch must NEVER call ReadStateStore.undoBatch")
+            return 0
+        }
+        override fun observeOverrides(): Flow<Map<String, Boolean>> {
+            touches.incrementAndGet()
+            fail("Prefetch must NEVER call ReadStateStore.observeOverrides")
+            return MutableStateFlow(emptyMap())
+        }
+        override fun resolveStatus(facts: ReadFacts, overrideRead: Boolean?): ReadStatus {
+            touches.incrementAndGet()
+            fail("Prefetch must NEVER call ReadStateStore.resolveStatus")
+            return ReadStatus.UNKNOWN
+        }
+        override suspend fun deleteByMailIds(mailIds: Collection<String>) {
+            touches.incrementAndGet()
+            fail("Prefetch must NEVER call ReadStateStore.deleteByMailIds")
         }
     }
 

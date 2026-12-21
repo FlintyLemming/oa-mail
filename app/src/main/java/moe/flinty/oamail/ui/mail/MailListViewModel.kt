@@ -20,8 +20,10 @@ import moe.flinty.oamail.R
 import moe.flinty.oamail.core.AppFailure
 import moe.flinty.oamail.core.AppFailureException
 import moe.flinty.oamail.core.MailKey
+import moe.flinty.oamail.core.ReadStatus
 import moe.flinty.oamail.core.SessionStamp
 import moe.flinty.oamail.mail.ListQuery
+import moe.flinty.oamail.mail.MailDeleteFailureReason
 import moe.flinty.oamail.mail.MailRepository
 import moe.flinty.oamail.mail.MailSummary
 import moe.flinty.oamail.mail.MailWindow
@@ -34,6 +36,7 @@ import moe.flinty.oamail.mail.SearchSort
 import moe.flinty.oamail.prefetch.NetworkEligibilityProvider
 import moe.flinty.oamail.prefetch.PrefetchScheduler
 import moe.flinty.oamail.prefetch.TriggerReason
+import moe.flinty.oamail.state.BatchUndoReadToken
 import moe.flinty.oamail.state.ReadFacts
 import moe.flinty.oamail.state.ReadStateStore
 import moe.flinty.oamail.state.UndoReadToken
@@ -89,12 +92,36 @@ data class MailListUiState(
     val loadMoreError: UiError? = null,
     val quickSearch: QuickSearchState = QuickSearchState(),
     val topPrepend: MailListTopPrepend? = null,
-)
+    val selectedIds: Set<String> = emptySet(),
+    val selectionBusy: Boolean = false,
+    val hasUnreadOrUnknownSelected: Boolean = false,
+    val hasReadSelected: Boolean = false,
+) {
+    val isSelectionMode: Boolean get() = selectedIds.isNotEmpty()
+    val activeListItems: List<MailSummary> get() = if (quickSearch.active) quickSearch.results else items
+    val allLoadedSelected: Boolean
+        get() {
+            val loaded = activeListItems
+            return loaded.isNotEmpty() && selectedIds.size >= loaded.size && loaded.all { it.key.id in selectedIds }
+        }
+    val primaryBatchMarkAsRead: Boolean get() = hasUnreadOrUnknownSelected
+    val isMixedReadSelection: Boolean get() = hasUnreadOrUnknownSelected && hasReadSelected
+}
 
 sealed interface MailListEvent {
     data class MarkedRead(val token: UndoReadToken) : MailListEvent
+    data class BatchMarkedRead(val token: BatchUndoReadToken) : MailListEvent
     data object UndoExpired : MailListEvent
+    data object BatchUndoExpired : MailListEvent
+    data class BatchUndoPartial(val restoredCount: Int) : MailListEvent
     data object UndoApplied : MailListEvent
+    data class BatchDeleted(val deletedCount: Int) : MailListEvent
+    data class BatchDeletePartial(
+        val deletedCount: Int,
+        val failedCount: Int,
+        val reason: MailDeleteFailureReason,
+    ) : MailListEvent
+    data class BatchDeleteFailed(val reason: MailDeleteFailureReason) : MailListEvent
     data class Failed(val error: UiError) : MailListEvent
 }
 
@@ -182,8 +209,10 @@ class MailListViewModel(
     private var previewsWanted: Boolean = false
     private var browseQueryDirty: Boolean = false
     private var quickSearchLastQuery: SearchQuery? = null
+    private var latestReadOverrides: Map<String, Boolean> = emptyMap()
 
     init {
+        observeReadOverrides()
         observeSharedOnlineDenied()
         observeNetworkRecovery()
         observeSessionRotation()
@@ -207,7 +236,14 @@ class MailListViewModel(
         val current = stateFlow.value
         if (current.quickSearch.active) {
             if (query == current.query) return
-            stateFlow.update { it.copy(query = query) }
+            stateFlow.update {
+                it.copy(
+                    query = query,
+                    selectedIds = emptySet(),
+                    hasUnreadOrUnknownSelected = false,
+                    hasReadSelected = false,
+                )
+            }
             browseQueryDirty = true
             val keywords = current.quickSearch.submittedKeywords.ifBlank { current.quickSearch.inputText.trim() }
             if (keywords.isNotEmpty()) {
@@ -240,6 +276,9 @@ class MailListViewModel(
                 offline = false,
                 syncStatus = MailSyncStatus.Syncing(SyncTriggerSource.AUTO, lastKnownSyncedAtMillis),
                 topPrepend = null,
+                selectedIds = emptySet(),
+                hasUnreadOrUnknownSelected = false,
+                hasReadSelected = false,
             )
         }
         startQueryLoad(query, readPersistedSyncTime = false)
@@ -414,6 +453,9 @@ class MailListViewModel(
         stateFlow.update { current ->
             current.copy(
                 quickSearch = QuickSearchState(onlineDenied = sharedOnlineDenied.value),
+                selectedIds = emptySet(),
+                hasUnreadOrUnknownSelected = false,
+                hasReadSelected = false,
             )
         }
         if (shouldReloadBrowse) {
@@ -464,6 +506,197 @@ class MailListViewModel(
         }
     }
 
+    fun enterSelection(mailId: String) {
+        val current = stateFlow.value
+        if (current.selectionBusy) return
+        if (current.activeListItems.none { it.key.id == mailId }) return
+        stateFlow.update { state ->
+            state.copy(selectedIds = state.selectedIds + mailId).withSelectionSummary()
+        }
+    }
+
+    fun toggleSelection(mailId: String) {
+        if (stateFlow.value.selectionBusy) return
+        stateFlow.update { state ->
+            val next = if (mailId in state.selectedIds) {
+                state.selectedIds - mailId
+            } else if (state.activeListItems.any { it.key.id == mailId }) {
+                state.selectedIds + mailId
+            } else {
+                state.selectedIds
+            }
+            state.copy(selectedIds = next).withSelectionSummary()
+        }
+    }
+
+    fun toggleSelectAll() {
+        if (stateFlow.value.selectionBusy) return
+        stateFlow.update { state ->
+            val loaded = state.activeListItems
+            if (loaded.isEmpty()) return@update state
+            val next = if (state.allLoadedSelected) {
+                emptySet()
+            } else {
+                loaded.mapTo(LinkedHashSet(loaded.size * 2)) { it.key.id }
+            }
+            state.copy(selectedIds = next).withSelectionSummary()
+        }
+    }
+
+    fun clearSelection() {
+        if (stateFlow.value.selectionBusy) return
+        stateFlow.update { state ->
+            if (state.selectedIds.isEmpty()) {
+                state
+            } else {
+                state.copy(
+                    selectedIds = emptySet(),
+                    hasUnreadOrUnknownSelected = false,
+                    hasReadSelected = false,
+                )
+            }
+        }
+    }
+
+    fun batchMarkRead(read: Boolean) {
+        val snapshot = stateFlow.value
+        if (snapshot.selectionBusy || snapshot.selectedIds.isEmpty()) return
+        val targets = snapshot.activeListItems
+            .filter { it.key.id in snapshot.selectedIds }
+            .map { it.key to ReadFacts(it.sentAt, it.archivedAt) }
+        if (targets.isEmpty()) {
+            clearSelection()
+            return
+        }
+        stateFlow.update { it.copy(selectionBusy = true) }
+        viewModelScope.launch {
+            try {
+                val token = readStateStore.setReadBatch(targets, read = read)
+                stateFlow.update {
+                    it.copy(
+                        selectedIds = emptySet(),
+                        selectionBusy = false,
+                        hasUnreadOrUnknownSelected = false,
+                        hasReadSelected = false,
+                    )
+                }
+                if (token != null && token.count > 0) {
+                    eventChannel.send(MailListEvent.BatchMarkedRead(token))
+                }
+            } catch (cancelled: CancellationException) {
+                stateFlow.update { it.copy(selectionBusy = false) }
+                throw cancelled
+            } catch (failure: Exception) {
+                stateFlow.update { it.copy(selectionBusy = false) }
+                eventChannel.send(MailListEvent.Failed(failure.toUiError()))
+            }
+        }
+    }
+
+    fun undoBatch(token: BatchUndoReadToken) {
+        viewModelScope.launch {
+            try {
+                val restored = readStateStore.undoBatch(token)
+                val event = when {
+                    restored <= 0 -> MailListEvent.BatchUndoExpired
+                    restored < token.count -> MailListEvent.BatchUndoPartial(restored)
+                    else -> MailListEvent.UndoApplied
+                }
+                eventChannel.send(event)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                eventChannel.send(MailListEvent.Failed(failure.toUiError()))
+            }
+        }
+    }
+
+    fun batchDeleteSelected() {
+        val snapshot = stateFlow.value
+        if (snapshot.selectionBusy || snapshot.selectedIds.isEmpty()) return
+        val targetIds = snapshot.activeListItems
+            .map { it.key.id }
+            .filter { it in snapshot.selectedIds }
+        if (targetIds.isEmpty()) {
+            clearSelection()
+            return
+        }
+        stateFlow.update { it.copy(selectionBusy = true) }
+        viewModelScope.launch {
+            try {
+                val result = mailRepository.deleteMails(targetIds)
+                val deletedIds = result.deletedIds
+                if (usingCachedPaging && deletedIds.isNotEmpty()) {
+                    val removedFromBrowse = stateFlow.value.items.count { it.key.id in deletedIds }
+                    cachedOffset = (cachedOffset - removedFromBrowse).coerceAtLeast(0)
+                }
+                stateFlow.update { current ->
+                    val nextItems = if (deletedIds.isEmpty()) {
+                        current.items
+                    } else {
+                        current.items.filterNot { it.key.id in deletedIds }
+                    }
+                    val nextQuickResults = if (deletedIds.isEmpty() || !current.quickSearch.active) {
+                        current.quickSearch.results
+                    } else {
+                        current.quickSearch.results.filterNot { it.key.id in deletedIds }
+                    }
+                    val removedFromQuick = current.quickSearch.results.size - nextQuickResults.size
+                    val nextQuick = if (removedFromQuick > 0) {
+                        current.quickSearch.copy(
+                            results = nextQuickResults,
+                            estimatedTotal = (current.quickSearch.estimatedTotal - removedFromQuick).coerceAtLeast(0L),
+                        )
+                    } else {
+                        current.quickSearch
+                    }
+                    val nextSelected = if (result.allSucceeded) {
+                        emptySet()
+                    } else {
+                        val remaining = current.selectedIds - deletedIds
+                        val activeIds = (if (nextQuick.active) nextQuick.results else nextItems)
+                            .mapTo(HashSet()) { it.key.id }
+                        remaining.filterTo(LinkedHashSet()) { it in activeIds }
+                    }
+                    current.copy(
+                        items = nextItems,
+                        previews = if (deletedIds.isEmpty()) current.previews else current.previews - deletedIds,
+                        quickSearch = nextQuick,
+                        selectedIds = nextSelected,
+                        selectionBusy = false,
+                    ).withSelectionSummary()
+                }
+                when {
+                    result.allSucceeded && deletedIds.isNotEmpty() -> {
+                        eventChannel.send(MailListEvent.BatchDeleted(deletedIds.size))
+                    }
+                    deletedIds.isNotEmpty() && result.failedById.isNotEmpty() -> {
+                        eventChannel.send(
+                            MailListEvent.BatchDeletePartial(
+                                deletedCount = deletedIds.size,
+                                failedCount = result.failedById.size,
+                                reason = result.primaryFailureReason ?: MailDeleteFailureReason.OTHER,
+                            ),
+                        )
+                    }
+                    result.failedById.isNotEmpty() -> {
+                        eventChannel.send(
+                            MailListEvent.BatchDeleteFailed(
+                                reason = result.primaryFailureReason ?: MailDeleteFailureReason.OTHER,
+                            ),
+                        )
+                    }
+                }
+            } catch (cancelled: CancellationException) {
+                stateFlow.update { it.copy(selectionBusy = false) }
+                throw cancelled
+            } catch (failure: Exception) {
+                stateFlow.update { it.copy(selectionBusy = false) }
+                eventChannel.send(MailListEvent.Failed(failure.toUiError()))
+            }
+        }
+    }
+
     fun setPreviewsWanted(wanted: Boolean) {
         if (previewsWanted == wanted) return
         previewsWanted = wanted
@@ -484,6 +717,54 @@ class MailListViewModel(
 
     fun observeReadStatus(key: MailKey, mail: MailSummary) =
         readStateStore.observe(key, ReadFacts(mail.sentAt, mail.archivedAt))
+
+    private fun observeReadOverrides() {
+        viewModelScope.launch {
+            readStateStore.observeOverrides().collect { overrides ->
+                latestReadOverrides = overrides
+                stateFlow.update { current ->
+                    if (current.selectedIds.isEmpty()) current else current.withSelectionSummary()
+                }
+            }
+        }
+    }
+
+    private fun MailListUiState.withSelectionSummary(): MailListUiState {
+        if (selectedIds.isEmpty()) {
+            return if (hasUnreadOrUnknownSelected || hasReadSelected) {
+                copy(hasUnreadOrUnknownSelected = false, hasReadSelected = false)
+            } else {
+                this
+            }
+        }
+        val activeById = activeListItems.associateBy { it.key.id }
+        var unreadOrUnknown = false
+        var read = false
+        for (id in selectedIds) {
+            val mail = activeById[id] ?: continue
+            val status = readStateStore.resolveStatus(
+                facts = ReadFacts(mail.sentAt, mail.archivedAt),
+                overrideRead = latestReadOverrides[id],
+            )
+            if (status == ReadStatus.READ) {
+                read = true
+            } else {
+                unreadOrUnknown = true
+            }
+            if (read && unreadOrUnknown) break
+        }
+        return if (hasUnreadOrUnknownSelected == unreadOrUnknown && hasReadSelected == read) {
+            this
+        } else {
+            copy(hasUnreadOrUnknownSelected = unreadOrUnknown, hasReadSelected = read)
+        }
+    }
+
+    private fun pruneSelectedIdsForBrowse(current: MailListUiState, updatedItems: List<MailSummary>): Set<String> {
+        if (current.quickSearch.active || current.selectedIds.isEmpty()) return current.selectedIds
+        val present = updatedItems.mapTo(HashSet(updatedItems.size * 2)) { it.key.id }
+        return current.selectedIds.filterTo(LinkedHashSet()) { it in present }
+    }
 
     private fun observeSharedOnlineDenied() {
         viewModelScope.launch {
@@ -692,6 +973,7 @@ class MailListViewModel(
                 }
                 stateFlow.update { current ->
                     val nextTopPrepend = computeTopPrepend(current, window.items, source)
+                    val nextSelected = pruneSelectedIdsForBrowse(current, window.items)
                     current.copy(
                         items = window.items,
                         partialSources = window.failedSources,
@@ -705,7 +987,8 @@ class MailListViewModel(
                         offline = false,
                         syncStatus = nextStatus,
                         topPrepend = nextTopPrepend,
-                    )
+                        selectedIds = nextSelected,
+                    ).withSelectionSummary()
                 }
             } finally {
                 activeSyncUpdates--
@@ -793,6 +1076,7 @@ class MailListViewModel(
                     }
                     stateFlow.update { current ->
                         val nextTopPrepend = computeTopPrepend(current, window.items, source)
+                        val nextSelected = pruneSelectedIdsForBrowse(current, window.items)
                         current.copy(
                             items = window.items,
                             partialSources = window.failedSources,
@@ -802,7 +1086,8 @@ class MailListViewModel(
                             offline = false,
                             syncStatus = nextStatus,
                             topPrepend = nextTopPrepend,
-                        )
+                            selectedIds = nextSelected,
+                        ).withSelectionSummary()
                     }
                 } finally {
                     activeSyncUpdates--
@@ -876,6 +1161,9 @@ class MailListViewModel(
                         endReached = true,
                         error = null,
                     ),
+                    selectedIds = emptySet(),
+                    hasUnreadOrUnknownSelected = false,
+                    hasReadSelected = false,
                 )
             }
         } else {
@@ -997,6 +1285,9 @@ class MailListViewModel(
                         error = null,
                         onlineDenied = current.quickSearch.onlineDenied || reason == QuickSearchFallbackReason.ONLINE_DENIED,
                     ),
+                    selectedIds = emptySet(),
+                    hasUnreadOrUnknownSelected = false,
+                    hasReadSelected = false,
                 )
             }
             if (previewsWanted && localResult.page.items.isNotEmpty()) {
@@ -1095,6 +1386,7 @@ class MailListViewModel(
                 return@update current
             }
             val nextTopPrepend = computeTopPrepend(current, window.items, SyncTriggerSource.AUTO)
+            val nextSelected = pruneSelectedIdsForBrowse(current, window.items)
             current.copy(
                 items = window.items,
                 partialSources = window.failedSources,
@@ -1102,7 +1394,8 @@ class MailListViewModel(
                 endReached = window.endReached,
                 syncStatus = nextStatus,
                 topPrepend = nextTopPrepend,
-            )
+                selectedIds = nextSelected,
+            ).withSelectionSummary()
         }
         if (previewsWanted) updatePreviews(window.items)
     }

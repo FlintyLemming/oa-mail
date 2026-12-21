@@ -46,6 +46,7 @@ import moe.flinty.oamail.core.IdentityKey
 import moe.flinty.oamail.core.MailKey
 import moe.flinty.oamail.core.ReadStatus
 import moe.flinty.oamail.core.SessionStamp
+import moe.flinty.oamail.mail.BatchDeleteResult
 import moe.flinty.oamail.mail.FetchedMime
 import moe.flinty.oamail.mail.ListQuery
 import moe.flinty.oamail.mail.MailRepository
@@ -75,6 +76,7 @@ import moe.flinty.oamail.reader.Mailbox
 import moe.flinty.oamail.reader.ReadingCacheBackend
 import moe.flinty.oamail.reader.ReadingSession
 import moe.flinty.oamail.state.Appearance
+import moe.flinty.oamail.state.BatchUndoReadToken
 import moe.flinty.oamail.state.ImagePermissionStore
 import moe.flinty.oamail.state.PrefetchPolicy
 import moe.flinty.oamail.state.ReadFacts
@@ -136,6 +138,7 @@ internal class DebugMockDependencies(
         DebugMockLocale.ZH -> chineseMockMails()
         DebugMockLocale.EN -> englishMockMails()
     }
+    private val deletedMockIds = MutableStateFlow<Set<String>>(emptySet())
 
     private fun chineseMockMails(): List<MockMailFixture> = listOf(
         MockMailFixture(
@@ -1350,12 +1353,16 @@ internal class DebugMockDependencies(
         private val flows = mutableMapOf<ListQuery, MutableStateFlow<MailWindow>>()
         private var activeQuery = ListQuery()
 
-        private fun filter(query: ListQuery): List<MailSummary> = mockMails
-            .map { it.summary }
-            .filter { mail ->
-                (query.sourceIds.isEmpty() || mail.sourceId in query.sourceIds) &&
-                    (query.mailbox.isNullOrBlank() || mail.recipients.any { it.contains(query.mailbox, ignoreCase = true) })
-            }
+        private fun filter(query: ListQuery): List<MailSummary> {
+            val deleted = deletedMockIds.value
+            return mockMails
+                .map { it.summary }
+                .filter { mail ->
+                    mail.key.id !in deleted &&
+                        (query.sourceIds.isEmpty() || mail.sourceId in query.sourceIds) &&
+                        (query.mailbox.isNullOrBlank() || mail.recipients.any { it.contains(query.mailbox, ignoreCase = true) })
+                }
+        }
 
         override fun list(query: ListQuery): Flow<MailWindow> {
             activeQuery = query
@@ -1388,6 +1395,17 @@ internal class DebugMockDependencies(
 
         override suspend fun lastSyncedAtMillis(): Long = now.minus(2, ChronoUnit.MINUTES).toEpochMilli()
 
+        override suspend fun deleteMails(mailIds: List<String>): BatchDeleteResult {
+            val unique = mailIds.filter { it.isNotBlank() }.toSet()
+            if (unique.isEmpty()) return BatchDeleteResult(emptySet(), emptyMap())
+            deletedMockIds.update { it + unique }
+            mockReadStateStore.deleteByMailIds(unique)
+            flows.forEach { (query, flow) ->
+                flow.value = MailWindow(filter(query), emptySet(), endReached = true, orderingComplete = true)
+            }
+            return BatchDeleteResult(deletedIds = unique, failedById = emptyMap())
+        }
+
         override suspend fun fetchMime(key: MailKey, priority: FetchPriority): FetchedMime =
             throw AppFailureException(AppFailure.Network)
     }
@@ -1395,9 +1413,11 @@ internal class DebugMockDependencies(
     override val searchRepository: SearchRepository = object : SearchRepository {
         override suspend fun search(query: SearchQuery, scope: SearchScope): SearchResult {
             val needle = query.keywords.trim()
+            val deleted = deletedMockIds.value
             val matched = mockMails
                 .filter { fixture ->
                     val s = fixture.summary
+                    if (s.key.id in deleted) return@filter false
                     val matchKeyword = needle.isEmpty() ||
                         (s.subject?.contains(needle, ignoreCase = true) == true) ||
                         (s.senderName?.contains(needle, ignoreCase = true) == true) ||
@@ -1533,6 +1553,57 @@ internal class DebugMockDependencies(
 
         override fun observe(key: MailKey, facts: ReadFacts): Flow<ReadStatus> =
             readRecords.map { resolveReadStatus(facts, baseline, it[key.id]?.read) }
+
+        override suspend fun setReadBatch(
+            items: List<Pair<MailKey, ReadFacts>>,
+            read: Boolean,
+        ): BatchUndoReadToken? {
+            val deduped = LinkedHashMap<String, Pair<MailKey, ReadFacts>>()
+            items.forEach { (key, facts) -> deduped.putIfAbsent(key.id, key to facts) }
+            val targetStatus = if (read) ReadStatus.READ else ReadStatus.UNREAD
+            val current = readRecords.value
+            val pending = deduped.values.filter { (key, facts) ->
+                resolveReadStatus(facts, baseline, current[key.id]?.read) != targetStatus
+            }
+            if (pending.isEmpty()) return null
+            val version = ++readCounter
+            val entries = ArrayList<UndoReadToken>(pending.size)
+            val updates = HashMap<String, ReadRecordEntity>(pending.size)
+            for ((key, _) in pending) {
+                val previous = current[key.id]
+                updates[key.id] = ReadRecordEntity(key.id, version, read = read)
+                entries += UndoReadToken(key, version, previous, targetStatus)
+            }
+            readRecords.update { it + updates }
+            return BatchUndoReadToken(entries, targetStatus)
+        }
+
+        override suspend fun undoBatch(token: BatchUndoReadToken): Int {
+            var restored = 0
+            readRecords.update { map ->
+                val mutable = map.toMutableMap()
+                for (entry in token.entries) {
+                    val existing = mutable[entry.key.id] ?: continue
+                    if (existing.version != entry.appliedVersion) continue
+                    val previous = entry.previous
+                    if (previous == null) mutable.remove(entry.key.id) else mutable[entry.key.id] = previous
+                    restored++
+                }
+                mutable
+            }
+            return restored
+        }
+
+        override fun observeOverrides(): Flow<Map<String, Boolean>> =
+            readRecords.map { map -> map.mapValues { it.value.read } }
+
+        override fun resolveStatus(facts: ReadFacts, overrideRead: Boolean?): ReadStatus =
+            resolveReadStatus(facts, baseline, overrideRead)
+
+        override suspend fun deleteByMailIds(mailIds: Collection<String>) {
+            if (mailIds.isEmpty()) return
+            readRecords.update { it - mailIds.toSet() }
+        }
     }
 
     private val mockImagePermissionStore = object : ImagePermissionStore {

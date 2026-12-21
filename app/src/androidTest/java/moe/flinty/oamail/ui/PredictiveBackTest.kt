@@ -30,6 +30,7 @@ import androidx.compose.ui.test.captureToImage
 import androidx.compose.ui.test.getBoundsInRoot
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
+import androidx.compose.ui.test.longClick
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
@@ -40,6 +41,7 @@ import androidx.compose.ui.test.performImeAction
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.height
 import androidx.compose.ui.unit.width
@@ -444,6 +446,43 @@ class PredictiveBackTest {
         rule.onNodeWithTag("mail-list").assertExists()
         rule.onNodeWithTag("mail-search-bar").assert(hasNoTypedText)
         assertFalse("Exiting quick search must disable back callback on Mail root", hasEnabledBackCallbacks())
+    }
+
+    @Test
+    fun selectionModeBackExitsSelectionBeforeQuickSearchAndRestoresIdleRootBackPassthrough() {
+        val dependencies = connectedFakeDependencies()
+        dependencies.searchRepository.onlineItems = listOf(testMail("qs-sel", subject = "Quick Select Hit"))
+        rule.setContent { OAMailApp(dependencies = dependencies) }
+        rule.onNodeWithTag("mail-list").assertExists()
+        assertFalse("Idle Mail root must keep back callback disabled", hasEnabledBackCallbacks())
+
+        // Browse selection mode enables back callback; Back exits selection and restores idle passthrough.
+        rule.onAllNodesWithTag("mail-row")[0].performTouchInput { longClick() }
+        rule.waitForIdle()
+        rule.onNodeWithTag("mail-selection-bar").assertExists()
+        assertTrue("Selection mode should enable back callback", hasEnabledBackCallbacks())
+
+        dispatchBackCommit()
+        rule.onNodeWithTag("mail-selection-bar").assertDoesNotExist()
+        rule.onNodeWithTag("google-bottom-nav-bar").assertExists()
+        assertFalse("Exiting browse selection must disable back callback on Mail root", hasEnabledBackCallbacks())
+
+        // Selection inside inline quick search: first Back exits selection ONLY, second Back exits quick search.
+        rule.onNodeWithTag("mail-search-bar").performTextInput("select")
+        rule.onNodeWithTag("mail-search-bar").performImeAction()
+        rule.waitUntil(5_000) { dependencies.searchRepository.searchCalls == 1 }
+        rule.onAllNodesWithTag("mail-row")[0].performTouchInput { longClick() }
+        rule.waitForIdle()
+        rule.onNodeWithTag("mail-selection-bar").assertExists()
+
+        dispatchBackCommit()
+        rule.onNodeWithTag("mail-selection-bar").assertDoesNotExist()
+        rule.onNodeWithTag("mail-search-scope-bar").assertExists()
+        assertTrue("Quick search remains active after exiting selection", hasEnabledBackCallbacks())
+
+        dispatchBackCommit()
+        rule.onNodeWithTag("mail-search-scope-bar").assertDoesNotExist()
+        assertFalse("Exiting quick search must restore idle Mail root back passthrough", hasEnabledBackCallbacks())
     }
 
     @Test

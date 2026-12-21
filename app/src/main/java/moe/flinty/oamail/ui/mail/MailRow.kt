@@ -1,12 +1,16 @@
 package moe.flinty.oamail.ui.mail
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.expandHorizontally
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.animation.shrinkHorizontally
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -33,6 +37,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
@@ -40,6 +46,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.selected as semanticsSelected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
@@ -87,20 +94,24 @@ internal data class MailCardCornerRadii(
 
 /**
  * Computes MD3E segmented card corner radii for [position], optionally morphing small inner corners
- * toward [MailCardSwipeCorner] as [swipeMorphProgress] rises from `0f` (at rest) to `1f` (sliding).
+ * toward [MailCardSwipeCorner] when [selected] is `true` or as [swipeMorphProgress] rises from `0f`
+ * (at rest) to `1f` (sliding).
  */
 internal fun mailCardCornerRadii(
     position: MailCardPosition,
     swipeMorphProgress: Float = 0f,
+    selected: Boolean = false,
 ): MailCardCornerRadii {
-    val topRest = when (position) {
+    val topBase = when (position) {
         MailCardPosition.SINGLE, MailCardPosition.TOP -> MailCardOuterCorner
         MailCardPosition.MIDDLE, MailCardPosition.BOTTOM -> MailCardInnerCorner
     }
-    val bottomRest = when (position) {
+    val bottomBase = when (position) {
         MailCardPosition.SINGLE, MailCardPosition.BOTTOM -> MailCardOuterCorner
         MailCardPosition.TOP, MailCardPosition.MIDDLE -> MailCardInnerCorner
     }
+    val topRest = if (selected) maxOf(topBase, MailCardSwipeCorner) else topBase
+    val bottomRest = if (selected) maxOf(bottomBase, MailCardSwipeCorner) else bottomBase
     val t = swipeMorphProgress.coerceIn(0f, 1f)
     if (t <= 0f) {
         return MailCardCornerRadii(topRest, topRest, bottomRest, bottomRest)
@@ -124,18 +135,35 @@ private val BottomCardShape = RoundedCornerShape(
     bottomEnd = MailCardOuterCorner,
     bottomStart = MailCardOuterCorner,
 )
+private val SelectedTopCardShape = RoundedCornerShape(
+    topStart = MailCardOuterCorner,
+    topEnd = MailCardOuterCorner,
+    bottomEnd = MailCardSwipeCorner,
+    bottomStart = MailCardSwipeCorner,
+)
+private val SelectedMiddleCardShape = RoundedCornerShape(MailCardSwipeCorner)
+private val SelectedBottomCardShape = RoundedCornerShape(
+    topStart = MailCardSwipeCorner,
+    topEnd = MailCardSwipeCorner,
+    bottomEnd = MailCardOuterCorner,
+    bottomStart = MailCardOuterCorner,
+)
 private val MailCardPressedShape = RoundedCornerShape(MailCardPressedCorner)
 
-private fun mailCardShape(position: MailCardPosition, swipeMorphProgress: Float): Shape {
+private fun mailCardShape(
+    position: MailCardPosition,
+    swipeMorphProgress: Float,
+    selected: Boolean = false,
+): Shape {
     if (swipeMorphProgress <= 0f) {
         return when (position) {
             MailCardPosition.SINGLE -> SingleCardShape
-            MailCardPosition.TOP -> TopCardShape
-            MailCardPosition.MIDDLE -> MiddleCardShape
-            MailCardPosition.BOTTOM -> BottomCardShape
+            MailCardPosition.TOP -> if (selected) SelectedTopCardShape else TopCardShape
+            MailCardPosition.MIDDLE -> if (selected) SelectedMiddleCardShape else MiddleCardShape
+            MailCardPosition.BOTTOM -> if (selected) SelectedBottomCardShape else BottomCardShape
         }
     }
-    val radii = mailCardCornerRadii(position, swipeMorphProgress)
+    val radii = mailCardCornerRadii(position, swipeMorphProgress, selected = selected)
     return RoundedCornerShape(
         topStart = radii.topStart,
         topEnd = radii.topEnd,
@@ -146,6 +174,7 @@ private fun mailCardShape(position: MailCardPosition, swipeMorphProgress: Float)
 
 private fun animatedMailCardShape(
     position: MailCardPosition,
+    selected: Boolean,
     topRest: Dp,
     bottomRest: Dp,
     targetTopRest: Dp,
@@ -153,7 +182,7 @@ private fun animatedMailCardShape(
     swipeMorphProgress: Float,
 ): Shape {
     if (swipeMorphProgress <= 0f && topRest == targetTopRest && bottomRest == targetBottomRest) {
-        return mailCardShape(position, 0f)
+        return mailCardShape(position, 0f, selected = selected)
     }
     val clampedTop = topRest.coerceAtLeast(0.dp)
     val clampedBottom = bottomRest.coerceAtLeast(0.dp)
@@ -187,6 +216,33 @@ internal fun mailCardContainerColor(): Color {
     return if (scheme.isDarkTheme()) scheme.surfaceContainer else scheme.surfaceContainerLowest
 }
 
+/** High-contrast color palette for a [MailRow] in normal vs selected states. */
+internal data class MailRowPalette(
+    val container: Color,
+    val primaryText: Color,
+    val secondaryText: Color,
+    val unreadAccent: Color,
+)
+
+/** Resolves contrasting surface and text colors for normal and multi-selected [MailRow] cards. */
+internal fun mailRowPalette(selected: Boolean, scheme: ColorScheme): MailRowPalette =
+    if (selected) {
+        MailRowPalette(
+            container = scheme.secondaryContainer,
+            primaryText = scheme.onSecondaryContainer,
+            secondaryText = scheme.onSecondaryContainer,
+            unreadAccent = scheme.onSecondaryContainer,
+        )
+    } else {
+        val container = if (scheme.isDarkTheme()) scheme.surfaceContainer else scheme.surfaceContainerLowest
+        MailRowPalette(
+            container = container,
+            primaryText = scheme.onSurface,
+            secondaryText = scheme.onSurfaceVariant,
+            unreadAccent = scheme.primary,
+        )
+    }
+
 /** Search bar pill surface color contrasting against [mailListCanvasColor]. */
 @Composable
 internal fun mailSearchBarContainerColor(): Color {
@@ -215,11 +271,18 @@ fun MailRow(
     markReadEnabled: Boolean = true,
     position: MailCardPosition = MailCardPosition.SINGLE,
     horizontalInset: Dp = MailListHorizontalInset,
+    selectionMode: Boolean = false,
+    selected: Boolean = false,
+    onToggleSelect: (() -> Unit)? = null,
+    onLongPressSelect: (() -> Unit)? = null,
 ) {
     val resources = LocalResources.current
+    val haptic = LocalHapticFeedback.current
     val motionScheme = MaterialTheme.motionScheme
+    val colorScheme = MaterialTheme.colorScheme
     val unread = item.read == ReadStatus.UNREAD
     val swipeAction = if (unread) SwipeReadAction.MARK_READ else SwipeReadAction.MARK_UNREAD
+    val effectiveMarkReadEnabled = markReadEnabled && !selectionMode
     val weight = if (unread) FontWeight.Bold else FontWeight.Normal
     val comfortable = density == ReadingDensity.COMFORTABLE
     val mail = item.mail
@@ -232,6 +295,11 @@ fun MailRow(
         if (unread) R.string.mail_action_mark_read else R.string.mail_action_mark_unread,
     )
     val openLabel = stringResource(R.string.mail_action_open)
+    val selectLabel = stringResource(R.string.mail_action_select)
+    val deselectLabel = stringResource(R.string.mail_action_deselect)
+    val selectionStateLabel = stringResource(
+        if (selected) R.string.mail_state_selected else R.string.mail_state_not_selected,
+    )
     val readState = stringResource(
         when (item.read) {
             ReadStatus.UNREAD -> R.string.mail_state_unread
@@ -241,16 +309,17 @@ fun MailRow(
     )
     val attachmentUnknown = stringResource(R.string.mail_attachment_unknown)
     val listSeparator = stringResource(R.string.list_separator)
-    val state = if (mail.attachments == AttachmentPresence.UNKNOWN) "$readState$listSeparator$attachmentUnknown" else readState
-    val cardColor = mailCardContainerColor()
-    val targetTopRest = when (position) {
-        MailCardPosition.SINGLE, MailCardPosition.TOP -> MailCardOuterCorner
-        MailCardPosition.MIDDLE, MailCardPosition.BOTTOM -> MailCardInnerCorner
-    }
-    val targetBottomRest = when (position) {
-        MailCardPosition.SINGLE, MailCardPosition.BOTTOM -> MailCardOuterCorner
-        MailCardPosition.TOP, MailCardPosition.MIDDLE -> MailCardInnerCorner
-    }
+    val baseState = if (mail.attachments == AttachmentPresence.UNKNOWN) "$readState$listSeparator$attachmentUnknown" else readState
+    val state = if (selectionMode) "$selectionStateLabel$listSeparator$baseState" else baseState
+    val palette = mailRowPalette(selected = selectionMode && selected, scheme = colorScheme)
+    val cardColor by animateColorAsState(
+        targetValue = palette.container,
+        animationSpec = motionScheme.fastEffectsSpec(),
+        label = "mail-card-container",
+    )
+    val restRadii = mailCardCornerRadii(position = position, selected = selectionMode && selected)
+    val targetTopRest = restRadii.topStart
+    val targetBottomRest = restRadii.bottomStart
     val animatedTopRest by animateDpAsState(
         targetValue = targetTopRest,
         animationSpec = motionScheme.fastSpatialSpec(),
@@ -263,7 +332,7 @@ fun MailRow(
     )
 
     MarkReadSwipeBox(
-        canMark = markReadEnabled,
+        canMark = effectiveMarkReadEnabled,
         onMarkRead = onMarkRead,
         modifier = modifier,
         horizontalInset = horizontalInset,
@@ -271,6 +340,7 @@ fun MailRow(
     ) { offsetModifier, swipeMorphProgress ->
         val cardShape = animatedMailCardShape(
             position = position,
+            selected = selectionMode && selected,
             topRest = animatedTopRest,
             bottomRest = animatedBottomRest,
             targetTopRest = targetTopRest,
@@ -283,10 +353,19 @@ fun MailRow(
         )
         val cardColors = ListItemDefaults.segmentedColors(
             containerColor = cardColor,
-            contentColor = MaterialTheme.colorScheme.onSurface,
+            contentColor = palette.primaryText,
         )
         SegmentedListItem(
-            onClick = onOpen,
+            onClick = {
+                if (selectionMode && onToggleSelect != null) {
+                    haptic.performHapticFeedback(HapticFeedbackType.SegmentTick)
+                    onToggleSelect()
+                } else {
+                    onOpen()
+                }
+            },
+            onLongClick = if (!selectionMode) onLongPressSelect else null,
+            onLongClickLabel = if (!selectionMode && onLongPressSelect != null) selectLabel else null,
             shapes = cardShapes,
             colors = cardColors,
             contentPadding = PaddingValues(
@@ -299,8 +378,13 @@ fun MailRow(
                 .testTag("mail-row")
                 .semantics {
                     stateDescription = state
-                    onClick(label = openLabel, action = null)
-                    if (markReadEnabled) {
+                    if (selectionMode) {
+                        semanticsSelected = selected
+                        onClick(label = if (selected) deselectLabel else selectLabel, action = null)
+                    } else {
+                        onClick(label = openLabel, action = null)
+                    }
+                    if (effectiveMarkReadEnabled) {
                         customActions = listOf(
                             CustomAccessibilityAction(toggleReadLabel) {
                                 onMarkRead()
@@ -310,76 +394,137 @@ fun MailRow(
                     }
                 },
         ) {
-            Column(Modifier.fillMaxWidth()) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    AnimatedVisibility(
-                        visible = unread,
-                        enter = fadeIn(motionScheme.fastEffectsSpec()) +
-                            expandHorizontally(motionScheme.fastSpatialSpec()),
-                        exit = fadeOut(motionScheme.fastEffectsSpec()) +
-                            shrinkHorizontally(motionScheme.fastSpatialSpec()),
-                    ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Box(
-                                Modifier
-                                    .size(8.dp)
-                                    .background(MaterialTheme.colorScheme.primary, CircleShape),
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                AnimatedVisibility(
+                    visible = selectionMode,
+                    enter = fadeIn(motionScheme.fastEffectsSpec()) +
+                        expandHorizontally(motionScheme.fastSpatialSpec()),
+                    exit = fadeOut(motionScheme.fastEffectsSpec()) +
+                        shrinkHorizontally(motionScheme.fastSpatialSpec()),
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        MailSelectionIndicator(
+                            selected = selected,
+                            modifier = Modifier.testTag("mail-row-checkbox"),
+                        )
+                        Spacer(Modifier.width(12.dp))
+                    }
+                }
+                Column(Modifier.weight(1f)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        AnimatedVisibility(
+                            visible = unread,
+                            enter = fadeIn(motionScheme.fastEffectsSpec()) +
+                                expandHorizontally(motionScheme.fastSpatialSpec()),
+                            exit = fadeOut(motionScheme.fastEffectsSpec()) +
+                                shrinkHorizontally(motionScheme.fastSpatialSpec()),
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Box(
+                                    Modifier
+                                        .size(8.dp)
+                                        .background(palette.unreadAccent, CircleShape),
+                                )
+                                Spacer(Modifier.width(6.dp))
+                            }
+                        }
+                        Text(
+                            sender,
+                            modifier = Modifier.weight(1f),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            style = MaterialTheme.typography.bodyLarge,
+                            fontWeight = weight,
+                            color = palette.primaryText,
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            timeLabel,
+                            maxLines = 1,
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = if (unread) FontWeight.SemiBold else FontWeight.Normal,
+                            color = if (unread) palette.unreadAccent else palette.secondaryText,
+                        )
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            subject,
+                            modifier = Modifier.weight(1f),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = weight,
+                            color = if (unread) palette.primaryText else palette.secondaryText,
+                        )
+                        if (mail.attachments == AttachmentPresence.YES) {
+                            Spacer(Modifier.width(8.dp))
+                            Icon(
+                                painterResource(R.drawable.ic_attachment),
+                                contentDescription = stringResource(R.string.mail_has_attachment),
+                                modifier = Modifier
+                                    .size(16.dp)
+                                    .testTag("mail-attachment"),
+                                tint = palette.secondaryText,
                             )
-                            Spacer(Modifier.width(6.dp))
                         }
                     }
-                    Text(
-                        sender,
-                        modifier = Modifier.weight(1f),
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        style = MaterialTheme.typography.bodyLarge,
-                        fontWeight = weight,
-                        color = MaterialTheme.colorScheme.onSurface,
-                    )
-                    Spacer(Modifier.width(8.dp))
-                    Text(
-                        timeLabel,
-                        maxLines = 1,
-                        style = MaterialTheme.typography.labelMedium,
-                        fontWeight = if (unread) FontWeight.SemiBold else FontWeight.Normal,
-                        color = if (unread) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        subject,
-                        modifier = Modifier.weight(1f),
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        style = MaterialTheme.typography.bodyMedium,
-                        fontWeight = weight,
-                        color = if (unread) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    if (mail.attachments == AttachmentPresence.YES) {
-                        Spacer(Modifier.width(8.dp))
-                        Icon(
-                            painterResource(R.drawable.ic_attachment),
-                            contentDescription = stringResource(R.string.mail_has_attachment),
-                            modifier = Modifier
-                                .size(16.dp)
-                                .testTag("mail-attachment"),
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    if (comfortable && !item.preview.isNullOrBlank()) {
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            item.preview,
+                            modifier = Modifier.testTag("mail-preview"),
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = palette.secondaryText,
                         )
                     }
                 }
-                if (comfortable && !item.preview.isNullOrBlank()) {
-                    Spacer(Modifier.height(4.dp))
-                    Text(
-                        item.preview,
-                        modifier = Modifier.testTag("mail-preview"),
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
             }
+        }
+    }
+}
+
+@Composable
+private fun MailSelectionIndicator(
+    selected: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    val motionScheme = MaterialTheme.motionScheme
+    val colorScheme = MaterialTheme.colorScheme
+    val fill by animateColorAsState(
+        targetValue = if (selected) colorScheme.primary else Color.Transparent,
+        animationSpec = motionScheme.fastEffectsSpec(),
+        label = "mail-select-indicator-fill",
+    )
+    val border by animateColorAsState(
+        targetValue = if (selected) colorScheme.primary else colorScheme.outline,
+        animationSpec = motionScheme.fastEffectsSpec(),
+        label = "mail-select-indicator-border",
+    )
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = modifier
+            .size(24.dp)
+            .background(fill, CircleShape)
+            .border(width = 1.5.dp, color = border, shape = CircleShape),
+    ) {
+        AnimatedVisibility(
+            visible = selected,
+            enter = fadeIn(motionScheme.fastEffectsSpec()) +
+                scaleIn(motionScheme.fastSpatialSpec(), initialScale = 0.6f),
+            exit = fadeOut(motionScheme.fastEffectsSpec()) +
+                scaleOut(motionScheme.fastSpatialSpec(), targetScale = 0.6f),
+        ) {
+            Icon(
+                painter = painterResource(R.drawable.ic_done),
+                contentDescription = null,
+                tint = colorScheme.onPrimary,
+                modifier = Modifier.size(16.dp),
+            )
         }
     }
 }

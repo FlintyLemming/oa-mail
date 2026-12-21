@@ -22,6 +22,7 @@ import java.time.Instant
 import java.time.ZoneOffset
 import java.util.Date
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
@@ -255,11 +256,13 @@ data class ArchiveScenario(
     val searchHits: List<FixtureSearchHit> = defaultSearchHits(),
     val facetsByField: Map<String, List<String>> = defaultFacets(),
     val storageByPath: Map<String, FixtureStorageObject> = defaultStorage(),
+    val deletionEnabled: Boolean = true,
     val customOverride: ((RecordedRequest) -> MockResponse?)? = null,
     val profileOverride: ((RecordedRequest) -> MockResponse?)? = null,
     val sourcesOverride: ((RecordedRequest) -> MockResponse?)? = null,
     val sourcePageOverride: ((sourceId: String, RecordedRequest) -> MockResponse?)? = null,
     val detailOverride: ((mailId: String, RecordedRequest) -> MockResponse?)? = null,
+    val deleteOverride: ((mailId: String, RecordedRequest) -> MockResponse?)? = null,
     val searchOverride: ((RecordedRequest) -> MockResponse?)? = null,
     val facetsOverride: ((RecordedRequest) -> MockResponse?)? = null,
     val storageOverride: ((storagePath: String, RecordedRequest) -> MockResponse?)? = null,
@@ -399,6 +402,7 @@ class LocalArchiveServer(
 ) : Closeable {
     private val server = MockWebServer()
     private val activeScenario = AtomicReference(initialScenario)
+    private val deletedMailIds = ConcurrentHashMap.newKeySet<String>()
     private val recorded = CopyOnWriteArrayList<RecordedRequest>()
     private val started = AtomicBoolean(false)
     private val closed = AtomicBoolean(false)
@@ -433,6 +437,7 @@ class LocalArchiveServer(
     }
 
     fun enqueueScenario(scenario: ArchiveScenario) {
+        deletedMailIds.clear()
         activeScenario.set(scenario)
     }
 
@@ -460,7 +465,8 @@ class LocalArchiveServer(
     private fun route(request: RecordedRequest, scenario: ArchiveScenario): MockResponse {
         scenario.customOverride?.invoke(request)?.let { return it }
 
-        if (request.method != "GET") {
+        val method = request.method
+        if (method != "GET" && method != "DELETE") {
             return jsonResponse("""{"message":"Method not allowed"}""", 405)
         }
 
@@ -483,6 +489,16 @@ class LocalArchiveServer(
             return jsonResponse("""{"message":"Not found"}""", 404)
         }
         val rel = pathSegments.subList(prefixSegments.size, pathSegments.size)
+
+        if (method == "DELETE") {
+            return if (rel.size == 2 && rel[0] == "archived-emails") {
+                val mailId = rel[1]
+                scenario.deleteOverride?.invoke(mailId, request)
+                    ?: buildDeleteResponse(scenario, mailId)
+            } else {
+                jsonResponse("""{"message":"Method not allowed"}""", 405)
+            }
+        }
 
         return when {
             rel == listOf("users", "profile") -> {
@@ -551,7 +567,9 @@ class LocalArchiveServer(
     ): MockResponse {
         val page = url.queryParameter("page")?.toIntOrNull()?.coerceAtLeast(1) ?: 1
         val limit = url.queryParameter("limit")?.toIntOrNull()?.coerceIn(1, 100) ?: 50
-        val allForSource = scenario.mails.filter { it.ingestionSourceId == sourceId }
+        val allForSource = scenario.mails.filter {
+            it.ingestionSourceId == sourceId && it.id !in deletedMailIds
+        }
         val fromIndex = ((page - 1) * limit).coerceAtMost(allForSource.size)
         val toIndex = (fromIndex + limit).coerceAtMost(allForSource.size)
         val slice = allForSource.subList(fromIndex, toIndex)
@@ -593,7 +611,7 @@ class LocalArchiveServer(
     }
 
     private fun buildDetailResponse(scenario: ArchiveScenario, mailId: String): MockResponse {
-        val mail = scenario.mails.firstOrNull { it.id == mailId }
+        val mail = scenario.mails.firstOrNull { it.id == mailId && it.id !in deletedMailIds }
             ?: return jsonResponse("""{"message":"Email not found"}""", 404)
         val body = writeJson {
             beginObject()
@@ -647,6 +665,18 @@ class LocalArchiveServer(
             endObject()
         }
         return jsonResponse(body)
+    }
+
+    private fun buildDeleteResponse(scenario: ArchiveScenario, mailId: String): MockResponse {
+        if (!scenario.deletionEnabled) {
+            return jsonResponse("""{"message":"Deletion is disabled on this server"}""", 400)
+        }
+        val exists = scenario.mails.any { it.id == mailId } && mailId !in deletedMailIds
+        if (!exists) {
+            return jsonResponse("""{"message":"Email not found"}""", 404)
+        }
+        deletedMailIds += mailId
+        return MockResponse().setResponseCode(204)
     }
 
     private fun buildSearchResponse(scenario: ArchiveScenario, url: HttpUrl): MockResponse {
@@ -1038,6 +1068,13 @@ class IntegrationAppDependencies(
         currentStamp = { sessionRuntime.current.value ?: throw StaleSessionException() },
         storageHandleFor = storageRuntime::getOrOpen,
         clockMillis = { clock.millis() },
+        onInvalidateDeletedMails = { identity, deletedIds ->
+            for (mailId in deletedIds) {
+                val key = MailKey(identity, mailId)
+                shareLeaseStore.revokeMail(key)
+                externalImageLoader.closeMailSessions(key)
+            }
+        },
     )
 
     override val searchRepository: SearchRepository = DefaultSearchRepository(
