@@ -649,6 +649,339 @@ class ApiContractTest {
         }
     }
 
+    @Test
+    fun sourcesDecoderParsesOptionalSyncMetadataHandlesNullsAndSkipsUnknownFields() {
+        val identity = IdentityKey("https://archive.example/api/v1/", "u1")
+        val decoder = MetadataDecoder(identity)
+        val payload = """
+            [
+              {
+                "id": "src-root",
+                "name": "Primary Gmail",
+                "provider": "google_workspace",
+                "status": "active",
+                "mergedIntoId": null,
+                "lastSyncStartedAt": "2026-12-08T11:58:00.000Z",
+                "lastSyncFinishedAt": "2026-12-08T11:59:10.000Z",
+                "lastSyncStatusMessage": "Synced 3 messages",
+                "syncState": {"historyId": "9988"},
+                "unknownFutureField": {"nested": [1, 2, true]}
+              },
+              {
+                "id": "src-child",
+                "name": "Merged IMAP",
+                "provider": "generic_imap",
+                "status": "syncing",
+                "mergedIntoId": "src-root",
+                "lastSyncStartedAt": "2026-12-08T12:00:00Z",
+                "lastSyncFinishedAt": null
+              },
+              {
+                "id": "src-legacy",
+                "name": "Legacy Minimal",
+                "provider": "",
+                "status": "   ",
+                "mergedIntoId": "",
+                "lastSyncStartedAt": null,
+                "lastSyncFinishedAt": ""
+              },
+              {
+                "id": "src-v04",
+                "name": "Older Server"
+              }
+            ]
+        """.trimIndent()
+
+        val decoded = decoder.sources(utf8Stream(payload))
+        assertEquals(4, decoded.size)
+
+        assertEquals(
+            SourceSummary(
+                id = "src-root",
+                name = "Primary Gmail",
+                provider = "google_workspace",
+                status = "active",
+                mergedIntoId = null,
+                lastSyncStartedAt = "2026-12-08T11:58:00.000Z",
+                lastSyncFinishedAt = "2026-12-08T11:59:10.000Z",
+            ),
+            decoded[0],
+        )
+        assertEquals(
+            SourceSummary(
+                id = "src-child",
+                name = "Merged IMAP",
+                provider = "generic_imap",
+                status = "syncing",
+                mergedIntoId = "src-root",
+                lastSyncStartedAt = "2026-12-08T12:00:00Z",
+                lastSyncFinishedAt = null,
+            ),
+            decoded[1],
+        )
+        assertEquals(
+            SourceSummary(
+                id = "src-legacy",
+                name = "Legacy Minimal",
+                provider = null,
+                status = null,
+                mergedIntoId = null,
+                lastSyncStartedAt = null,
+                lastSyncFinishedAt = null,
+            ),
+            decoded[2],
+        )
+        assertEquals(
+            SourceSummary(
+                id = "src-v04",
+                name = "Older Server",
+            ),
+            decoded[3],
+        )
+
+        // Duplicate metadata fields are rejected as corrupt JSON.
+        val dupStatusError = assertThrows(AppFailureException::class.java) {
+            decoder.sources(utf8Stream("""[{"id":"s1","name":"Inbox","status":"active","status":"paused"}]"""))
+        }
+        assertEquals(AppFailure.CorruptContent, dupStatusError.failure)
+    }
+
+    @Test
+    fun triggerSourceSyncSendsPostWithApiKeyPreservesSubpathAndClassifiesResponses() = runBlocking {
+        val (api, stamp, mockServer) = startApiServer()
+
+        // 202 Accepted with reserved characters in opaque source ID and empty POST body.
+        mockServer.enqueue(jsonResponse("""{"message":"Force sync triggered successfully."}""", 202))
+        assertEquals(TriggerSourceSyncOutcome.Accepted, api.triggerSourceSync(stamp, "src/a ?%雪"))
+        val req = mockServer.takeRequest(5, TimeUnit.SECONDS)!!
+        assertEquals("POST", req.method)
+        assertEquals("/proxy/oa/api/v1/ingestion-sources/src%2Fa%20%3F%25%E9%9B%AA/sync", req.path)
+        assertEquals(0L, req.bodySize)
+        assertEquals(TOKEN, req.getHeader("X-API-Key"))
+        assertNull(req.getHeader("Authorization"))
+        assertNull(req.getHeader("Cookie"))
+
+        // 200 JSON and 204 No Content -> Accepted; 200 HTML gateway -> SERVER_ERROR.
+        mockServer.enqueue(jsonResponse("""{"ok":true}""", 200))
+        assertEquals(TriggerSourceSyncOutcome.Accepted, api.triggerSourceSync(stamp, "s-200"))
+
+        mockServer.enqueue(MockResponse().setResponseCode(204))
+        assertEquals(TriggerSourceSyncOutcome.Accepted, api.triggerSourceSync(stamp, "s-204"))
+
+        mockServer.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setHeader("Content-Type", "text/html")
+                .setBody("<html>captive portal</html>"),
+        )
+        assertEquals(
+            TriggerSourceSyncOutcome.Failed(RemoteSyncTriggerFailureReason.SERVER_ERROR),
+            api.triggerSourceSync(stamp, "s-200-html"),
+        )
+
+        mockServer.enqueue(
+            MockResponse()
+                .setResponseCode(202)
+                .setHeader("Content-Type", "text/plain")
+                .setBody("  <html>proxy intercept</html>"),
+        )
+        assertEquals(
+            TriggerSourceSyncOutcome.Failed(RemoteSyncTriggerFailureReason.SERVER_ERROR),
+            api.triggerSourceSync(stamp, "s-202-html-body"),
+        )
+
+        // 400 -> UNSUPPORTED_SOURCE, 401 -> AUTH_REQUIRED, 403 -> PERMISSION_DENIED, 404 -> NOT_FOUND.
+        mockServer.enqueue(jsonResponse("""{"message":"Manual sync is not supported for SMTP journaling"}""", 400))
+        assertEquals(
+            TriggerSourceSyncOutcome.Failed(RemoteSyncTriggerFailureReason.UNSUPPORTED_SOURCE),
+            api.triggerSourceSync(stamp, "s-400"),
+        )
+
+        mockServer.enqueue(jsonResponse("""{"message":"Unauthorized"}""", 401))
+        assertEquals(
+            TriggerSourceSyncOutcome.Failed(RemoteSyncTriggerFailureReason.AUTH_REQUIRED),
+            api.triggerSourceSync(stamp, "s-401"),
+        )
+
+        mockServer.enqueue(jsonResponse("""{"message":"Forbidden"}""", 403))
+        assertEquals(
+            TriggerSourceSyncOutcome.Failed(RemoteSyncTriggerFailureReason.PERMISSION_DENIED),
+            api.triggerSourceSync(stamp, "s-403"),
+        )
+
+        mockServer.enqueue(
+            MockResponse()
+                .setResponseCode(403)
+                .setHeader("Content-Type", "text/html")
+                .setBody("<html>waf</html>"),
+        )
+        assertEquals(
+            TriggerSourceSyncOutcome.Failed(RemoteSyncTriggerFailureReason.SERVER_ERROR),
+            api.triggerSourceSync(stamp, "s-403-html"),
+        )
+
+        mockServer.enqueue(jsonResponse("""{"message":"Ingestion source not found"}""", 404))
+        assertEquals(
+            TriggerSourceSyncOutcome.Failed(RemoteSyncTriggerFailureReason.NOT_FOUND),
+            api.triggerSourceSync(stamp, "s-404"),
+        )
+
+        // 429 with numeric Retry-After, HTTP-date Retry-After, delta RateLimit-Reset, epoch RateLimit-Reset, malformed.
+        mockServer.enqueue(
+            jsonResponse("""{"status":429,"message":"Too many requests"}""", 429)
+                .setHeader("Retry-After", "45"),
+        )
+        assertEquals(
+            TriggerSourceSyncOutcome.Failed(RemoteSyncTriggerFailureReason.RATE_LIMITED, retryAfterSeconds = 45L),
+            api.triggerSourceSync(stamp, "s-429-retry-after-num"),
+        )
+
+        mockServer.enqueue(
+            jsonResponse("""{"status":429}""", 429)
+                .setHeader("Retry-After", "Tue, 08 Dec 2026 12:01:30 GMT"),
+        )
+        assertEquals(
+            TriggerSourceSyncOutcome.Failed(RemoteSyncTriggerFailureReason.RATE_LIMITED, retryAfterSeconds = 90L),
+            api.triggerSourceSync(stamp, "s-429-retry-after-date"),
+        )
+
+        mockServer.enqueue(
+            jsonResponse("""{"status":429}""", 429)
+                .setHeader("RateLimit-Reset", "30"),
+        )
+        assertEquals(
+            TriggerSourceSyncOutcome.Failed(RemoteSyncTriggerFailureReason.RATE_LIMITED, retryAfterSeconds = 30L),
+            api.triggerSourceSync(stamp, "s-429-rl-delta"),
+        )
+
+        // Fixed clock in startApiServer() is 2026-12-08T12:00:00Z (epochSecond = 1796731200).
+        val epochPlus50 = Instant.parse("2026-12-08T12:00:50Z").epochSecond
+        mockServer.enqueue(
+            jsonResponse("""{"status":429}""", 429)
+                .setHeader("RateLimit-Reset", epochPlus50.toString()),
+        )
+        assertEquals(
+            TriggerSourceSyncOutcome.Failed(RemoteSyncTriggerFailureReason.RATE_LIMITED, retryAfterSeconds = 50L),
+            api.triggerSourceSync(stamp, "s-429-rl-epoch"),
+        )
+
+        mockServer.enqueue(
+            jsonResponse("""{"status":429}""", 429)
+                .setHeader("Retry-After", "not-a-number"),
+        )
+        assertEquals(
+            TriggerSourceSyncOutcome.Failed(RemoteSyncTriggerFailureReason.RATE_LIMITED, retryAfterSeconds = null),
+            api.triggerSourceSync(stamp, "s-429-bad-header"),
+        )
+
+        mockServer.enqueue(
+            jsonResponse("""{"status":429}""", 429)
+                .setHeader("Retry-After", "999999999999999999"),
+        )
+        assertEquals(
+            TriggerSourceSyncOutcome.Failed(
+                RemoteSyncTriggerFailureReason.RATE_LIMITED,
+                retryAfterSeconds = 999_999_999_999_999_999L,
+            ),
+            api.triggerSourceSync(stamp, "s-429-huge-num"),
+        )
+
+        mockServer.enqueue(
+            jsonResponse("""{"status":429}""", 429)
+                .setHeader("Retry-After", "99999999999999999999999999"),
+        )
+        assertEquals(
+            TriggerSourceSyncOutcome.Failed(RemoteSyncTriggerFailureReason.RATE_LIMITED, retryAfterSeconds = null),
+            api.triggerSourceSync(stamp, "s-429-overflow-num"),
+        )
+
+        // 5xx -> SERVER_ERROR, other 4xx JSON -> CLIENT_ERROR, 3xx -> UNKNOWN, 408 -> OFFLINE.
+        mockServer.enqueue(jsonResponse("""{"message":"Internal server error"}""", 500))
+        assertEquals(
+            TriggerSourceSyncOutcome.Failed(RemoteSyncTriggerFailureReason.SERVER_ERROR),
+            api.triggerSourceSync(stamp, "s-500"),
+        )
+
+        mockServer.enqueue(jsonResponse("""{"message":"Unprocessable"}""", 422))
+        assertEquals(
+            TriggerSourceSyncOutcome.Failed(RemoteSyncTriggerFailureReason.CLIENT_ERROR),
+            api.triggerSourceSync(stamp, "s-422"),
+        )
+
+        mockServer.enqueue(MockResponse().setResponseCode(302).setHeader("Location", "https://evil.example/"))
+        assertEquals(
+            TriggerSourceSyncOutcome.Failed(RemoteSyncTriggerFailureReason.UNKNOWN),
+            api.triggerSourceSync(stamp, "s-302"),
+        )
+
+        mockServer.enqueue(MockResponse().setResponseCode(408))
+        assertEquals(
+            TriggerSourceSyncOutcome.Failed(RemoteSyncTriggerFailureReason.OFFLINE),
+            api.triggerSourceSync(stamp, "s-408"),
+        )
+
+        // Reject invalid path segments before hitting network.
+        for (badId in listOf("", "   ", ".", "..")) {
+            assertThrows(IllegalArgumentException::class.java) {
+                runBlocking { api.triggerSourceSync(stamp, badId) }
+            }
+        }
+
+        // Coroutine cancellation while waiting for headers cancels OkHttp Call.
+        mockServer.enqueue(MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE))
+        val inFlight = async { api.triggerSourceSync(stamp, "s-cancel") }
+        withContext(Dispatchers.IO) { assertNotNull(mockServer.takeRequest(5, TimeUnit.SECONDS)) }
+        withTimeout(1_000) { inFlight.cancelAndJoin() }
+        assertTrue(inFlight.isCancelled)
+        assertTrue(calls.last().isCanceled())
+
+        // TLS transport failures (both from clientFor and from OkHttp interceptor/transport) preserve exact
+        // ServerTls / ClientTlsUncertain without collapsing into OFFLINE.
+        val tlsApi = DefaultOpenArchiverApi(
+            clientFor = { throw AppFailureException(AppFailure.ServerTls) },
+            clock = Clock.fixed(Instant.parse("2026-12-08T12:00:00Z"), ZoneOffset.UTC),
+        )
+        assertEquals(
+            TriggerSourceSyncOutcome.Failed(
+                reason = RemoteSyncTriggerFailureReason.UNKNOWN,
+                failure = AppFailure.ServerTls,
+            ),
+            tlsApi.triggerSourceSync(stamp, "s-server-tls"),
+        )
+
+        val interceptorTlsClient = OkHttpClient.Builder()
+            .addInterceptor { throw AppFailureException(AppFailure.ClientTlsUncertain) }
+            .build()
+            .also { clients += it }
+        val clientTlsApi = DefaultOpenArchiverApi(
+            clientFor = { interceptorTlsClient },
+            clock = Clock.fixed(Instant.parse("2026-12-08T12:00:00Z"), ZoneOffset.UTC),
+        )
+        assertEquals(
+            TriggerSourceSyncOutcome.Failed(
+                reason = RemoteSyncTriggerFailureReason.UNKNOWN,
+                failure = AppFailure.ClientTlsUncertain,
+            ),
+            clientTlsApi.triggerSourceSync(stamp, "s-client-tls"),
+        )
+
+        val interceptorNetworkClient = OkHttpClient.Builder()
+            .addInterceptor { throw AppFailureException(AppFailure.Network) }
+            .build()
+            .also { clients += it }
+        val networkApi = DefaultOpenArchiverApi(
+            clientFor = { interceptorNetworkClient },
+            clock = Clock.fixed(Instant.parse("2026-12-08T12:00:00Z"), ZoneOffset.UTC),
+        )
+        assertEquals(
+            TriggerSourceSyncOutcome.Failed(
+                reason = RemoteSyncTriggerFailureReason.OFFLINE,
+                failure = AppFailure.Network,
+            ),
+            networkApi.triggerSourceSync(stamp, "s-network"),
+        )
+    }
+
     private fun startApiServer(): Triple<DefaultOpenArchiverApi, SessionStamp, MockWebServer> {
         val mockServer = MockWebServer().apply {
             val certs = HandshakeCertificates.Builder()

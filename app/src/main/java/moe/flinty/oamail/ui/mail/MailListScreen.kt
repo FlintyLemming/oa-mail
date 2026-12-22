@@ -265,6 +265,7 @@ fun MailListRoute(
             onRetryFailedSources = viewModel::retryFailedSources,
             onOpenConnectionSettings = { navigation.push(AppRoute.ConnectionEditor) },
             onDismiss = { showSyncStatus = false },
+            onPullNewEmails = viewModel::pullNewEmails,
             isDemoMode = scope.isDemo,
             onExitDemo = controller?.let { { it.exitDemoMode() } },
         )
@@ -511,6 +512,53 @@ fun MailListScreen(
                             duration = SnackbarDuration.Long,
                         )
                     }
+                    is MailListEvent.RemotePullCompleted -> {
+                        val text = when {
+                            event.localRefreshSucceeded && event.syncedSourcesCount > 0 ->
+                                resources.getString(R.string.sync_pull_completed, event.syncedSourcesCount)
+                            event.localRefreshSucceeded ->
+                                resources.getString(R.string.sync_pull_completed_refreshed)
+                            else ->
+                                resources.getString(R.string.sync_pull_completed_refresh_failed)
+                        }
+                        snackbar.showSnackbar(message = text, duration = SnackbarDuration.Short)
+                    }
+                    is MailListEvent.RemotePullPartial -> snackbar.showSnackbar(
+                        message = resources.getString(
+                            R.string.sync_pull_partial,
+                            event.completedCount,
+                            event.failedCount,
+                        ),
+                        duration = SnackbarDuration.Long,
+                    )
+                    is MailListEvent.RemotePullTimedOutRefreshed -> snackbar.showSnackbar(
+                        message = resources.getString(
+                            if (event.localRefreshSucceeded) {
+                                R.string.sync_pull_timed_out_refreshed
+                            } else {
+                                R.string.sync_pull_timed_out_refresh_failed
+                            },
+                        ),
+                        duration = SnackbarDuration.Long,
+                    )
+                    is MailListEvent.RemotePullNoEligibleSources -> snackbar.showSnackbar(
+                        message = resources.getString(
+                            if (event.localRefreshSucceeded) {
+                                R.string.sync_pull_no_eligible_refreshed
+                            } else {
+                                R.string.sync_pull_no_eligible
+                            },
+                        ),
+                        duration = SnackbarDuration.Short,
+                    )
+                    MailListEvent.RemotePullPermissionDenied -> snackbar.showSnackbar(
+                        message = resources.getString(R.string.sync_pull_error_permission_denied),
+                        duration = SnackbarDuration.Long,
+                    )
+                    MailListEvent.RemotePullRateLimited -> snackbar.showSnackbar(
+                        message = resources.getString(R.string.sync_pull_error_rate_limited),
+                        duration = SnackbarDuration.Long,
+                    )
                     is MailListEvent.Failed -> snackbar.showSnackbar(resources.getString(event.error.messageRes))
                 }
             }

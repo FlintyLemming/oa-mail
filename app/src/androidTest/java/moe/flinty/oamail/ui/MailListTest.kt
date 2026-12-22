@@ -43,6 +43,10 @@ import moe.flinty.oamail.core.AttachmentPresence
 import moe.flinty.oamail.core.ReadStatus
 import moe.flinty.oamail.mail.ListQuery
 import moe.flinty.oamail.mail.MailDeleteFailureReason
+import moe.flinty.oamail.mail.RemotePullPhase
+import moe.flinty.oamail.mail.RemotePullProgress
+import moe.flinty.oamail.mail.RemotePullResult
+import moe.flinty.oamail.mail.RemotePullStatus
 import moe.flinty.oamail.prefetch.TriggerReason
 import moe.flinty.oamail.state.Appearance
 import moe.flinty.oamail.state.ReadingDensity
@@ -467,8 +471,61 @@ class MailListTest {
         rule.onNodeWithTag("mail-sync-status-button").performClick()
         rule.onNodeWithTag("mail-sync-status-sheet").assertExists()
         rule.onNodeWithText("连接认证已失效").assertExists()
+        rule.onNodeWithTag("mail-sync-pull-new-button").assertDoesNotExist()
         rule.onNodeWithText("前往连接设置").performClick()
         rule.onNodeWithTag("connection-address").assertExists()
+    }
+
+    @Test
+    fun syncStatusSheetPullNewEmailsShowsLiveProgressAndDisplaysNewMail() {
+        val initial = testMail("m1", subject = "Existing Mail")
+        val arrived = testMail("m-otp", subject = "登录验证码：482916")
+        val gate = CompletableDeferred<Unit>()
+        val dependencies = connectedFakeDependencies(items = listOf(initial))
+        dependencies.mailRepository.pullNewEmailsHandler = { query, onProgress ->
+            onProgress(
+                RemotePullProgress(
+                    phase = RemotePullPhase.WAITING_REMOTE_SYNC,
+                    targetCount = 2,
+                    triggeredCount = 2,
+                    completedCount = 1,
+                ),
+            )
+            gate.await()
+            dependencies.mailRepository.items = listOf(arrived, initial)
+            dependencies.mailRepository.list(query)
+            dependencies.mailRepository.refresh()
+            RemotePullResult(
+                status = RemotePullStatus.COMPLETED,
+                triggeredCount = 2,
+                completedCount = 2,
+                localRefreshSucceeded = true,
+            )
+        }
+        rule.setContent { OAMailApp(dependencies = dependencies) }
+        rule.onNodeWithText("Existing Mail", useUnmergedTree = true).assertExists()
+
+        rule.onNodeWithTag("mail-sync-status-button").performClick()
+        rule.onNodeWithTag("mail-sync-status-sheet").assertExists()
+        rule.onNodeWithTag("mail-sync-pull-new-button")
+            .assertIsDisplayed()
+            .assertHeightIsAtLeast(48.dp)
+        rule.onNodeWithText("拉取新邮件").assertExists()
+        rule.onNodeWithTag("mail-sync-pull-new-button").performClick()
+
+        rule.waitUntil(5_000) { dependencies.mailRepository.pullNewEmailsCalls.get() == 1 }
+        rule.onNodeWithTag("mail-sync-status-sheet").assertDoesNotExist()
+
+        // Reopen sheet while remote pull is in flight to verify live phase text.
+        rule.onNodeWithTag("mail-sync-status-button").performClick()
+        rule.onNodeWithTag("mail-sync-status-sheet").assertExists()
+        rule.onNodeWithText("正在拉取新邮件").assertExists()
+        rule.onNodeWithText("正在拉取新邮件…").assertExists()
+        rule.onNodeWithText("正在等待服务器同步邮箱（1/2）…").assertExists()
+
+        gate.complete(Unit)
+        rule.waitUntil(5_000) { rule.onAllNodesWithTextCount("登录验证码：482916") == 1 }
+        rule.onNodeWithText("登录验证码：482916", useUnmergedTree = true).assertExists()
     }
 
     @Test

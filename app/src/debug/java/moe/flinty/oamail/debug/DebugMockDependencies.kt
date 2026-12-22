@@ -8,6 +8,7 @@ import java.time.temporal.ChronoUnit
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -54,6 +55,10 @@ import moe.flinty.oamail.mail.MailSummary
 import moe.flinty.oamail.mail.MailWindow
 import moe.flinty.oamail.mail.MetadataCompleteness
 import moe.flinty.oamail.mail.RemoteAttachment
+import moe.flinty.oamail.mail.RemotePullPhase
+import moe.flinty.oamail.mail.RemotePullProgress
+import moe.flinty.oamail.mail.RemotePullResult
+import moe.flinty.oamail.mail.RemotePullStatus
 import moe.flinty.oamail.mail.SearchPage
 import moe.flinty.oamail.mail.SearchQuery
 import moe.flinty.oamail.mail.SearchRepository
@@ -118,12 +123,12 @@ internal class DebugMockDependencies(
 
     private val mockSources = when (locale) {
         DebugMockLocale.ZH -> listOf(
-            SourceSummary(workSourceId, "工作邮箱"),
-            SourceSummary(personalSourceId, "个人归档"),
+            SourceSummary(workSourceId, "工作邮箱", provider = "google_workspace", status = "active"),
+            SourceSummary(personalSourceId, "个人归档", provider = "generic_imap", status = "active"),
         )
         DebugMockLocale.EN -> listOf(
-            SourceSummary(workSourceId, "Work Mail"),
-            SourceSummary(personalSourceId, "Personal Archive"),
+            SourceSummary(workSourceId, "Work Mail", provider = "google_workspace", status = "active"),
+            SourceSummary(personalSourceId, "Personal Archive", provider = "generic_imap", status = "active"),
         )
     }
 
@@ -134,10 +139,16 @@ internal class DebugMockDependencies(
         notAfter = Instant.parse("2028-01-01T00:00:00Z"),
     )
 
-    private val mockMails: List<MockMailFixture> = when (locale) {
-        DebugMockLocale.ZH -> chineseMockMails()
-        DebugMockLocale.EN -> englishMockMails()
-    }
+    private val mockMailsState = MutableStateFlow(
+        when (locale) {
+            DebugMockLocale.ZH -> chineseMockMails()
+            DebugMockLocale.EN -> englishMockMails()
+        },
+    )
+    private val mockMails: List<MockMailFixture>
+        get() = mockMailsState.value
+    private var mockPullCounter = 0
+    private var lastMockSyncedAtMillis: Long = now.minus(2, ChronoUnit.MINUTES).toEpochMilli()
     private val deletedMockIds = MutableStateFlow<Set<String>>(emptySet())
 
     private fun chineseMockMails(): List<MockMailFixture> = listOf(
@@ -1244,7 +1255,64 @@ internal class DebugMockDependencies(
         ),
     )
 
-    private val fixtureById = mockMails.associateBy { it.summary.key.id }
+    private fun fixtureById(id: String): MockMailFixture? = mockMails.firstOrNull { it.summary.key.id == id }
+
+    private fun createMockOtpMailFixture(sequence: Int, targetSourceId: String): MockMailFixture {
+        val code = "%06d".format((482916 + (sequence - 1) * 13729) % 1_000_000)
+        val arrivedAt = Instant.now()
+        return when (locale) {
+            DebugMockLocale.ZH -> MockMailFixture(
+                summary = MailSummary(
+                    key = MailKey(mockIdentity, "mock-otp-$sequence"),
+                    sourceId = targetSourceId,
+                    subject = "登录验证码：$code（5 分钟内有效）",
+                    senderAddress = "security@auth.example",
+                    senderName = "安全验证中心",
+                    recipients = listOf("me@work.example"),
+                    sentAt = arrivedAt,
+                    archivedAt = arrivedAt,
+                    sizeBytes = 6_144,
+                    storagePath = "mock/otp-$sequence.eml",
+                    attachments = AttachmentPresence.NO,
+                    completeness = MetadataCompleteness.LIST,
+                ),
+                preview = "你的本次登录验证码为 $code，5 分钟内有效，请勿向他人泄露。",
+                html = """
+                    <html><body style="font-family:sans-serif;line-height:1.7;padding:4px 0;">
+                    <h3>安全验证中心 · 登录验证码</h3>
+                    <p>你正在登录账户，本次一次性验证码为：</p>
+                    <p style="font-size:28px;font-weight:700;letter-spacing:6px;margin:12px 0;">$code</p>
+                    <p>该验证码 5 分钟内有效。如非本人操作，请忽略此邮件。</p>
+                    </body></html>
+                """.trimIndent(),
+            )
+            DebugMockLocale.EN -> MockMailFixture(
+                summary = MailSummary(
+                    key = MailKey(mockIdentity, "mock-otp-$sequence"),
+                    sourceId = targetSourceId,
+                    subject = "Your verification code: $code (valid for 5 min)",
+                    senderAddress = "security@auth.example",
+                    senderName = "Account Security",
+                    recipients = listOf("me@work.example"),
+                    sentAt = arrivedAt,
+                    archivedAt = arrivedAt,
+                    sizeBytes = 6_144,
+                    storagePath = "mock/otp-$sequence.eml",
+                    attachments = AttachmentPresence.NO,
+                    completeness = MetadataCompleteness.LIST,
+                ),
+                preview = "Use verification code $code to finish signing in. Expires in 5 minutes.",
+                html = """
+                    <html><body style="font-family:sans-serif;line-height:1.7;padding:4px 0;">
+                    <h3>Account Security · Verification Code</h3>
+                    <p>Use the one-time verification code below to finish signing in:</p>
+                    <p style="font-size:28px;font-weight:700;letter-spacing:6px;margin:12px 0;">$code</p>
+                    <p>This code expires in 5 minutes. If you did not request it, you can safely ignore this email.</p>
+                    </body></html>
+                """.trimIndent(),
+            )
+        }
+    }
 
     private val settingsState = MutableStateFlow(
         SettingsSnapshot(
@@ -1393,7 +1461,77 @@ internal class DebugMockDependencies(
             )
         }
 
-        override suspend fun lastSyncedAtMillis(): Long = now.minus(2, ChronoUnit.MINUTES).toEpochMilli()
+        override suspend fun lastSyncedAtMillis(): Long = lastMockSyncedAtMillis
+
+        override suspend fun pullNewEmails(
+            query: ListQuery,
+            onProgress: suspend (RemotePullProgress) -> Unit,
+        ): RemotePullResult {
+            val targetCount = mockSources.size
+            onProgress(RemotePullProgress(phase = RemotePullPhase.LOADING_SOURCES))
+            delay(220)
+            onProgress(
+                RemotePullProgress(
+                    phase = RemotePullPhase.TRIGGERING_SOURCES,
+                    targetCount = targetCount,
+                ),
+            )
+            delay(280)
+            onProgress(
+                RemotePullProgress(
+                    phase = RemotePullPhase.WAITING_REMOTE_SYNC,
+                    targetCount = targetCount,
+                    triggeredCount = targetCount,
+                    completedCount = 0,
+                ),
+            )
+            delay(420)
+            onProgress(
+                RemotePullProgress(
+                    phase = RemotePullPhase.WAITING_REMOTE_SYNC,
+                    targetCount = targetCount,
+                    triggeredCount = targetCount,
+                    completedCount = (targetCount - 1).coerceAtLeast(1),
+                ),
+            )
+            delay(360)
+            onProgress(
+                RemotePullProgress(
+                    phase = RemotePullPhase.WAITING_REMOTE_SYNC,
+                    targetCount = targetCount,
+                    triggeredCount = targetCount,
+                    completedCount = targetCount,
+                ),
+            )
+            onProgress(
+                RemotePullProgress(
+                    phase = RemotePullPhase.REFRESHING_MAILS,
+                    targetCount = targetCount,
+                    triggeredCount = targetCount,
+                    completedCount = targetCount,
+                ),
+            )
+            delay(180)
+            val targetSourceId = query.sourceIds.firstOrNull() ?: workSourceId
+            val freshFixture = createMockOtpMailFixture(++mockPullCounter, targetSourceId)
+            mockMailsState.update { current -> listOf(freshFixture) + current }
+            lastMockSyncedAtMillis = System.currentTimeMillis()
+            flows.getOrPut(query) {
+                MutableStateFlow(MailWindow(emptyList(), emptySet(), endReached = false, orderingComplete = true))
+            }
+            flows.forEach { (trackedQuery, flow) ->
+                flow.value = MailWindow(filter(trackedQuery), emptySet(), endReached = true, orderingComplete = true)
+            }
+            return RemotePullResult(
+                status = RemotePullStatus.COMPLETED,
+                triggeredCount = targetCount,
+                alreadySyncingCount = 0,
+                completedCount = targetCount,
+                failedTriggerCount = 0,
+                skippedCount = 0,
+                localRefreshSucceeded = true,
+            )
+        }
 
         override suspend fun deleteMails(mailIds: List<String>): BatchDeleteResult {
             val unique = mailIds.filter { it.isNotBlank() }.toSet()
@@ -1447,7 +1585,7 @@ internal class DebugMockDependencies(
 
     override val bodyRepository: BodyRepository = object : BodyRepository {
         override suspend fun ensureBody(key: MailKey, priority: FetchPriority): BodyHandle {
-            val fixture = fixtureById[key.id] ?: mockMails.first()
+            val fixture = fixtureById(key.id) ?: mockMails.first()
             val summary = fixture.summary
             val htmlBytes = fixture.html.toByteArray()
             return BodyHandle(
@@ -1694,7 +1832,7 @@ internal class DebugMockDependencies(
 
         override suspend fun sources(): List<SourceSummary> = mockSources
         override suspend fun previews(ids: List<String>): Map<String, String> =
-            ids.mapNotNull { id -> fixtureById[id]?.preview?.let { id to it } }.toMap()
+            ids.mapNotNull { id -> fixtureById(id)?.preview?.let { id to it } }.toMap()
     }
 
     override suspend fun startSession(triggerAppStart: Boolean): SessionStamp? {

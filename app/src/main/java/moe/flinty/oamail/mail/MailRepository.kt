@@ -5,8 +5,10 @@ import com.squareup.moshi.JsonReader
 import com.squareup.moshi.JsonWriter
 import java.io.IOException
 import java.io.InputStream
+import java.time.DateTimeException
 import java.time.Instant
 import java.util.Collections
+import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CancellationException
@@ -18,6 +20,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -130,6 +133,16 @@ interface MailRepository {
         deletedIds = emptySet(),
         failedById = mailIds.associateWith { MailDeleteFailureReason.OTHER },
     )
+
+    /**
+     * Triggers an immediate incremental remote sync on eligible live OpenArchiver ingestion sources
+     * (`POST /api/v1/ingestion-sources/{id}/sync`), polls `GET /api/v1/ingestion-sources` until
+     * completion (or timeout), and refreshes the active local mail list window for [query].
+     */
+    suspend fun pullNewEmails(
+        query: ListQuery = ListQuery(),
+        onProgress: suspend (RemotePullProgress) -> Unit = {},
+    ): RemotePullResult = RemotePullResult(status = RemotePullStatus.FAILED)
 }
 
 class DefaultMailRepository(
@@ -161,6 +174,12 @@ class DefaultMailRepository(
         }
     },
     private val cleanupDeletedLocally: suspend (SessionStamp, Set<String>) -> Unit = { _, _ -> },
+    private val initialPollDelayMillis: Long = DEFAULT_INITIAL_POLL_DELAY_MILLIS,
+    private val pollIntervalMillis: Long = DEFAULT_POLL_INTERVAL_MILLIS,
+    private val maxPollWindowMillis: Long = DEFAULT_MAX_POLL_WINDOW_MILLIS,
+    private val intermediateRefreshIntervalMillis: Long = DEFAULT_INTERMEDIATE_REFRESH_INTERVAL_MILLIS,
+    private val remoteSyncClockMillis: () -> Long = System::currentTimeMillis,
+    private val remoteSyncDelay: suspend (Long) -> Unit = { millis -> if (millis > 0L) delay(millis) },
 ) : MailRepository {
     constructor(
         api: OpenArchiverApi,
@@ -436,6 +455,713 @@ class DefaultMailRepository(
     override suspend fun lastSyncedAtMillis(): Long? {
         val stamp = currentStamp()
         return readLastSyncedAtMillis(stamp)
+    }
+
+    override suspend fun pullNewEmails(
+        query: ListQuery,
+        onProgress: suspend (RemotePullProgress) -> Unit,
+    ): RemotePullResult {
+        currentCoroutineContext().ensureActive()
+        val initialStamp = currentStamp()
+        val expectedIdentity = initialStamp.identity
+
+        // Step 1: Load current ingestion sources from OpenArchiver.
+        onProgress(RemotePullProgress(phase = RemotePullPhase.LOADING_SOURCES))
+        val initialSources = try {
+            val activeStamp = requireMatchingCurrentStamp(expectedIdentity)
+            api.sources(activeStamp).also { sources ->
+                try {
+                    persistSources(activeStamp, sources)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (stale: StaleSessionException) {
+                    throw stale
+                } catch (_: Exception) {
+                    // Best-effort source cache update; never block remote pull.
+                }
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (stale: StaleSessionException) {
+            throw stale
+        } catch (failure: AppFailureException) {
+            return RemotePullResult(
+                status = mapAppFailureToPullStatus(failure.failure),
+                failure = failure.failure,
+            )
+        } catch (_: Exception) {
+            return RemotePullResult(status = RemotePullStatus.FAILED)
+        }
+
+        // Step 2: Client-side safety guards (never call /sync on paused, file imports, push journaling,
+        // unauthenticated/partial, or already-running sources).
+        val dedupedSources = LinkedHashMap<String, SourceSummary>(initialSources.size)
+        for (source in initialSources) {
+            dedupedSources.putIfAbsent(source.id, source)
+        }
+
+        val eligibleSources = ArrayList<SourceSummary>()
+        val alreadyRunningSources = ArrayList<SourceSummary>()
+        var skippedCount = 0
+
+        for (source in dedupedSources.values) {
+            if (!isValidOpaqueSourceId(source.id) || !isLivePollableProvider(source.provider)) {
+                skippedCount++
+                continue
+            }
+            val normalizedStatus = source.status?.trim()?.lowercase(Locale.ROOT)
+            when {
+                normalizedStatus != null && normalizedStatus in ALREADY_SYNCING_STATUSES -> {
+                    alreadyRunningSources += source
+                }
+                normalizedStatus == null || normalizedStatus in ELIGIBLE_TRIGGER_STATUSES -> {
+                    eligibleSources += source
+                }
+                else -> {
+                    skippedCount++
+                }
+            }
+        }
+
+        if (eligibleSources.isEmpty() && alreadyRunningSources.isEmpty()) {
+            onProgress(RemotePullProgress(phase = RemotePullPhase.REFRESHING_MAILS))
+            val localRefresh = runLocalRefreshBestEffort(query, expectedIdentity)
+            if (localRefresh.authFailed) {
+                return RemotePullResult(
+                    status = RemotePullStatus.AUTH_REQUIRED,
+                    skippedCount = skippedCount,
+                    localRefreshSucceeded = false,
+                    failure = AppFailure.Authentication,
+                )
+            }
+            return RemotePullResult(
+                status = RemotePullStatus.NO_ELIGIBLE_SOURCES,
+                skippedCount = skippedCount,
+                localRefreshSucceeded = localRefresh.succeeded,
+                localPartialSources = localRefresh.partialSources,
+                failure = localRefresh.failure,
+            )
+        }
+
+        // Snapshot pre-trigger baselines for every candidate source before triggering.
+        val alreadyRunningIds = alreadyRunningSources.mapTo(LinkedHashSet()) { it.id }
+        val baselines = HashMap<String, SourceSyncBaseline>(eligibleSources.size + alreadyRunningSources.size)
+        for (source in alreadyRunningSources) {
+            baselines[source.id] = SourceSyncBaseline(
+                lastSyncFinishedAt = source.lastSyncFinishedAt,
+                lastSyncFinishedInstant = parseServerInstant(source.lastSyncFinishedAt),
+                sawSyncing = true,
+            )
+        }
+        for (source in eligibleSources) {
+            baselines[source.id] = SourceSyncBaseline(
+                lastSyncFinishedAt = source.lastSyncFinishedAt,
+                lastSyncFinishedInstant = parseServerInstant(source.lastSyncFinishedAt),
+                sawSyncing = false,
+            )
+        }
+
+        // Step 3: Trigger eligible roots first (OpenArchiver cascades automatically to live active/error children),
+        // then trigger any remaining eligible children whose root was not triggered.
+        val watchedIds = LinkedHashSet<String>(alreadyRunningIds)
+        var triggeredCount = 0
+        var failedTriggerCount = 0
+        val failedOutcomes = ArrayList<TriggerSourceSyncOutcome.Failed>()
+        var globalStop: TriggerGlobalStop? = null
+
+        if (eligibleSources.isNotEmpty()) {
+            val targetCount = eligibleSources.size + alreadyRunningSources.size
+            onProgress(
+                RemotePullProgress(
+                    phase = RemotePullPhase.TRIGGERING_SOURCES,
+                    targetCount = targetCount,
+                    triggeredCount = 0,
+                    completedCount = 0,
+                ),
+            )
+
+            val eligibleRoots = eligibleSources.filter { it.mergedIntoId.isNullOrBlank() }
+            val eligibleChildren = eligibleSources.filter { !it.mergedIntoId.isNullOrBlank() }
+            val triggeredRootIds = LinkedHashSet<String>()
+
+            if (eligibleRoots.isNotEmpty()) {
+                val rootBatch = triggerSourceBatch(eligibleRoots, expectedIdentity)
+                globalStop = rootBatch.globalStop
+                for ((source, outcome) in rootBatch.outcomes) {
+                    when (outcome) {
+                        TriggerSourceSyncOutcome.Accepted -> {
+                            triggeredRootIds += source.id
+                            if (watchedIds.add(source.id)) {
+                                triggeredCount++
+                            }
+                            for (child in eligibleChildren) {
+                                if (child.mergedIntoId == source.id && watchedIds.add(child.id)) {
+                                    triggeredCount++
+                                }
+                            }
+                        }
+                        is TriggerSourceSyncOutcome.Failed -> {
+                            failedTriggerCount++
+                            failedOutcomes += outcome
+                        }
+                        null -> {
+                            // Short-circuited before sending request.
+                            failedTriggerCount++
+                            rootBatch.globalStop?.let { stop ->
+                                failedOutcomes += TriggerSourceSyncOutcome.Failed(
+                                    reason = stop.reason,
+                                    retryAfterSeconds = stop.retryAfterSeconds,
+                                    failure = stop.failure,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            val remainingChildren = eligibleChildren.filter { it.mergedIntoId !in triggeredRootIds }
+            if (remainingChildren.isNotEmpty()) {
+                val currentStop = globalStop
+                if (currentStop != null) {
+                    failedTriggerCount += remainingChildren.size
+                    val synthesized = TriggerSourceSyncOutcome.Failed(
+                        reason = currentStop.reason,
+                        retryAfterSeconds = currentStop.retryAfterSeconds,
+                        failure = currentStop.failure,
+                    )
+                    repeat(remainingChildren.size) { failedOutcomes += synthesized }
+                } else {
+                    val childBatch = triggerSourceBatch(remainingChildren, expectedIdentity)
+                    globalStop = childBatch.globalStop
+                    for ((child, outcome) in childBatch.outcomes) {
+                        when (outcome) {
+                            TriggerSourceSyncOutcome.Accepted -> {
+                                if (watchedIds.add(child.id)) {
+                                    triggeredCount++
+                                }
+                            }
+                            is TriggerSourceSyncOutcome.Failed -> {
+                                failedTriggerCount++
+                                failedOutcomes += outcome
+                            }
+                            null -> {
+                                failedTriggerCount++
+                                childBatch.globalStop?.let { stop ->
+                                    failedOutcomes += TriggerSourceSyncOutcome.Failed(
+                                        reason = stop.reason,
+                                        retryAfterSeconds = stop.retryAfterSeconds,
+                                        failure = stop.failure,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        val authFailedDuringTrigger = globalStop?.reason == RemoteSyncTriggerFailureReason.AUTH_REQUIRED ||
+            failedOutcomes.any { it.reason == RemoteSyncTriggerFailureReason.AUTH_REQUIRED }
+        if (authFailedDuringTrigger) {
+            return RemotePullResult(
+                status = RemotePullStatus.AUTH_REQUIRED,
+                triggeredCount = triggeredCount,
+                alreadySyncingCount = alreadyRunningSources.size,
+                completedCount = 0,
+                failedTriggerCount = failedTriggerCount,
+                skippedCount = skippedCount,
+                localRefreshSucceeded = false,
+                failure = AppFailure.Authentication,
+            )
+        }
+
+        val stopBeforePolling = globalStop
+        if (stopBeforePolling != null && (watchedIds.isEmpty() || triggeredCount == 0)) {
+            return buildGlobalStopPullResult(
+                stop = stopBeforePolling,
+                triggeredCount = triggeredCount,
+                alreadySyncingCount = alreadyRunningSources.size,
+                failedTriggerCount = failedTriggerCount,
+                skippedCount = skippedCount,
+            )
+        }
+
+        if (watchedIds.isEmpty()) {
+            val status = if (failedOutcomes.isNotEmpty() &&
+                failedOutcomes.all { it.reason == RemoteSyncTriggerFailureReason.PERMISSION_DENIED }
+            ) {
+                RemotePullStatus.PERMISSION_DENIED
+            } else {
+                RemotePullStatus.FAILED
+            }
+            val failure = when (status) {
+                RemotePullStatus.PERMISSION_DENIED -> AppFailure.CapabilityDenied
+                else -> failedOutcomes.firstNotNullOfOrNull { it.failure ?: mapTriggerReasonToAppFailure(it.reason) }
+            }
+            return RemotePullResult(
+                status = status,
+                triggeredCount = triggeredCount,
+                alreadySyncingCount = alreadyRunningSources.size,
+                completedCount = 0,
+                failedTriggerCount = failedTriggerCount,
+                skippedCount = skippedCount,
+                localRefreshSucceeded = false,
+                failure = failure,
+            )
+        }
+
+        // Step 4: Poll GET /ingestion-sources (1 request per tick) until all watched sources complete or window expires.
+        val completedIds = LinkedHashSet<String>()
+        onProgress(
+            RemotePullProgress(
+                phase = RemotePullPhase.WAITING_REMOTE_SYNC,
+                targetCount = watchedIds.size,
+                triggeredCount = triggeredCount,
+                completedCount = 0,
+            ),
+        )
+
+        val pollStartMillis = remoteSyncClockMillis()
+        val deadlineMillis = pollStartMillis + maxPollWindowMillis.coerceAtLeast(0L)
+        var lastIntermediateRefreshMillis = pollStartMillis
+        var lastRefreshedCompletedCount = 0
+        var pollAuthFailed = false
+        var pollTerminalFailure: AppFailure? = null
+        var firstPoll = true
+
+        while (completedIds.size < watchedIds.size) {
+            currentCoroutineContext().ensureActive()
+            val now = remoteSyncClockMillis()
+            val remaining = deadlineMillis - now
+            if (remaining <= 0L) break
+
+            val waitMillis = if (firstPoll) {
+                minOf(initialPollDelayMillis.coerceAtLeast(0L), remaining)
+            } else {
+                minOf(pollIntervalMillis.coerceAtLeast(1L), remaining)
+            }
+            firstPoll = false
+            if (waitMillis > 0L) {
+                remoteSyncDelay(waitMillis)
+            }
+            currentCoroutineContext().ensureActive()
+
+            val polledSources = try {
+                val activeStamp = requireMatchingCurrentStamp(expectedIdentity)
+                api.sources(activeStamp)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (stale: StaleSessionException) {
+                throw stale
+            } catch (failure: AppFailureException) {
+                when (failure.failure) {
+                    AppFailure.Authentication -> {
+                        pollAuthFailed = true
+                        break
+                    }
+                    AppFailure.ServerTls,
+                    AppFailure.ClientTlsUncertain,
+                    -> {
+                        pollTerminalFailure = failure.failure
+                        break
+                    }
+                    is AppFailure.RateLimited -> {
+                        break
+                    }
+                    else -> continue
+                }
+            } catch (_: Exception) {
+                continue
+            }
+
+            val polledById = HashMap<String, SourceSummary>(polledSources.size)
+            for (source in polledSources) {
+                polledById.putIfAbsent(source.id, source)
+            }
+
+            val previousCompleted = completedIds.size
+            for (watchedId in watchedIds) {
+                if (watchedId in completedIds) continue
+                val baseline = baselines[watchedId] ?: continue
+                val current = polledById[watchedId]
+                if (current == null) {
+                    completedIds += watchedId
+                    continue
+                }
+                val currentStatus = current.status?.trim()?.lowercase(Locale.ROOT)
+                val isSyncingNow = currentStatus != null && currentStatus in ALREADY_SYNCING_STATUSES
+                if (isSyncingNow) {
+                    baseline.sawSyncing = true
+                }
+                val finishedAdvanced = hasTimestampAdvanced(
+                    baselineRaw = baseline.lastSyncFinishedAt,
+                    baselineInstant = baseline.lastSyncFinishedInstant,
+                    currentRaw = current.lastSyncFinishedAt,
+                )
+                if (finishedAdvanced || (baseline.sawSyncing && !isSyncingNow)) {
+                    completedIds += watchedId
+                }
+            }
+
+            if (completedIds.size != previousCompleted) {
+                onProgress(
+                    RemotePullProgress(
+                        phase = RemotePullPhase.WAITING_REMOTE_SYNC,
+                        targetCount = watchedIds.size,
+                        triggeredCount = triggeredCount,
+                        completedCount = completedIds.size,
+                    ),
+                )
+            }
+
+            if (completedIds.size >= watchedIds.size) break
+
+            val nowAfterPoll = remoteSyncClockMillis()
+            if (completedIds.size > lastRefreshedCompletedCount &&
+                completedIds.size < watchedIds.size &&
+                nowAfterPoll - lastIntermediateRefreshMillis >= intermediateRefreshIntervalMillis
+            ) {
+                val intermediateRefresh = runLocalRefreshBestEffort(query, expectedIdentity)
+                if (intermediateRefresh.authFailed) {
+                    pollAuthFailed = true
+                    break
+                }
+                if (isTlsFailure(intermediateRefresh.failure)) {
+                    pollTerminalFailure = intermediateRefresh.failure
+                    break
+                }
+                if (intermediateRefresh.succeeded) {
+                    lastRefreshedCompletedCount = completedIds.size
+                    lastIntermediateRefreshMillis = remoteSyncClockMillis()
+                }
+            }
+        }
+
+        if (pollAuthFailed) {
+            return RemotePullResult(
+                status = RemotePullStatus.AUTH_REQUIRED,
+                triggeredCount = triggeredCount,
+                alreadySyncingCount = alreadyRunningSources.size,
+                completedCount = completedIds.size,
+                failedTriggerCount = failedTriggerCount,
+                skippedCount = skippedCount,
+                localRefreshSucceeded = false,
+                failure = AppFailure.Authentication,
+            )
+        }
+        if (pollTerminalFailure != null) {
+            return RemotePullResult(
+                status = RemotePullStatus.FAILED,
+                triggeredCount = triggeredCount,
+                alreadySyncingCount = alreadyRunningSources.size,
+                completedCount = completedIds.size,
+                failedTriggerCount = failedTriggerCount,
+                skippedCount = skippedCount,
+                localRefreshSucceeded = false,
+                failure = pollTerminalFailure,
+            )
+        }
+
+        // Step 5: Final local refresh of archived emails into the active mail list window.
+        onProgress(
+            RemotePullProgress(
+                phase = RemotePullPhase.REFRESHING_MAILS,
+                targetCount = watchedIds.size,
+                triggeredCount = triggeredCount,
+                completedCount = completedIds.size,
+            ),
+        )
+        val finalRefresh = runLocalRefreshBestEffort(query, expectedIdentity)
+        if (finalRefresh.authFailed) {
+            return RemotePullResult(
+                status = RemotePullStatus.AUTH_REQUIRED,
+                triggeredCount = triggeredCount,
+                alreadySyncingCount = alreadyRunningSources.size,
+                completedCount = completedIds.size,
+                failedTriggerCount = failedTriggerCount,
+                skippedCount = skippedCount,
+                localRefreshSucceeded = false,
+                failure = AppFailure.Authentication,
+            )
+        }
+        if (isTlsFailure(finalRefresh.failure)) {
+            return RemotePullResult(
+                status = RemotePullStatus.FAILED,
+                triggeredCount = triggeredCount,
+                alreadySyncingCount = alreadyRunningSources.size,
+                completedCount = completedIds.size,
+                failedTriggerCount = failedTriggerCount,
+                skippedCount = skippedCount,
+                localRefreshSucceeded = false,
+                failure = finalRefresh.failure,
+            )
+        }
+
+        val allWatchedCompleted = completedIds.size == watchedIds.size
+        val finalStatus = when {
+            allWatchedCompleted && failedTriggerCount == 0 -> RemotePullStatus.COMPLETED
+            allWatchedCompleted -> RemotePullStatus.COMPLETED_PARTIAL
+            else -> RemotePullStatus.TIMED_OUT_REFRESHED
+        }
+        return RemotePullResult(
+            status = finalStatus,
+            triggeredCount = triggeredCount,
+            alreadySyncingCount = alreadyRunningSources.size,
+            completedCount = completedIds.size,
+            failedTriggerCount = failedTriggerCount,
+            skippedCount = skippedCount,
+            localRefreshSucceeded = finalRefresh.succeeded,
+            localPartialSources = finalRefresh.partialSources,
+            failure = finalRefresh.failure,
+        )
+    }
+
+    private data class SourceSyncBaseline(
+        val lastSyncFinishedAt: String?,
+        val lastSyncFinishedInstant: Instant?,
+        var sawSyncing: Boolean,
+    )
+
+    private data class TriggerGlobalStop(
+        val reason: RemoteSyncTriggerFailureReason,
+        val retryAfterSeconds: Long? = null,
+        val failure: AppFailure? = null,
+    )
+
+    private data class TriggerBatchResult(
+        val outcomes: List<Pair<SourceSummary, TriggerSourceSyncOutcome?>>,
+        val globalStop: TriggerGlobalStop?,
+    )
+
+    private data class LocalRefreshOutcome(
+        val succeeded: Boolean,
+        val partialSources: Int = 0,
+        val authFailed: Boolean = false,
+        val failure: AppFailure? = null,
+    )
+
+    private fun buildGlobalStopPullResult(
+        stop: TriggerGlobalStop,
+        triggeredCount: Int,
+        alreadySyncingCount: Int,
+        failedTriggerCount: Int,
+        skippedCount: Int,
+    ): RemotePullResult {
+        if (isTlsFailure(stop.failure)) {
+            return RemotePullResult(
+                status = RemotePullStatus.FAILED,
+                triggeredCount = triggeredCount,
+                alreadySyncingCount = alreadySyncingCount,
+                completedCount = 0,
+                failedTriggerCount = failedTriggerCount,
+                skippedCount = skippedCount,
+                localRefreshSucceeded = false,
+                failure = stop.failure,
+            )
+        }
+        val status = when (stop.reason) {
+            RemoteSyncTriggerFailureReason.AUTH_REQUIRED -> RemotePullStatus.AUTH_REQUIRED
+            RemoteSyncTriggerFailureReason.RATE_LIMITED -> RemotePullStatus.RATE_LIMITED
+            RemoteSyncTriggerFailureReason.OFFLINE -> RemotePullStatus.OFFLINE
+            else -> RemotePullStatus.FAILED
+        }
+        val failure = when (status) {
+            RemotePullStatus.AUTH_REQUIRED -> AppFailure.Authentication
+            RemotePullStatus.RATE_LIMITED -> {
+                val retryAt = stop.retryAfterSeconds?.let { seconds ->
+                    try {
+                        Instant.ofEpochMilli(remoteSyncClockMillis()).plusSeconds(seconds)
+                    } catch (_: DateTimeException) {
+                        null
+                    } catch (_: ArithmeticException) {
+                        null
+                    }
+                }
+                AppFailure.RateLimited(retryAt)
+            }
+            RemotePullStatus.OFFLINE -> AppFailure.Network
+            else -> stop.failure ?: mapTriggerReasonToAppFailure(stop.reason)
+        }
+        return RemotePullResult(
+            status = status,
+            triggeredCount = triggeredCount,
+            alreadySyncingCount = alreadySyncingCount,
+            completedCount = 0,
+            failedTriggerCount = failedTriggerCount,
+            skippedCount = skippedCount,
+            localRefreshSucceeded = false,
+            failure = failure,
+        )
+    }
+
+    private suspend fun triggerSourceBatch(
+        sources: List<SourceSummary>,
+        expectedIdentity: IdentityKey,
+    ): TriggerBatchResult {
+        if (sources.isEmpty()) {
+            return TriggerBatchResult(emptyList(), globalStop = null)
+        }
+        val first = sources.first()
+        currentCoroutineContext().ensureActive()
+        val firstOutcome = api.triggerSourceSync(requireMatchingCurrentStamp(expectedIdentity), first.id)
+        if (firstOutcome is TriggerSourceSyncOutcome.Failed && shouldShortCircuitTrigger(firstOutcome)) {
+            val outcomes = ArrayList<Pair<SourceSummary, TriggerSourceSyncOutcome?>>(sources.size)
+            outcomes += first to firstOutcome
+            for (index in 1 until sources.size) {
+                outcomes += sources[index] to null
+            }
+            return TriggerBatchResult(
+                outcomes = outcomes,
+                globalStop = TriggerGlobalStop(
+                    reason = firstOutcome.reason,
+                    retryAfterSeconds = firstOutcome.retryAfterSeconds,
+                    failure = firstOutcome.failure,
+                ),
+            )
+        }
+
+        val remaining = sources.drop(1)
+        if (remaining.isEmpty()) {
+            return TriggerBatchResult(
+                outcomes = listOf(first to firstOutcome),
+                globalStop = null,
+            )
+        }
+
+        val globalStop = AtomicReference<TriggerGlobalStop?>(null)
+        val semaphore = Semaphore(REMOTE_SYNC_TRIGGER_CONCURRENCY)
+        val restOutcomes = coroutineScope {
+            remaining.map { source ->
+                async {
+                    if (globalStop.get() != null) {
+                        return@async source to null
+                    }
+                    semaphore.withPermit {
+                        if (globalStop.get() != null) {
+                            return@withPermit source to null
+                        }
+                        currentCoroutineContext().ensureActive()
+                        val outcome = api.triggerSourceSync(requireMatchingCurrentStamp(expectedIdentity), source.id)
+                        if (outcome is TriggerSourceSyncOutcome.Failed && shouldShortCircuitTrigger(outcome)) {
+                            val candidate = TriggerGlobalStop(
+                                reason = outcome.reason,
+                                retryAfterSeconds = outcome.retryAfterSeconds,
+                                failure = outcome.failure,
+                            )
+                            globalStop.updateAndGet { current -> mergeGlobalStop(current, candidate) }
+                        }
+                        source to outcome
+                    }
+                }
+            }.awaitAll()
+        }
+
+        val allOutcomes = ArrayList<Pair<SourceSummary, TriggerSourceSyncOutcome?>>(sources.size)
+        allOutcomes += first to firstOutcome
+        allOutcomes += restOutcomes
+        return TriggerBatchResult(
+            outcomes = allOutcomes,
+            globalStop = globalStop.get(),
+        )
+    }
+
+    private fun mergeGlobalStop(
+        existing: TriggerGlobalStop?,
+        incoming: TriggerGlobalStop,
+    ): TriggerGlobalStop = when {
+        existing == null -> incoming
+        existing.reason == RemoteSyncTriggerFailureReason.AUTH_REQUIRED -> existing
+        incoming.reason == RemoteSyncTriggerFailureReason.AUTH_REQUIRED -> incoming
+        else -> existing
+    }
+
+    private suspend fun runLocalRefreshBestEffort(
+        query: ListQuery,
+        expectedIdentity: IdentityKey,
+    ): LocalRefreshOutcome = try {
+        val session = synchronized(sessionLock) {
+            if (activeSession.query == query) {
+                activeSession
+            } else {
+                QuerySession(query).also { activeSession = it }
+            }
+        }
+        val partialSources = session.mutex.withLock {
+            val stamp = requireMatchingCurrentStamp(expectedIdentity)
+            resetIfIdentityChanged(session, stamp)
+            when {
+                session.query.cachedOnly -> refreshCached(session, stamp)
+                session.query.mailbox != null -> refreshMailboxSearch(session, stamp)
+                else -> refreshMergedSources(session, stamp)
+            }
+            session.flow.value.failedSources.size
+        }
+        LocalRefreshOutcome(succeeded = true, partialSources = partialSources)
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (stale: StaleSessionException) {
+        throw stale
+    } catch (failure: AppFailureException) {
+        LocalRefreshOutcome(
+            succeeded = false,
+            authFailed = failure.failure == AppFailure.Authentication,
+            failure = failure.failure,
+        )
+    } catch (_: Exception) {
+        LocalRefreshOutcome(succeeded = false)
+    }
+
+    private fun shouldShortCircuitTrigger(outcome: TriggerSourceSyncOutcome.Failed): Boolean = when {
+        outcome.reason == RemoteSyncTriggerFailureReason.AUTH_REQUIRED -> true
+        outcome.reason == RemoteSyncTriggerFailureReason.RATE_LIMITED -> true
+        outcome.reason == RemoteSyncTriggerFailureReason.OFFLINE -> true
+        isTlsFailure(outcome.failure) -> true
+        else -> false
+    }
+
+    private fun isTlsFailure(failure: AppFailure?): Boolean =
+        failure == AppFailure.ServerTls || failure == AppFailure.ClientTlsUncertain
+
+    private fun isValidOpaqueSourceId(sourceId: String): Boolean =
+        sourceId.isNotBlank() && sourceId != "." && sourceId != ".."
+
+    private fun isLivePollableProvider(provider: String?): Boolean {
+        val normalized = provider?.trim()?.lowercase(Locale.ROOT) ?: return true
+        return normalized !in NON_POLLABLE_PROVIDERS
+    }
+
+    private fun hasTimestampAdvanced(
+        baselineRaw: String?,
+        baselineInstant: Instant?,
+        currentRaw: String?,
+    ): Boolean {
+        if (currentRaw.isNullOrBlank()) return false
+        val currentInstant = parseServerInstant(currentRaw)
+        if (baselineInstant != null && currentInstant != null) {
+            return currentInstant.isAfter(baselineInstant)
+        }
+        return baselineRaw == null || currentRaw != baselineRaw
+    }
+
+    private fun mapAppFailureToPullStatus(failure: AppFailure): RemotePullStatus = when (failure) {
+        AppFailure.Authentication -> RemotePullStatus.AUTH_REQUIRED
+        AppFailure.CapabilityDenied -> RemotePullStatus.PERMISSION_DENIED
+        AppFailure.Network -> RemotePullStatus.OFFLINE
+        is AppFailure.RateLimited -> RemotePullStatus.RATE_LIMITED
+        else -> RemotePullStatus.FAILED
+    }
+
+    private fun mapTriggerReasonToAppFailure(reason: RemoteSyncTriggerFailureReason): AppFailure? = when (reason) {
+        RemoteSyncTriggerFailureReason.AUTH_REQUIRED -> AppFailure.Authentication
+        RemoteSyncTriggerFailureReason.PERMISSION_DENIED -> AppFailure.CapabilityDenied
+        RemoteSyncTriggerFailureReason.NOT_FOUND -> AppFailure.ResourceUnconfirmed
+        RemoteSyncTriggerFailureReason.RATE_LIMITED -> AppFailure.RateLimited(null)
+        RemoteSyncTriggerFailureReason.OFFLINE -> AppFailure.Network
+        RemoteSyncTriggerFailureReason.SERVER_ERROR -> AppFailure.Server
+        RemoteSyncTriggerFailureReason.UNSUPPORTED_SOURCE,
+        RemoteSyncTriggerFailureReason.CLIENT_ERROR,
+        RemoteSyncTriggerFailureReason.UNKNOWN,
+        -> null
     }
 
     override suspend fun deleteMails(mailIds: List<String>): BatchDeleteResult {
@@ -877,8 +1603,27 @@ class DefaultMailRepository(
         const val FOREGROUND_MAX_MIME_BYTES: Long = 128L * MIB
         private const val MIME_PIPE_BUFFER_BYTES: Long = 128L * KIB
         private const val DELETE_CONCURRENCY: Int = 3
+        private const val REMOTE_SYNC_TRIGGER_CONCURRENCY: Int = 3
         private const val DELETE_CACHE_BATCH_ROWS: Int = 25
         private const val SQLITE_BIND_CHUNK_SIZE: Int = 500
+        const val DEFAULT_INITIAL_POLL_DELAY_MILLIS: Long = 1_200L
+        const val DEFAULT_POLL_INTERVAL_MILLIS: Long = 1_500L
+        const val DEFAULT_MAX_POLL_WINDOW_MILLIS: Long = 20_000L
+        const val DEFAULT_INTERMEDIATE_REFRESH_INTERVAL_MILLIS: Long = 3_500L
+        private val NON_POLLABLE_PROVIDERS: Set<String> = setOf(
+            "pst_import",
+            "eml_import",
+            "mbox_import",
+            "smtp_journaling",
+        )
+        private val ALREADY_SYNCING_STATUSES: Set<String> = setOf(
+            "syncing",
+            "importing",
+        )
+        private val ELIGIBLE_TRIGGER_STATUSES: Set<String> = setOf(
+            "active",
+            "error",
+        )
 
         private suspend fun reclaimDeletedCacheRowsOnly(
             cacheManager: DefaultCacheManager,

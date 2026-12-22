@@ -171,6 +171,27 @@
     <string name="sync_action_retry_failed_sources">Retry failed sources</string>
     <string name="sync_action_resync_all">Resync all</string>
     <string name="sync_action_open_connection_settings">Open connection settings</string>
+    <string name="sync_status_pulling_remote">Fetching new mail</string>
+    <string name="sync_action_pull_new_mail">Fetch new mail</string>
+    <string name="sync_action_pulling_new_mail">Fetching new mail…</string>
+    <string name="sync_action_pull_new_mail_hint">Ask the server to pull latest mail from mailboxes now (faster verification codes).</string>
+    <string name="sync_detail_pull_loading_sources">Checking active mailboxes on the server…</string>
+    <string name="sync_detail_pull_triggering">Requesting the server to pull latest mail from mailboxes…</string>
+    <string name="sync_detail_pull_triggering_count">Requesting the server to pull mail from %1$d mailbox(es)…</string>
+    <string name="sync_detail_pull_waiting">Waiting for server mailbox sync…</string>
+    <string name="sync_detail_pull_waiting_count">Waiting for server mailbox sync (%1$d/%2$d)…</string>
+    <string name="sync_detail_pull_refreshing">Refreshing newly arrived mail into the app…</string>
+    <string name="sync_pull_completed">Pulled %1$d source(s) and refreshed mail</string>
+    <string name="sync_pull_completed_refreshed">Mail list refreshed</string>
+    <string name="sync_pull_completed_refresh_failed">Server sync finished, but refreshing the list failed</string>
+    <string name="sync_pull_partial">Pulled %1$d source(s); %2$d could not be triggered</string>
+    <string name="sync_pull_timed_out_refreshed">Server is still syncing mailboxes; refreshed current list</string>
+    <string name="sync_pull_timed_out_refresh_failed">Server is still syncing mailboxes; try refreshing again shortly</string>
+    <string name="sync_pull_no_eligible_refreshed">No active mailboxes to pull remotely; refreshed local list</string>
+    <string name="sync_pull_no_eligible">No active mailboxes available for remote pull</string>
+    <string name="sync_pull_error_permission_denied">Current token lacks permission to trigger remote sync (sync:ingestion).</string>
+    <string name="sync_pull_error_rate_limited">Too many sync requests. Please try again shortly.</string>
+    <string name="sync_pull_error_offline">Cannot reach server to fetch new mail.</string>
 
     <!-- Inline quick search -->
     <string name="quick_search_scope_online">Server search · ~%1$d results</string>

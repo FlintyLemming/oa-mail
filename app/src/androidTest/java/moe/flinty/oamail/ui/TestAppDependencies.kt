@@ -54,6 +54,9 @@ import moe.flinty.oamail.mail.MailRepository
 import moe.flinty.oamail.mail.MailSummary
 import moe.flinty.oamail.mail.MailWindow
 import moe.flinty.oamail.mail.MetadataCompleteness
+import moe.flinty.oamail.mail.RemotePullProgress
+import moe.flinty.oamail.mail.RemotePullResult
+import moe.flinty.oamail.mail.RemotePullStatus
 import moe.flinty.oamail.mail.SearchPage
 import moe.flinty.oamail.mail.SearchQuery
 import moe.flinty.oamail.mail.SearchRepository
@@ -214,12 +217,15 @@ class FakeMailRepository(
     var refreshFailure: AppFailure? = null
     var refreshGate: CompletableDeferred<Unit>? = null
     var deleteGate: CompletableDeferred<Unit>? = null
+    var pullNewEmailsGate: CompletableDeferred<Unit>? = null
+    var pullNewEmailsHandler: (suspend (ListQuery, suspend (RemotePullProgress) -> Unit) -> RemotePullResult)? = null
     var defaultDeleteFailure: MailDeleteFailureReason? = null
     var deleteFailuresById: Map<String, MailDeleteFailureReason> = emptyMap()
     val deleteCalls = mutableListOf<List<String>>()
     var failedSources: Set<String> = emptySet()
     val refreshCalls = AtomicInteger()
     val retryFailedCalls = AtomicInteger()
+    val pullNewEmailsCalls = AtomicInteger()
     val loadNextCalls = AtomicInteger()
     val readAllCachedCalls = AtomicInteger()
     val queries = mutableListOf<ListQuery>()
@@ -297,6 +303,27 @@ class FakeMailRepository(
             }
         }
         return BatchDeleteResult(deletedIds = deleted, failedById = failed)
+    }
+
+    override suspend fun pullNewEmails(
+        query: ListQuery,
+        onProgress: suspend (RemotePullProgress) -> Unit,
+    ): RemotePullResult {
+        pullNewEmailsCalls.incrementAndGet()
+        val handler = pullNewEmailsHandler
+        if (handler != null) {
+            return handler(query, onProgress)
+        }
+        pullNewEmailsGate?.await()
+        sessions.getOrPut(query) { MutableStateFlow(MailWindow(emptyList(), emptySet(), false, true)) }.value =
+            MailWindow(items, failedSources, true, true)
+        return RemotePullResult(
+            status = RemotePullStatus.COMPLETED,
+            triggeredCount = 1,
+            completedCount = 1,
+            localRefreshSucceeded = true,
+            localPartialSources = failedSources.size,
+        )
     }
 
     override suspend fun fetchMime(key: MailKey, priority: FetchPriority): FetchedMime = throw AppFailureException(AppFailure.Network)

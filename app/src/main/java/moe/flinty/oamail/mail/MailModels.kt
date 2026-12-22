@@ -4,12 +4,56 @@ import java.time.Instant
 import java.time.OffsetDateTime
 import java.time.format.DateTimeFormatter
 import java.time.format.ResolverStyle
+import moe.flinty.oamail.core.AppFailure
 import moe.flinty.oamail.core.AttachmentPresence
 import moe.flinty.oamail.core.MailKey
 
 data class SourceSummary(
     val id: String,
     val name: String,
+    val provider: String? = null,
+    val status: String? = null,
+    val mergedIntoId: String? = null,
+    val lastSyncStartedAt: String? = null,
+    val lastSyncFinishedAt: String? = null,
+)
+
+enum class RemotePullPhase {
+    LOADING_SOURCES,
+    TRIGGERING_SOURCES,
+    WAITING_REMOTE_SYNC,
+    REFRESHING_MAILS,
+}
+
+data class RemotePullProgress(
+    val phase: RemotePullPhase,
+    val targetCount: Int = 0,
+    val triggeredCount: Int = 0,
+    val completedCount: Int = 0,
+)
+
+enum class RemotePullStatus {
+    COMPLETED,
+    COMPLETED_PARTIAL,
+    TIMED_OUT_REFRESHED,
+    NO_ELIGIBLE_SOURCES,
+    PERMISSION_DENIED,
+    RATE_LIMITED,
+    AUTH_REQUIRED,
+    OFFLINE,
+    FAILED,
+}
+
+data class RemotePullResult(
+    val status: RemotePullStatus,
+    val triggeredCount: Int = 0,
+    val alreadySyncingCount: Int = 0,
+    val completedCount: Int = 0,
+    val failedTriggerCount: Int = 0,
+    val skippedCount: Int = 0,
+    val localRefreshSucceeded: Boolean = false,
+    val localPartialSources: Int = 0,
+    val failure: AppFailure? = null,
 )
 
 enum class MetadataCompleteness {

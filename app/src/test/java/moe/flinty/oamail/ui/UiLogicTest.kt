@@ -28,6 +28,9 @@ import moe.flinty.oamail.mail.ListQuery
 import moe.flinty.oamail.mail.MailDeleteFailureReason
 import moe.flinty.oamail.mail.MailSummary
 import moe.flinty.oamail.mail.MetadataCompleteness
+import moe.flinty.oamail.mail.RemotePullPhase
+import moe.flinty.oamail.mail.RemotePullProgress
+import moe.flinty.oamail.mail.RemotePullStatus
 import moe.flinty.oamail.mail.SourceSummary
 import moe.flinty.oamail.mail.cachedBodyPreview
 import moe.flinty.oamail.prefetch.PrefetchStatusSnapshot
@@ -59,6 +62,7 @@ import moe.flinty.oamail.ui.mail.resolveSwipeDragAxis
 import moe.flinty.oamail.ui.mail.shouldCommitSwipe
 import moe.flinty.oamail.ui.mail.shouldRevealTopPrepend
 import moe.flinty.oamail.ui.mail.syncStatusBadgeColors
+import moe.flinty.oamail.ui.mail.syncStatusTitleRes
 import moe.flinty.oamail.ui.settings.SettingCategory
 import moe.flinty.oamail.ui.settings.SettingsCatalog
 import moe.flinty.oamail.ui.settings.iconColors
@@ -709,6 +713,44 @@ class UiLogicTest {
         assertEquals(R.string.mail_delete_error_network, mailDeleteFailureMessage(MailDeleteFailureReason.NETWORK))
         assertEquals(R.string.mail_delete_error_server, mailDeleteFailureMessage(MailDeleteFailureReason.SERVER_ERROR))
         assertEquals(R.string.mail_delete_error_other, mailDeleteFailureMessage(MailDeleteFailureReason.OTHER))
+    }
+
+    @Test
+    fun remotePullFailureMessageAndSyncStatusTitleDifferentiateRemotePull() {
+        assertEquals(
+            R.string.sync_pull_error_permission_denied,
+            remotePullFailureMessage(RemotePullStatus.PERMISSION_DENIED),
+        )
+        assertEquals(
+            R.string.sync_pull_error_rate_limited,
+            remotePullFailureMessage(RemotePullStatus.RATE_LIMITED),
+        )
+        assertEquals(
+            R.string.error_authentication,
+            remotePullFailureMessage(RemotePullStatus.AUTH_REQUIRED),
+        )
+        assertEquals(
+            R.string.sync_pull_error_offline,
+            remotePullFailureMessage(RemotePullStatus.OFFLINE),
+        )
+        assertEquals(
+            R.string.error_server,
+            remotePullFailureMessage(RemotePullStatus.FAILED, AppFailure.Server),
+        )
+        assertEquals(
+            R.string.sync_status_syncing,
+            syncStatusTitleRes(MailSyncStatus.Syncing(SyncTriggerSource.MANUAL, lastSyncedAtMillis = null)),
+        )
+        assertEquals(
+            R.string.sync_status_pulling_remote,
+            syncStatusTitleRes(
+                MailSyncStatus.Syncing(
+                    source = SyncTriggerSource.MANUAL,
+                    lastSyncedAtMillis = null,
+                    remotePull = RemotePullProgress(RemotePullPhase.WAITING_REMOTE_SYNC, targetCount = 2),
+                ),
+            ),
+        )
     }
 
     private fun stubIdentityServices(id: IdentityKey): IdentityServices = object : IdentityServices {

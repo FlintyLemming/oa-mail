@@ -44,6 +44,16 @@ class MetadataDecoder(
         json.array {
             var id: String? = null
             var name: String? = null
+            var providerSeen = false
+            var provider: String? = null
+            var statusSeen = false
+            var status: String? = null
+            var mergedIntoIdSeen = false
+            var mergedIntoId: String? = null
+            var lastSyncStartedAtSeen = false
+            var lastSyncStartedAt: String? = null
+            var lastSyncFinishedAtSeen = false
+            var lastSyncFinishedAt: String? = null
             json.obj { field ->
                 when (field) {
                     "id" -> {
@@ -54,12 +64,42 @@ class MetadataDecoder(
                         requireJson(name == null)
                         name = json.string()
                     }
+                    "provider" -> {
+                        requireJson(!providerSeen)
+                        providerSeen = true
+                        provider = json.nullableString()
+                    }
+                    "status" -> {
+                        requireJson(!statusSeen)
+                        statusSeen = true
+                        status = json.nullableString()
+                    }
+                    "mergedIntoId" -> {
+                        requireJson(!mergedIntoIdSeen)
+                        mergedIntoIdSeen = true
+                        mergedIntoId = json.nullableString()
+                    }
+                    "lastSyncStartedAt" -> {
+                        requireJson(!lastSyncStartedAtSeen)
+                        lastSyncStartedAtSeen = true
+                        lastSyncStartedAt = json.nullableString()
+                    }
+                    "lastSyncFinishedAt" -> {
+                        requireJson(!lastSyncFinishedAtSeen)
+                        lastSyncFinishedAtSeen = true
+                        lastSyncFinishedAt = json.nullableString()
+                    }
                     else -> json.skip()
                 }
             }
             items += SourceDto(
                 id = id ?: corruptJson(),
                 name = name ?: corruptJson(),
+                provider = provider,
+                status = status,
+                mergedIntoId = mergedIntoId,
+                lastSyncStartedAt = lastSyncStartedAt,
+                lastSyncFinishedAt = lastSyncFinishedAt,
             ).toSummary()
         }
         items

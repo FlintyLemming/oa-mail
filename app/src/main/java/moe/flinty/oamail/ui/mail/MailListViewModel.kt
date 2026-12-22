@@ -29,6 +29,10 @@ import moe.flinty.oamail.mail.MailSummary
 import moe.flinty.oamail.mail.MailWindow
 import moe.flinty.oamail.mail.MergedSourcePager
 import moe.flinty.oamail.mail.PreloadedCachedPage
+import moe.flinty.oamail.mail.RemotePullPhase
+import moe.flinty.oamail.mail.RemotePullProgress
+import moe.flinty.oamail.mail.RemotePullResult
+import moe.flinty.oamail.mail.RemotePullStatus
 import moe.flinty.oamail.mail.SearchQuery
 import moe.flinty.oamail.mail.SearchRepository
 import moe.flinty.oamail.mail.SearchScope
@@ -42,6 +46,7 @@ import moe.flinty.oamail.state.ReadStateStore
 import moe.flinty.oamail.state.UndoReadToken
 import moe.flinty.oamail.state.normalizeSenderAddress
 import moe.flinty.oamail.ui.UiError
+import moe.flinty.oamail.ui.remotePullFailureMessage
 import moe.flinty.oamail.ui.toUiError
 
 @Immutable
@@ -122,6 +127,22 @@ sealed interface MailListEvent {
         val reason: MailDeleteFailureReason,
     ) : MailListEvent
     data class BatchDeleteFailed(val reason: MailDeleteFailureReason) : MailListEvent
+    data class RemotePullCompleted(
+        val syncedSourcesCount: Int,
+        val localRefreshSucceeded: Boolean,
+    ) : MailListEvent
+    data class RemotePullPartial(
+        val completedCount: Int,
+        val failedCount: Int,
+    ) : MailListEvent
+    data class RemotePullTimedOutRefreshed(
+        val localRefreshSucceeded: Boolean,
+    ) : MailListEvent
+    data class RemotePullNoEligibleSources(
+        val localRefreshSucceeded: Boolean,
+    ) : MailListEvent
+    data object RemotePullPermissionDenied : MailListEvent
+    data object RemotePullRateLimited : MailListEvent
     data class Failed(val error: UiError) : MailListEvent
 }
 
@@ -230,6 +251,82 @@ class MailListViewModel(
 
     fun retryFailedSources() {
         retryFailedSourcesInternal(SyncTriggerSource.MANUAL)
+    }
+
+    /**
+     * Triggers an active remote mailbox sync on OpenArchiver (`POST /ingestion-sources/{id}/sync`)
+     * for eligible sources and quickly refreshes newly arrived emails into the inbox.
+     */
+    fun pullNewEmails() {
+        val currentState = stateFlow.value
+        val query = currentState.query
+        val previousStatus = currentState.syncStatus
+        val qGen = queryGeneration
+        val sGen = ++syncGeneration
+        syncJob?.cancel()
+        networkRetryJob?.cancel()
+        networkRetryJob = null
+        recentBadgeDecayJob?.cancel()
+
+        syncJob = viewModelScope.launch {
+            val initialProgress = RemotePullProgress(phase = RemotePullPhase.LOADING_SOURCES)
+            stateFlow.update { current ->
+                current.copy(
+                    loading = !current.initialized,
+                    error = null,
+                    loadMoreError = null,
+                    syncStatus = MailSyncStatus.Syncing(
+                        source = SyncTriggerSource.MANUAL,
+                        lastSyncedAtMillis = lastKnownSyncedAtMillis,
+                        remotePull = initialProgress,
+                    ),
+                )
+            }
+            try {
+                // Ensure the repository session for [query] is active so intermediate and final
+                // refreshes populate this flow without blanking cached rows before data arrives.
+                val flow = mailRepository.list(query)
+                val result = mailRepository.pullNewEmails(query = query) { progress ->
+                    if (qGen != queryGeneration || sGen != syncGeneration) return@pullNewEmails
+                    stateFlow.update { current ->
+                        if (qGen != queryGeneration || sGen != syncGeneration) return@update current
+                        current.copy(
+                            syncStatus = MailSyncStatus.Syncing(
+                                source = SyncTriggerSource.MANUAL,
+                                lastSyncedAtMillis = lastKnownSyncedAtMillis,
+                                remotePull = progress,
+                            ),
+                        )
+                    }
+                }
+                if (qGen != queryGeneration || sGen != syncGeneration) return@launch
+                applyRemotePullResult(
+                    query = query,
+                    flow = flow,
+                    previousStatus = previousStatus,
+                    result = result,
+                    expectedQueryGen = qGen,
+                    expectedSyncGen = sGen,
+                )
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                if (qGen != queryGeneration || sGen != syncGeneration) return@launch
+                val uiError = failure.toUiError()
+                val isOffline = uiError.failure == AppFailure.Network
+                val nextStatus = failureToSyncStatus(uiError, lastKnownSyncedAtMillis)
+                stateFlow.update { current ->
+                    current.copy(
+                        loading = false,
+                        initialized = true,
+                        offline = isOffline,
+                        error = if (isOffline && current.items.isNotEmpty()) null else uiError,
+                        syncStatus = nextStatus,
+                    )
+                }
+                eventChannel.send(MailListEvent.Failed(uiError))
+            }
+        }
     }
 
     fun setQuery(query: ListQuery) {
@@ -1406,6 +1503,223 @@ class MailListViewModel(
         val loaded = runCatchingSuspend { loadPreviews(missing) }.orEmpty()
         if (loaded.isNotEmpty()) stateFlow.update { it.copy(previews = it.previews + loaded) }
     }
+
+    private suspend fun applyRemotePullResult(
+        query: ListQuery,
+        flow: Flow<MailWindow>,
+        previousStatus: MailSyncStatus,
+        result: RemotePullResult,
+        expectedQueryGen: Long,
+        expectedSyncGen: Long,
+    ) {
+        var refreshedWindow: MailWindow? = null
+        var needsCollectorAttach = false
+
+        activeSyncUpdates++
+        try {
+            if (result.localRefreshSucceeded) {
+                val candidate = flow.first()
+                if (expectedQueryGen != queryGeneration || expectedSyncGen != syncGeneration) return
+                val hasPopulatedWindow = flow === displayedFlow ||
+                    candidate.items.isNotEmpty() ||
+                    candidate.endReached ||
+                    candidate.failedSources.isNotEmpty() ||
+                    candidate.orderingComplete
+                if (hasPopulatedWindow) {
+                    refreshedWindow = candidate
+                    if (usingCachedPaging) {
+                        loadMoreJob?.cancel()
+                        loadMoreJob = null
+                        usingCachedPaging = false
+                        cachedOffset = 0
+                    }
+                    needsCollectorAttach = flow !== displayedFlow
+                    if (needsCollectorAttach) {
+                        collectJob?.cancel()
+                        displayedFlow = flow
+                    }
+                    displayedQuery = query
+                }
+            }
+
+            val effectivePartialSources = maxOf(
+                result.localPartialSources,
+                refreshedWindow?.failedSources?.size ?: 0,
+            )
+
+            val nextStatus: MailSyncStatus = when (result.status) {
+                RemotePullStatus.COMPLETED,
+                RemotePullStatus.COMPLETED_PARTIAL,
+                RemotePullStatus.TIMED_OUT_REFRESHED,
+                -> if (result.localRefreshSucceeded) {
+                    if (effectivePartialSources > 0) {
+                        MailSyncStatus.PartialFailure(effectivePartialSources, lastKnownSyncedAtMillis)
+                    } else {
+                        val now = clockMillis()
+                        lastKnownSyncedAtMillis = now
+                        MailSyncStatus.Synced(syncedAtMillis = now, recent = true)
+                    }
+                } else {
+                    val uiError = remotePullError(RemotePullStatus.FAILED, result.failure)
+                    failureToSyncStatus(uiError, lastKnownSyncedAtMillis)
+                }
+
+                RemotePullStatus.NO_ELIGIBLE_SOURCES -> if (result.localRefreshSucceeded) {
+                    if (effectivePartialSources > 0) {
+                        MailSyncStatus.PartialFailure(effectivePartialSources, lastKnownSyncedAtMillis)
+                    } else {
+                        val now = clockMillis()
+                        lastKnownSyncedAtMillis = now
+                        MailSyncStatus.Synced(syncedAtMillis = now, recent = true)
+                    }
+                } else {
+                    restoreStatusAfterNonFatalPull(
+                        previous = previousStatus,
+                        fallbackError = UiError(R.string.sync_pull_no_eligible, result.failure),
+                    )
+                }
+
+                RemotePullStatus.PERMISSION_DENIED -> restoreStatusAfterNonFatalPull(
+                    previous = previousStatus,
+                    fallbackError = remotePullError(RemotePullStatus.PERMISSION_DENIED, AppFailure.CapabilityDenied),
+                )
+
+                RemotePullStatus.RATE_LIMITED -> restoreStatusAfterNonFatalPull(
+                    previous = previousStatus,
+                    fallbackError = remotePullError(
+                        RemotePullStatus.RATE_LIMITED,
+                        result.failure ?: AppFailure.RateLimited(null),
+                    ),
+                )
+
+                RemotePullStatus.AUTH_REQUIRED -> MailSyncStatus.AuthRequired(lastKnownSyncedAtMillis)
+
+                RemotePullStatus.OFFLINE -> MailSyncStatus.Offline(lastKnownSyncedAtMillis)
+
+                RemotePullStatus.FAILED -> {
+                    val uiError = remotePullError(RemotePullStatus.FAILED, result.failure)
+                    failureToSyncStatus(uiError, lastKnownSyncedAtMillis)
+                }
+            }
+
+            val isOffline = nextStatus is MailSyncStatus.Offline
+            val statusUiError = (nextStatus as? MailSyncStatus.Error)?.error
+
+            stateFlow.update { current ->
+                val window = refreshedWindow
+                if (window != null) {
+                    val nextTopPrepend = computeTopPrepend(current, window.items, SyncTriggerSource.MANUAL)
+                    val nextSelected = pruneSelectedIdsForBrowse(current, window.items)
+                    current.copy(
+                        items = window.items,
+                        partialSources = window.failedSources,
+                        orderingComplete = window.orderingComplete,
+                        endReached = window.endReached,
+                        loading = false,
+                        loadingMore = false,
+                        initialized = true,
+                        error = null,
+                        loadMoreError = null,
+                        offline = isOffline,
+                        syncStatus = nextStatus,
+                        topPrepend = nextTopPrepend,
+                        selectedIds = nextSelected,
+                    ).withSelectionSummary()
+                } else {
+                    current.copy(
+                        loading = false,
+                        initialized = true,
+                        offline = isOffline,
+                        error = if (isOffline && current.items.isNotEmpty()) null else statusUiError,
+                        syncStatus = nextStatus,
+                    )
+                }
+            }
+
+            if (nextStatus is MailSyncStatus.Synced && nextStatus.recent) {
+                scheduleRecentBadgeDecay(nextStatus.syncedAtMillis)
+            }
+        } finally {
+            activeSyncUpdates--
+        }
+
+        if (needsCollectorAttach) {
+            collectJob = viewModelScope.launch {
+                flow.distinctUntilChanged().collect { nextWindow ->
+                    if (expectedQueryGen == queryGeneration && displayedFlow === flow) {
+                        onOnlineWindow(nextWindow)
+                    }
+                }
+            }
+        }
+
+        val updatedItems = refreshedWindow?.items
+        if (previewsWanted && !updatedItems.isNullOrEmpty()) {
+            viewModelScope.launch { updatePreviews(updatedItems) }
+        }
+
+        if (result.localRefreshSucceeded &&
+            result.status in setOf(
+                RemotePullStatus.COMPLETED,
+                RemotePullStatus.COMPLETED_PARTIAL,
+                RemotePullStatus.TIMED_OUT_REFRESHED,
+            )
+        ) {
+            currentStamp()?.let { stamp ->
+                runCatchingSuspend { prefetchScheduler.trigger(stamp, TriggerReason.MANUAL_REFRESH) }
+            }
+        }
+
+        val event: MailListEvent = when (result.status) {
+            RemotePullStatus.COMPLETED -> MailListEvent.RemotePullCompleted(
+                syncedSourcesCount = result.completedCount,
+                localRefreshSucceeded = result.localRefreshSucceeded,
+            )
+            RemotePullStatus.COMPLETED_PARTIAL -> MailListEvent.RemotePullPartial(
+                completedCount = result.completedCount,
+                failedCount = result.failedTriggerCount,
+            )
+            RemotePullStatus.TIMED_OUT_REFRESHED -> MailListEvent.RemotePullTimedOutRefreshed(
+                localRefreshSucceeded = result.localRefreshSucceeded,
+            )
+            RemotePullStatus.NO_ELIGIBLE_SOURCES -> MailListEvent.RemotePullNoEligibleSources(
+                localRefreshSucceeded = result.localRefreshSucceeded,
+            )
+            RemotePullStatus.PERMISSION_DENIED -> MailListEvent.RemotePullPermissionDenied
+            RemotePullStatus.RATE_LIMITED -> MailListEvent.RemotePullRateLimited
+            RemotePullStatus.AUTH_REQUIRED -> MailListEvent.Failed(
+                UiError(R.string.error_authentication, AppFailure.Authentication),
+            )
+            RemotePullStatus.OFFLINE -> MailListEvent.Failed(
+                UiError(R.string.sync_pull_error_offline, AppFailure.Network),
+            )
+            RemotePullStatus.FAILED -> MailListEvent.Failed(
+                remotePullError(RemotePullStatus.FAILED, result.failure),
+            )
+        }
+        eventChannel.send(event)
+    }
+
+    private fun restoreStatusAfterNonFatalPull(
+        previous: MailSyncStatus,
+        fallbackError: UiError,
+    ): MailSyncStatus = when (previous) {
+        is MailSyncStatus.Syncing -> {
+            val ts = previous.lastSyncedAtMillis ?: lastKnownSyncedAtMillis
+            if (ts != null) {
+                MailSyncStatus.Synced(syncedAtMillis = ts, recent = false)
+            } else {
+                MailSyncStatus.Error(fallbackError, lastSyncedAtMillis = null)
+            }
+        }
+        is MailSyncStatus.Synced -> previous.copy(recent = false)
+        else -> previous
+    }
+
+    private fun remotePullError(status: RemotePullStatus, failure: AppFailure?): UiError = UiError(
+        messageRes = remotePullFailureMessage(status, failure),
+        failure = failure,
+    )
 
     private fun failureToSyncStatus(uiError: UiError, lastSyncedAtMillis: Long?): MailSyncStatus =
         when (uiError.failure) {

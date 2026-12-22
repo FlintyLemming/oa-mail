@@ -25,6 +25,7 @@ import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
 import kotlinx.coroutines.withContext
+import moe.flinty.oamail.R
 import moe.flinty.oamail.attachment.AttachmentExporter
 import moe.flinty.oamail.attachment.AttachmentRepository
 import moe.flinty.oamail.attachment.ShareLeaseStore
@@ -52,6 +53,10 @@ import moe.flinty.oamail.mail.MailWindow
 import moe.flinty.oamail.mail.MetadataCompleteness
 import moe.flinty.oamail.mail.OpenArchiverApi
 import moe.flinty.oamail.mail.PreloadedCachedPage
+import moe.flinty.oamail.mail.RemotePullPhase
+import moe.flinty.oamail.mail.RemotePullProgress
+import moe.flinty.oamail.mail.RemotePullResult
+import moe.flinty.oamail.mail.RemotePullStatus
 import moe.flinty.oamail.mail.SearchPage
 import moe.flinty.oamail.mail.SearchQuery
 import moe.flinty.oamail.mail.SearchRepository
@@ -1568,6 +1573,325 @@ class MailListViewModelTest {
         collectJob.cancel()
     }
 
+    @Test
+    fun pullNewEmailsEmitsLivePhasesPrependsNewMailDecaysRecentBadgeAndTriggersPrefetch() = runTest(testDispatcher) {
+        val initialMail = mail("m-old", sentSeconds = 100)
+        val otpMail = mail("m-otp", subject = "Code: 482916", sentSeconds = 200)
+        var nowMillis = 1_700_000_100_000L
+        val gateTrigger = CompletableDeferred<Unit>()
+        val gateFinish = CompletableDeferred<Unit>()
+
+        lateinit var repo: FakeUnitMailRepository
+        repo = FakeUnitMailRepository(
+            onlineItems = listOf(initialMail),
+            pullNewEmailsHandler = { query, onProgress ->
+                onProgress(RemotePullProgress(RemotePullPhase.LOADING_SOURCES))
+                onProgress(RemotePullProgress(RemotePullPhase.TRIGGERING_SOURCES, targetCount = 2))
+                gateTrigger.await()
+                onProgress(
+                    RemotePullProgress(
+                        phase = RemotePullPhase.WAITING_REMOTE_SYNC,
+                        targetCount = 2,
+                        triggeredCount = 2,
+                        completedCount = 1,
+                    ),
+                )
+                gateFinish.await()
+                onProgress(
+                    RemotePullProgress(
+                        phase = RemotePullPhase.REFRESHING_MAILS,
+                        targetCount = 2,
+                        triggeredCount = 2,
+                        completedCount = 2,
+                    ),
+                )
+                repo.onlineItems = listOf(otpMail, initialMail)
+                repo.publishWindow(query, listOf(otpMail, initialMail))
+                RemotePullResult(
+                    status = RemotePullStatus.COMPLETED,
+                    triggeredCount = 2,
+                    completedCount = 2,
+                    localRefreshSucceeded = true,
+                )
+            },
+        )
+        val prefetch = RecordingPrefetchScheduler()
+        val vm = createMailListVm(
+            mailRepository = repo,
+            prefetchScheduler = prefetch,
+            clockMillis = { nowMillis },
+        )
+        val events = mutableListOf<MailListEvent>()
+        val collectJob = launch { vm.events.collect { events += it } }
+        runCurrent()
+        assertEquals(listOf("m-old"), vm.state.value.items.map { it.key.id })
+        assertTrue(prefetch.triggers.isEmpty())
+
+        nowMillis = 1_700_000_200_000L
+        vm.pullNewEmails()
+        runCurrent()
+
+        val duringTrigger = vm.state.value
+        assertEquals(
+            MailSyncStatus.Syncing(
+                source = SyncTriggerSource.MANUAL,
+                lastSyncedAtMillis = 1_700_000_100_000L,
+                remotePull = RemotePullProgress(RemotePullPhase.TRIGGERING_SOURCES, targetCount = 2),
+            ),
+            duringTrigger.syncStatus,
+        )
+        assertFalse("Remote pull on initialized list should not spin pull-to-refresh overlay", duringTrigger.loading)
+
+        gateTrigger.complete(Unit)
+        runCurrent()
+        assertEquals(
+            MailSyncStatus.Syncing(
+                source = SyncTriggerSource.MANUAL,
+                lastSyncedAtMillis = 1_700_000_100_000L,
+                remotePull = RemotePullProgress(
+                    phase = RemotePullPhase.WAITING_REMOTE_SYNC,
+                    targetCount = 2,
+                    triggeredCount = 2,
+                    completedCount = 1,
+                ),
+            ),
+            vm.state.value.syncStatus,
+        )
+
+        gateFinish.complete(Unit)
+        runCurrent()
+
+        val afterPull = vm.state.value
+        assertEquals(listOf("m-otp", "m-old"), afterPull.items.map { it.key.id })
+        assertEquals(listOf("m-otp"), afterPull.topPrepend?.prependedIds)
+        assertEquals(
+            MailSyncStatus.Synced(syncedAtMillis = nowMillis, recent = true),
+            afterPull.syncStatus,
+        )
+        assertEquals(listOf(TriggerReason.MANUAL_REFRESH), prefetch.triggers)
+        assertEquals(
+            MailListEvent.RemotePullCompleted(syncedSourcesCount = 2, localRefreshSucceeded = true),
+            events.last(),
+        )
+
+        advanceTimeBy(2_500L)
+        runCurrent()
+        assertEquals(
+            MailSyncStatus.Synced(syncedAtMillis = nowMillis, recent = false),
+            vm.state.value.syncStatus,
+        )
+
+        collectJob.cancel()
+    }
+
+    @Test
+    fun pullNewEmailsHandlesAllTerminalAndNonFatalOutcomesCleanly() = runTest(testDispatcher) {
+        val baseMail = mail("m1", sentSeconds = 100)
+        var nowMillis = 1_700_000_100_000L
+        var nextResult = RemotePullResult(status = RemotePullStatus.PERMISSION_DENIED, failure = AppFailure.CapabilityDenied)
+
+        lateinit var repo: FakeUnitMailRepository
+        repo = FakeUnitMailRepository(
+            onlineItems = listOf(baseMail),
+            pullNewEmailsHandler = { query, _ ->
+                if (nextResult.localRefreshSucceeded) {
+                    val failed = if (nextResult.localPartialSources > 0) setOf("src-failed") else emptySet()
+                    repo.publishWindow(query, listOf(baseMail), failedSources = failed)
+                }
+                nextResult
+            },
+        )
+        val vm = createMailListVm(mailRepository = repo, clockMillis = { nowMillis })
+        val events = mutableListOf<MailListEvent>()
+        val collectJob = launch { vm.events.collect { events += it } }
+        runCurrent()
+
+        val initialSyncedAt = nowMillis
+        assertEquals(MailSyncStatus.Synced(initialSyncedAt, recent = true), vm.state.value.syncStatus)
+
+        // 1. PERMISSION_DENIED restores prior Synced (decayed) and emits permission Snackbar.
+        nextResult = RemotePullResult(
+            status = RemotePullStatus.PERMISSION_DENIED,
+            failedTriggerCount = 1,
+            failure = AppFailure.CapabilityDenied,
+        )
+        vm.pullNewEmails()
+        runCurrent()
+        assertEquals(MailSyncStatus.Synced(initialSyncedAt, recent = false), vm.state.value.syncStatus)
+        assertEquals(MailListEvent.RemotePullPermissionDenied, events.removeLast())
+        assertEquals(listOf("m1"), vm.state.value.items.map { it.key.id })
+
+        // 2. RATE_LIMITED restores prior status and emits rate-limited Snackbar.
+        nextResult = RemotePullResult(
+            status = RemotePullStatus.RATE_LIMITED,
+            failedTriggerCount = 1,
+            failure = AppFailure.RateLimited(null),
+        )
+        vm.pullNewEmails()
+        runCurrent()
+        assertEquals(MailSyncStatus.Synced(initialSyncedAt, recent = false), vm.state.value.syncStatus)
+        assertEquals(MailListEvent.RemotePullRateLimited, events.removeLast())
+
+        // 3. NO_ELIGIBLE_SOURCES with localRefreshSucceeded updates timestamp & emits Snackbar.
+        nowMillis += 10_000L
+        nextResult = RemotePullResult(
+            status = RemotePullStatus.NO_ELIGIBLE_SOURCES,
+            skippedCount = 2,
+            localRefreshSucceeded = true,
+        )
+        vm.pullNewEmails()
+        runCurrent()
+        assertEquals(MailSyncStatus.Synced(nowMillis, recent = true), vm.state.value.syncStatus)
+        assertEquals(MailListEvent.RemotePullNoEligibleSources(localRefreshSucceeded = true), events.removeLast())
+
+        // 4. COMPLETED_PARTIAL with localPartialSources marks PartialFailure & emits partial Snackbar.
+        nextResult = RemotePullResult(
+            status = RemotePullStatus.COMPLETED_PARTIAL,
+            triggeredCount = 1,
+            completedCount = 1,
+            failedTriggerCount = 1,
+            localRefreshSucceeded = true,
+            localPartialSources = 1,
+        )
+        vm.pullNewEmails()
+        runCurrent()
+        assertEquals(MailSyncStatus.PartialFailure(1, nowMillis), vm.state.value.syncStatus)
+        assertEquals(MailListEvent.RemotePullPartial(completedCount = 1, failedCount = 1), events.removeLast())
+
+        // 5. TIMED_OUT_REFRESHED with localRefreshSucceeded marks Synced & emits reassuring Snackbar.
+        nowMillis += 10_000L
+        nextResult = RemotePullResult(
+            status = RemotePullStatus.TIMED_OUT_REFRESHED,
+            triggeredCount = 2,
+            completedCount = 1,
+            localRefreshSucceeded = true,
+        )
+        vm.pullNewEmails()
+        runCurrent()
+        assertEquals(MailSyncStatus.Synced(nowMillis, recent = true), vm.state.value.syncStatus)
+        assertEquals(MailListEvent.RemotePullTimedOutRefreshed(localRefreshSucceeded = true), events.removeLast())
+
+        // 6. TIMED_OUT_REFRESHED with !localRefreshSucceeded sets Error & emits fallback Snackbar.
+        nextResult = RemotePullResult(
+            status = RemotePullStatus.TIMED_OUT_REFRESHED,
+            triggeredCount = 2,
+            completedCount = 1,
+            localRefreshSucceeded = false,
+            failure = AppFailure.Server,
+        )
+        vm.pullNewEmails()
+        runCurrent()
+        assertTrue(vm.state.value.syncStatus is MailSyncStatus.Error)
+        assertEquals(MailListEvent.RemotePullTimedOutRefreshed(localRefreshSucceeded = false), events.removeLast())
+
+        // 7. OFFLINE sets Offline preserving items and emits offline Snackbar.
+        nextResult = RemotePullResult(
+            status = RemotePullStatus.OFFLINE,
+            failure = AppFailure.Network,
+        )
+        vm.pullNewEmails()
+        runCurrent()
+        assertEquals(MailSyncStatus.Offline(nowMillis), vm.state.value.syncStatus)
+        assertTrue(vm.state.value.offline)
+        assertEquals(listOf("m1"), vm.state.value.items.map { it.key.id })
+        assertEquals(
+            MailListEvent.Failed(UiError(R.string.sync_pull_error_offline, AppFailure.Network)),
+            events.removeLast(),
+        )
+
+        // 8. AUTH_REQUIRED sets AuthRequired preserving items.
+        nextResult = RemotePullResult(
+            status = RemotePullStatus.AUTH_REQUIRED,
+            failure = AppFailure.Authentication,
+        )
+        vm.pullNewEmails()
+        runCurrent()
+        assertEquals(MailSyncStatus.AuthRequired(nowMillis), vm.state.value.syncStatus)
+        assertEquals(listOf("m1"), vm.state.value.items.map { it.key.id })
+        assertEquals(
+            MailListEvent.Failed(UiError(R.string.error_authentication, AppFailure.Authentication)),
+            events.removeLast(),
+        )
+
+        // 9. FAILED sets Error with redacted message preserving items.
+        nextResult = RemotePullResult(
+            status = RemotePullStatus.FAILED,
+            failure = AppFailure.Gateway,
+        )
+        vm.pullNewEmails()
+        runCurrent()
+        assertTrue(vm.state.value.syncStatus is MailSyncStatus.Error)
+        assertEquals(AppFailure.Gateway, (vm.state.value.syncStatus as MailSyncStatus.Error).error.failure)
+        assertEquals(
+            MailListEvent.Failed(UiError(R.string.error_gateway, AppFailure.Gateway)),
+            events.removeLast(),
+        )
+
+        collectJob.cancel()
+    }
+
+    @Test
+    fun pullNewEmailsFromOfflineColdStartAttachesOnlineFlowAndCancelsCleanlyOnQueryChange() = runTest(testDispatcher) {
+        val cachedMail = mail("c1", sentSeconds = 100)
+        val freshMail = mail("m-fresh", sentSeconds = 200)
+        val pullGate = CompletableDeferred<Unit>()
+        var pullCount = 0
+
+        lateinit var repo: FakeUnitMailRepository
+        repo = FakeUnitMailRepository(
+            cachedItems = listOf(cachedMail),
+            onlineItems = listOf(freshMail, cachedMail),
+            refreshFailure = AppFailure.Network,
+            pullNewEmailsHandler = { query, onProgress ->
+                pullCount++
+                onProgress(RemotePullProgress(RemotePullPhase.WAITING_REMOTE_SYNC, targetCount = 1))
+                if (pullCount == 1) {
+                    repo.publishWindow(query, listOf(freshMail, cachedMail))
+                    RemotePullResult(
+                        status = RemotePullStatus.COMPLETED,
+                        triggeredCount = 1,
+                        completedCount = 1,
+                        localRefreshSucceeded = true,
+                    )
+                } else {
+                    pullGate.await()
+                    RemotePullResult(
+                        status = RemotePullStatus.COMPLETED,
+                        triggeredCount = 1,
+                        completedCount = 1,
+                        localRefreshSucceeded = true,
+                    )
+                }
+            },
+        )
+        val vm = createMailListVm(mailRepository = repo)
+        runCurrent()
+
+        // Cold start failed offline -> showing cached mail.
+        assertEquals(MailSyncStatus.Offline(null), vm.state.value.syncStatus)
+        assertEquals(listOf("c1"), vm.state.value.items.map { it.key.id })
+
+        // Pull new emails succeeds -> transitions off cached paging and prepends fresh mail!
+        vm.pullNewEmails()
+        runCurrent()
+        assertEquals(listOf("m-fresh", "c1"), vm.state.value.items.map { it.key.id })
+        assertEquals(listOf("m-fresh"), vm.state.value.topPrepend?.prependedIds)
+        assertTrue(vm.state.value.syncStatus is MailSyncStatus.Synced)
+
+        // Start a second pull and switch query mid-flight -> stale pull is cancelled and never overwrites.
+        repo.refreshFailure = null
+        vm.pullNewEmails()
+        runCurrent()
+        assertTrue((vm.state.value.syncStatus as? MailSyncStatus.Syncing)?.remotePull != null)
+
+        val filteredQuery = ListQuery(sourceIds = setOf("src-other"))
+        vm.setQuery(filteredQuery)
+        pullGate.complete(Unit)
+        runCurrent()
+        assertEquals(filteredQuery, vm.state.value.query)
+        assertTrue(vm.state.value.syncStatus is MailSyncStatus.Synced)
+    }
+
     private fun createAppVm(dependencies: AppDependencies): AppViewModel {
         val factory = object : ViewModelProvider.Factory {
             @Suppress("UNCHECKED_CAST")
@@ -1590,16 +1914,34 @@ class MailListViewModelTest {
         var deleteFailuresById: Map<String, MailDeleteFailureReason> = emptyMap(),
         var preloadedInitialPage: PreloadedCachedPage? = null,
         var loadNextAppendedItems: List<MailSummary> = emptyList(),
+        var pullNewEmailsHandler: (suspend (ListQuery, suspend (RemotePullProgress) -> Unit) -> RemotePullResult)? = null,
     ) : MailRepository {
         val refreshCalls = AtomicInteger()
         val retryFailedCalls = AtomicInteger()
         val loadNextCalls = AtomicInteger()
         val lastSyncedAtCalls = AtomicInteger()
+        val pullNewEmailsCalls = AtomicInteger()
         val readAllCachedCalls = mutableListOf<Pair<Int, Int>>()
         val deleteCalls = mutableListOf<List<String>>()
         var lastListedQuery: ListQuery? = null
         private val flows = mutableMapOf<ListQuery, MutableStateFlow<MailWindow>>()
         private var activeQuery = ListQuery()
+
+        fun publishWindow(
+            query: ListQuery,
+            items: List<MailSummary>,
+            failedSources: Set<String> = emptySet(),
+            endReached: Boolean = true,
+        ) {
+            flows.getOrPut(query) {
+                MutableStateFlow(MailWindow(emptyList(), emptySet(), endReached = false, orderingComplete = true))
+            }.value = MailWindow(
+                items = items,
+                failedSources = failedSources,
+                endReached = endReached,
+                orderingComplete = failedSources.isEmpty(),
+            )
+        }
 
         override fun list(query: ListQuery): Flow<MailWindow> {
             activeQuery = query
@@ -1709,6 +2051,25 @@ class MailListViewModelTest {
                 }
             }
             return BatchDeleteResult(deletedIds = deleted, failedById = failed)
+        }
+
+        override suspend fun pullNewEmails(
+            query: ListQuery,
+            onProgress: suspend (RemotePullProgress) -> Unit,
+        ): RemotePullResult {
+            pullNewEmailsCalls.incrementAndGet()
+            val handler = pullNewEmailsHandler
+            if (handler != null) {
+                return handler(query, onProgress)
+            }
+            publishWindow(query, onlineItems, failedSources = failedSources, endReached = endReached)
+            return RemotePullResult(
+                status = RemotePullStatus.COMPLETED,
+                triggeredCount = 1,
+                completedCount = 1,
+                localRefreshSucceeded = true,
+                localPartialSources = failedSources.size,
+            )
         }
 
         override suspend fun fetchMime(key: MailKey, priority: FetchPriority): FetchedMime =

@@ -20,6 +20,7 @@ import moe.flinty.oamail.core.AppFailure
 import moe.flinty.oamail.core.AppFailureException
 import moe.flinty.oamail.core.LimitCause
 import moe.flinty.oamail.mail.MailDeleteFailureReason
+import moe.flinty.oamail.mail.RemotePullStatus
 
 /** Maps the redacted error classification to user-facing text. Never includes server bodies or URLs. */
 @StringRes
@@ -51,6 +52,17 @@ fun mailDeleteFailureMessage(reason: MailDeleteFailureReason): Int = when (reaso
     MailDeleteFailureReason.NETWORK -> R.string.mail_delete_error_network
     MailDeleteFailureReason.SERVER_ERROR -> R.string.mail_delete_error_server
     MailDeleteFailureReason.OTHER -> R.string.mail_delete_error_other
+}
+
+/** Maps a redacted remote force-sync failure outcome to user-facing copy. */
+@StringRes
+fun remotePullFailureMessage(status: RemotePullStatus, failure: AppFailure? = null): Int = when (status) {
+    RemotePullStatus.PERMISSION_DENIED -> R.string.sync_pull_error_permission_denied
+    RemotePullStatus.RATE_LIMITED -> R.string.sync_pull_error_rate_limited
+    RemotePullStatus.AUTH_REQUIRED -> R.string.error_authentication
+    RemotePullStatus.OFFLINE -> R.string.sync_pull_error_offline
+    RemotePullStatus.FAILED -> failureMessage(failure)
+    else -> R.string.error_unknown
 }
 
 @StringRes

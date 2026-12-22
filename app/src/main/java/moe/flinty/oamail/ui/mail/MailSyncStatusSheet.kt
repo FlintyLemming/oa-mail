@@ -33,6 +33,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ColorScheme
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
@@ -60,6 +61,8 @@ import androidx.compose.ui.unit.dp
 import java.time.Instant
 import java.time.ZoneId
 import moe.flinty.oamail.R
+import moe.flinty.oamail.mail.RemotePullPhase
+import moe.flinty.oamail.mail.RemotePullProgress
 import moe.flinty.oamail.ui.formatFullTime
 import moe.flinty.oamail.ui.settings.SettingCategory
 import moe.flinty.oamail.ui.settings.iconColors
@@ -136,13 +139,37 @@ private fun syncStatusIconRes(status: MailSyncStatus): Int = when (status) {
 }
 
 @StringRes
-private fun syncStatusTitleRes(status: MailSyncStatus): Int = when (status) {
-    is MailSyncStatus.Syncing -> R.string.sync_status_syncing
+internal fun syncStatusTitleRes(status: MailSyncStatus): Int = when (status) {
+    is MailSyncStatus.Syncing -> if (status.remotePull != null) {
+        R.string.sync_status_pulling_remote
+    } else {
+        R.string.sync_status_syncing
+    }
     is MailSyncStatus.Synced -> R.string.sync_status_synced
     is MailSyncStatus.PartialFailure -> R.string.sync_status_partial_failure
     is MailSyncStatus.Offline -> R.string.sync_status_offline
     is MailSyncStatus.AuthRequired -> R.string.sync_status_auth_required
     is MailSyncStatus.Error -> R.string.sync_status_error
+}
+
+@Composable
+private fun remotePullDetailText(progress: RemotePullProgress): String = when (progress.phase) {
+    RemotePullPhase.LOADING_SOURCES -> stringResource(R.string.sync_detail_pull_loading_sources)
+    RemotePullPhase.TRIGGERING_SOURCES -> if (progress.targetCount > 0) {
+        stringResource(R.string.sync_detail_pull_triggering_count, progress.targetCount)
+    } else {
+        stringResource(R.string.sync_detail_pull_triggering)
+    }
+    RemotePullPhase.WAITING_REMOTE_SYNC -> if (progress.targetCount > 0) {
+        stringResource(
+            R.string.sync_detail_pull_waiting_count,
+            progress.completedCount,
+            progress.targetCount,
+        )
+    } else {
+        stringResource(R.string.sync_detail_pull_waiting)
+    }
+    RemotePullPhase.REFRESHING_MAILS -> stringResource(R.string.sync_detail_pull_refreshing)
 }
 
 private fun syncStatusContentKey(status: MailSyncStatus): String = when (status) {
@@ -239,6 +266,7 @@ internal fun MailSyncStatusSheet(
     onRetryFailedSources: () -> Unit,
     onOpenConnectionSettings: () -> Unit,
     onDismiss: () -> Unit,
+    onPullNewEmails: () -> Unit = {},
     isDemoMode: Boolean = false,
     onExitDemo: (() -> Unit)? = null,
 ) {
@@ -261,7 +289,8 @@ internal fun MailSyncStatusSheet(
         stringResource(R.string.demo_sync_detail)
     } else {
         when (status) {
-            is MailSyncStatus.Syncing -> stringResource(R.string.sync_detail_syncing)
+            is MailSyncStatus.Syncing -> status.remotePull?.let { remotePullDetailText(it) }
+                ?: stringResource(R.string.sync_detail_syncing)
             is MailSyncStatus.Synced -> stringResource(R.string.sync_detail_synced)
             is MailSyncStatus.PartialFailure -> stringResource(R.string.sync_detail_partial_failure, status.failedCount)
             is MailSyncStatus.Offline -> stringResource(R.string.sync_detail_offline)
@@ -380,6 +409,12 @@ internal fun MailSyncStatusSheet(
                             ) {
                                 Text(stringResource(R.string.sync_action_resync_all))
                             }
+                            PullNewMailActionBlock(
+                                onClick = {
+                                    onDismiss()
+                                    onPullNewEmails()
+                                },
+                            )
                         }
                         is MailSyncStatus.AuthRequired -> {
                             Button(
@@ -421,7 +456,15 @@ internal fun MailSyncStatusSheet(
                                     strokeWidth = 2.dp,
                                 )
                                 Spacer(Modifier.width(8.dp))
-                                Text(stringResource(R.string.sync_action_syncing))
+                                Text(
+                                    stringResource(
+                                        if (status.remotePull != null) {
+                                            R.string.sync_action_pulling_new_mail
+                                        } else {
+                                            R.string.sync_action_syncing
+                                        },
+                                    ),
+                                )
                             }
                         }
                         is MailSyncStatus.Synced,
@@ -439,11 +482,51 @@ internal fun MailSyncStatusSheet(
                             ) {
                                 Text(stringResource(R.string.sync_action_sync_now))
                             }
+                            PullNewMailActionBlock(
+                                onClick = {
+                                    onDismiss()
+                                    onPullNewEmails()
+                                },
+                            )
                         }
                     }
                 }
             }
             Spacer(Modifier.height(12.dp))
         }
+    }
+}
+
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
+@Composable
+private fun PullNewMailActionBlock(
+    onClick: () -> Unit,
+) {
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        FilledTonalButton(
+            onClick = onClick,
+            shapes = ButtonDefaults.shapes(),
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 48.dp)
+                .testTag("mail-sync-pull-new-button"),
+        ) {
+            Icon(
+                painter = painterResource(R.drawable.ic_cloud_sync),
+                contentDescription = null,
+                modifier = Modifier.size(18.dp),
+            )
+            Spacer(Modifier.width(8.dp))
+            Text(stringResource(R.string.sync_action_pull_new_mail))
+        }
+        Text(
+            text = stringResource(R.string.sync_action_pull_new_mail_hint),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(horizontal = 4.dp),
+        )
     }
 }

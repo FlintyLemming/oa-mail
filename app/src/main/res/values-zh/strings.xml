@@ -171,6 +171,27 @@
     <string name="sync_action_retry_failed_sources">重试失败来源</string>
     <string name="sync_action_resync_all">全部重新同步</string>
     <string name="sync_action_open_connection_settings">前往连接设置</string>
+    <string name="sync_status_pulling_remote">正在拉取新邮件</string>
+    <string name="sync_action_pull_new_mail">拉取新邮件</string>
+    <string name="sync_action_pulling_new_mail">正在拉取新邮件…</string>
+    <string name="sync_action_pull_new_mail_hint">立即通知服务器向各邮箱拉取最新邮件，适合快速接收验证码。</string>
+    <string name="sync_detail_pull_loading_sources">正在检查服务器上的活跃邮箱…</string>
+    <string name="sync_detail_pull_triggering">正在通知服务器拉取最新邮件…</string>
+    <string name="sync_detail_pull_triggering_count">正在通知服务器拉取 %1$d 个邮箱的新邮件…</string>
+    <string name="sync_detail_pull_waiting">正在等待服务器同步邮箱…</string>
+    <string name="sync_detail_pull_waiting_count">正在等待服务器同步邮箱（%1$d/%2$d）…</string>
+    <string name="sync_detail_pull_refreshing">正在将最新邮件刷新到应用…</string>
+    <string name="sync_pull_completed">已拉取 %1$d 个来源并刷新邮件</string>
+    <string name="sync_pull_completed_refreshed">已刷新邮件列表</string>
+    <string name="sync_pull_completed_refresh_failed">服务器同步已完成，但刷新列表失败</string>
+    <string name="sync_pull_partial">已拉取 %1$d 个来源，%2$d 个未能触发</string>
+    <string name="sync_pull_timed_out_refreshed">服务器仍在同步邮箱，已先刷新当前列表</string>
+    <string name="sync_pull_timed_out_refresh_failed">服务器仍在同步邮箱，请稍后再刷新列表</string>
+    <string name="sync_pull_no_eligible_refreshed">没有可主动拉取的活跃邮箱，已刷新当前列表</string>
+    <string name="sync_pull_no_eligible">没有可主动拉取的活跃邮箱</string>
+    <string name="sync_pull_error_permission_denied">当前 Token 缺少触发服务器同步的权限（sync:ingestion）。</string>
+    <string name="sync_pull_error_rate_limited">同步请求过于频繁，请稍后再试。</string>
+    <string name="sync_pull_error_offline">无法连接服务器，未能拉取新邮件。</string>
 
     <!-- Inline quick search -->
     <string name="quick_search_scope_online">服务器搜索 · 约 %1$d 封</string>

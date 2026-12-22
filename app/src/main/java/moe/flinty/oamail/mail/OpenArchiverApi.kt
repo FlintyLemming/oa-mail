@@ -2,6 +2,10 @@ package moe.flinty.oamail.mail
 
 import java.io.IOException
 import java.time.Clock
+import java.time.DateTimeException
+import java.time.Duration
+import java.time.ZonedDateTime
+import java.time.format.DateTimeFormatter
 import java.util.Locale
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
@@ -25,6 +29,7 @@ import okhttp3.HttpUrl
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import okio.Source
 
@@ -54,6 +59,27 @@ sealed interface DeleteEmailOutcome {
     ) : DeleteEmailOutcome
 }
 
+enum class RemoteSyncTriggerFailureReason {
+    AUTH_REQUIRED,
+    PERMISSION_DENIED,
+    NOT_FOUND,
+    UNSUPPORTED_SOURCE,
+    RATE_LIMITED,
+    OFFLINE,
+    SERVER_ERROR,
+    CLIENT_ERROR,
+    UNKNOWN,
+}
+
+sealed interface TriggerSourceSyncOutcome {
+    data object Accepted : TriggerSourceSyncOutcome
+    data class Failed(
+        val reason: RemoteSyncTriggerFailureReason,
+        val retryAfterSeconds: Long? = null,
+        val failure: AppFailure? = null,
+    ) : TriggerSourceSyncOutcome
+}
+
 interface OpenArchiverApi {
     suspend fun sources(stamp: SessionStamp): List<SourceSummary>
     suspend fun page(stamp: SessionStamp, sourceId: String, page: Int, limit: Int): ArchivePage
@@ -61,6 +87,8 @@ interface OpenArchiverApi {
     suspend fun facets(stamp: SessionStamp, field: String, query: String): List<String>
     suspend fun deleteEmail(stamp: SessionStamp, id: String): DeleteEmailOutcome =
         DeleteEmailOutcome.Failed(MailDeleteFailureReason.OTHER)
+    suspend fun triggerSourceSync(stamp: SessionStamp, sourceId: String): TriggerSourceSyncOutcome =
+        TriggerSourceSyncOutcome.Failed(RemoteSyncTriggerFailureReason.UNKNOWN)
 }
 
 class DefaultOpenArchiverApi(
@@ -181,6 +209,229 @@ class DefaultOpenArchiverApi(
                 }
             }
         }
+    }
+
+    override suspend fun triggerSourceSync(
+        stamp: SessionStamp,
+        sourceId: String,
+    ): TriggerSourceSyncOutcome {
+        requireOpaqueSegment(sourceId)
+        val url = validatedApiBase(stamp).newBuilder()
+            .addPathSegment("ingestion-sources")
+            .addPathSegment(sourceId)
+            .addPathSegment("sync")
+            .build()
+        return withContext(Dispatchers.IO) {
+            coroutineScope {
+                currentCoroutineContext().ensureActive()
+                val client = try {
+                    clientFor(stamp)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: StaleSessionException) {
+                    throw StaleSessionException()
+                } catch (failure: AppFailureException) {
+                    currentCoroutineContext().ensureActive()
+                    return@coroutineScope mapAppFailureToTriggerSyncOutcome(failure.failure)
+                } catch (failure: IOException) {
+                    currentCoroutineContext().ensureActive()
+                    return@coroutineScope mapAppFailureToTriggerSyncOutcome(classifyTransportFailure(failure))
+                }
+                val request = Request.Builder()
+                    .url(url)
+                    .header("Accept", "application/json")
+                    .post(EMPTY_REQUEST_BODY)
+                    .build()
+                val call = client.newCall(request)
+                val cancellation = launch(start = CoroutineStart.UNDISPATCHED) {
+                    suspendCancellableCoroutine<Nothing> { signal ->
+                        signal.invokeOnCancellation { call.cancel() }
+                    }
+                }
+                try {
+                    call.awaitResponse().use { response ->
+                        try {
+                            currentCoroutineContext().ensureActive()
+                            val outcome = classifyTriggerSyncResponse(response)
+                            currentCoroutineContext().ensureActive()
+                            outcome
+                        } catch (error: Throwable) {
+                            call.cancel()
+                            throw error
+                        }
+                    }
+                } catch (cancelled: CancellationException) {
+                    call.cancel()
+                    throw cancelled
+                } catch (_: StaleSessionException) {
+                    call.cancel()
+                    throw StaleSessionException()
+                } catch (failure: AppFailureException) {
+                    call.cancel()
+                    currentCoroutineContext().ensureActive()
+                    mapAppFailureToTriggerSyncOutcome(failure.failure)
+                } catch (failure: IOException) {
+                    call.cancel()
+                    currentCoroutineContext().ensureActive()
+                    mapAppFailureToTriggerSyncOutcome(classifyTransportFailure(failure))
+                } finally {
+                    cancellation.cancel()
+                }
+            }
+        }
+    }
+
+    private fun classifyTriggerSyncResponse(response: Response): TriggerSourceSyncOutcome {
+        val code = response.code
+        if (code == 204) return TriggerSourceSyncOutcome.Accepted
+        if (code in 300..399) return TriggerSourceSyncOutcome.Failed(RemoteSyncTriggerFailureReason.UNKNOWN)
+        if (code == 429) {
+            return TriggerSourceSyncOutcome.Failed(
+                reason = RemoteSyncTriggerFailureReason.RATE_LIMITED,
+                retryAfterSeconds = parseRetryAfterSeconds(response),
+            )
+        }
+        if (code == 408) return TriggerSourceSyncOutcome.Failed(RemoteSyncTriggerFailureReason.OFFLINE)
+        if (code in 500..599) return TriggerSourceSyncOutcome.Failed(RemoteSyncTriggerFailureReason.SERVER_ERROR)
+
+        val mediaType = response.header("Content-Type")?.toMediaTypeOrNull()
+        val isHtmlContentType = mediaType?.subtype == "html" || mediaType?.subtype == "xhtml+xml"
+        if (isHtmlContentType) {
+            return TriggerSourceSyncOutcome.Failed(RemoteSyncTriggerFailureReason.SERVER_ERROR)
+        }
+
+        val prefix = try {
+            if (response.body == null) {
+                ""
+            } else {
+                response.peekBody(DELETE_ERROR_PEEK_BYTES).use { it.string() }
+                    .trimStart { it.isWhitespace() || it == '\ufeff' }
+            }
+        } catch (failure: IOException) {
+            return mapAppFailureToTriggerSyncOutcome(classifyTransportFailure(failure))
+        }
+        if (prefix.startsWith("<")) {
+            return TriggerSourceSyncOutcome.Failed(RemoteSyncTriggerFailureReason.SERVER_ERROR)
+        }
+
+        if (code == 202 || code == 200) {
+            return TriggerSourceSyncOutcome.Accepted
+        }
+
+        val isJson = mediaType?.type == "application" &&
+            (mediaType.subtype == "json" || mediaType.subtype.endsWith("+json")) &&
+            (prefix.startsWith("{") || prefix.startsWith("["))
+
+        return when (code) {
+            401 -> if (isJson || prefix.isEmpty()) {
+                TriggerSourceSyncOutcome.Failed(RemoteSyncTriggerFailureReason.AUTH_REQUIRED)
+            } else {
+                TriggerSourceSyncOutcome.Failed(RemoteSyncTriggerFailureReason.SERVER_ERROR)
+            }
+            403 -> if (isJson || prefix.isEmpty()) {
+                TriggerSourceSyncOutcome.Failed(RemoteSyncTriggerFailureReason.PERMISSION_DENIED)
+            } else {
+                TriggerSourceSyncOutcome.Failed(RemoteSyncTriggerFailureReason.SERVER_ERROR)
+            }
+            404 -> if (isJson || prefix.isEmpty()) {
+                TriggerSourceSyncOutcome.Failed(RemoteSyncTriggerFailureReason.NOT_FOUND)
+            } else {
+                TriggerSourceSyncOutcome.Failed(RemoteSyncTriggerFailureReason.SERVER_ERROR)
+            }
+            400 -> if (isJson || prefix.isEmpty()) {
+                TriggerSourceSyncOutcome.Failed(RemoteSyncTriggerFailureReason.UNSUPPORTED_SOURCE)
+            } else {
+                TriggerSourceSyncOutcome.Failed(RemoteSyncTriggerFailureReason.SERVER_ERROR)
+            }
+            in 400..499 -> if (isJson || prefix.isEmpty()) {
+                TriggerSourceSyncOutcome.Failed(RemoteSyncTriggerFailureReason.CLIENT_ERROR)
+            } else {
+                TriggerSourceSyncOutcome.Failed(RemoteSyncTriggerFailureReason.SERVER_ERROR)
+            }
+            else -> TriggerSourceSyncOutcome.Failed(RemoteSyncTriggerFailureReason.UNKNOWN)
+        }
+    }
+
+    private fun parseRetryAfterSeconds(response: Response): Long? {
+        parseRetryAfterHeader(response.header("Retry-After"))?.let { return it }
+        return parseRateLimitResetHeader(response.header("RateLimit-Reset"))
+    }
+
+    private fun parseRetryAfterHeader(raw: String?): Long? {
+        val text = raw?.trim().orEmpty()
+        if (text.isEmpty()) return null
+        if (text.all { it in '0'..'9' }) {
+            return text.toLongOrNull()
+        }
+        return try {
+            val retryInstant = ZonedDateTime.parse(text, DateTimeFormatter.RFC_1123_DATE_TIME).toInstant()
+            val deltaSeconds = Duration.between(clock.instant(), retryInstant).seconds
+            if (deltaSeconds >= 0L) deltaSeconds else null
+        } catch (_: DateTimeException) {
+            null
+        } catch (_: ArithmeticException) {
+            null
+        }
+    }
+
+    private fun parseRateLimitResetHeader(raw: String?): Long? {
+        val text = raw?.trim().orEmpty()
+        if (text.isEmpty() || !text.all { it in '0'..'9' }) return null
+        val value = text.toLongOrNull() ?: return null
+        return if (value >= EPOCH_SECONDS_THRESHOLD) {
+            (value - clock.instant().epochSecond).coerceAtLeast(0L)
+        } else {
+            value
+        }
+    }
+
+    private fun mapAppFailureToTriggerSyncOutcome(failure: AppFailure): TriggerSourceSyncOutcome.Failed = when (failure) {
+        AppFailure.Authentication -> TriggerSourceSyncOutcome.Failed(
+            reason = RemoteSyncTriggerFailureReason.AUTH_REQUIRED,
+            failure = failure,
+        )
+        AppFailure.CapabilityDenied -> TriggerSourceSyncOutcome.Failed(
+            reason = RemoteSyncTriggerFailureReason.PERMISSION_DENIED,
+            failure = failure,
+        )
+        AppFailure.ResourceUnconfirmed -> TriggerSourceSyncOutcome.Failed(
+            reason = RemoteSyncTriggerFailureReason.NOT_FOUND,
+            failure = failure,
+        )
+        AppFailure.Network -> TriggerSourceSyncOutcome.Failed(
+            reason = RemoteSyncTriggerFailureReason.OFFLINE,
+            failure = failure,
+        )
+        AppFailure.ServerTls,
+        AppFailure.ClientTlsUncertain,
+        -> TriggerSourceSyncOutcome.Failed(
+            reason = RemoteSyncTriggerFailureReason.UNKNOWN,
+            failure = failure,
+        )
+        is AppFailure.RateLimited -> {
+            val seconds = failure.retryAt?.let { retryAt ->
+                try {
+                    Duration.between(clock.instant(), retryAt).seconds.coerceAtLeast(0L)
+                } catch (_: ArithmeticException) {
+                    null
+                }
+            }
+            TriggerSourceSyncOutcome.Failed(
+                reason = RemoteSyncTriggerFailureReason.RATE_LIMITED,
+                retryAfterSeconds = seconds,
+                failure = failure,
+            )
+        }
+        AppFailure.Server,
+        AppFailure.Gateway,
+        -> TriggerSourceSyncOutcome.Failed(
+            reason = RemoteSyncTriggerFailureReason.SERVER_ERROR,
+            failure = failure,
+        )
+        else -> TriggerSourceSyncOutcome.Failed(
+            reason = RemoteSyncTriggerFailureReason.UNKNOWN,
+            failure = failure,
+        )
     }
 
     private fun classifyDeleteResponse(response: Response): DeleteEmailOutcome {
@@ -333,6 +584,8 @@ class DefaultOpenArchiverApi(
     private companion object {
         const val MAX_PAGE_LIMIT = 100
         const val DELETE_ERROR_PEEK_BYTES = 512L
+        const val EPOCH_SECONDS_THRESHOLD = 1_000_000_000L
+        val EMPTY_REQUEST_BODY = ByteArray(0).toRequestBody(null)
     }
 }
 

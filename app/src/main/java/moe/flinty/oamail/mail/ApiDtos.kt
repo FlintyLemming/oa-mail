@@ -12,8 +12,21 @@ data class ProfileDto(
 data class SourceDto(
     val id: String,
     val name: String,
+    val provider: String? = null,
+    val status: String? = null,
+    val mergedIntoId: String? = null,
+    val lastSyncStartedAt: String? = null,
+    val lastSyncFinishedAt: String? = null,
 ) {
-    fun toSummary(): SourceSummary = SourceSummary(id = id, name = name)
+    fun toSummary(): SourceSummary = SourceSummary(
+        id = id,
+        name = name,
+        provider = provider?.takeIf(String::isNotBlank),
+        status = status?.takeIf(String::isNotBlank),
+        mergedIntoId = mergedIntoId?.takeIf(String::isNotBlank),
+        lastSyncStartedAt = lastSyncStartedAt?.takeIf(String::isNotBlank),
+        lastSyncFinishedAt = lastSyncFinishedAt?.takeIf(String::isNotBlank),
+    )
 }
 
 data class RecipientDto(

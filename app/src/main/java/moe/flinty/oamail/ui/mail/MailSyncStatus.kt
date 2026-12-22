@@ -2,6 +2,7 @@ package moe.flinty.oamail.ui.mail
 
 import moe.flinty.oamail.core.AppFailure
 import moe.flinty.oamail.mail.MailSummary
+import moe.flinty.oamail.mail.RemotePullProgress
 import moe.flinty.oamail.mail.SearchScope
 import moe.flinty.oamail.ui.UiError
 
@@ -17,6 +18,7 @@ sealed interface MailSyncStatus {
     data class Syncing(
         val source: SyncTriggerSource,
         override val lastSyncedAtMillis: Long?,
+        val remotePull: RemotePullProgress? = null,
     ) : MailSyncStatus
 
     data class Synced(
